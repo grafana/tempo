@@ -163,6 +163,12 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 	inner := &FetchSpansRequest{}
 	o.Expression.extractConditions(inner)
 
+	// Requiring every condition drops the spans that the negation can match without all of the
+	// attributes: !(.a > 1 && .b > 1) is true for a span with .a = 0 and no .b, and !(.a != nil)
+	// is true for a span without .a. A single comparison, or an || of them, is only true when
+	// all of its attributes are present, so those can keep requiring them.
+	allConditions := !containsAnd(o.Expression)
+
 	for _, c := range inner.Conditions {
 		// The operands aren't used to filter. They tell the fetch layer which value types the
 		// engine can compare, so it can skip the others.
@@ -176,9 +182,21 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 				Attribute: c.Attribute,
 				Op:        OpNotExists,
 			})
+			allConditions = false
 		}
 	}
-	request.AllConditions = false
+	request.AllConditions = request.AllConditions && allConditions
+}
+
+// containsAnd returns true if there is an && anywhere in the expression.
+func containsAnd(e FieldExpression) bool {
+	switch e := e.(type) {
+	case *BinaryOperation:
+		return e.Op == OpAnd || containsAnd(e.LHS) || containsAnd(e.RHS)
+	case UnaryOperation:
+		return containsAnd(e.Expression)
+	}
+	return false
 }
 
 func (s Static) extractConditions(*FetchSpansRequest) {

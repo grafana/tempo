@@ -517,16 +517,27 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 		{
 			// An ordering operator can't be flipped for attributes that may be arrays. The columns
 			// are fetched but nothing is filtered. The operand only limits the fetched types.
+			// The negation is only true for spans that have the attribute, so it stays required.
 			query: `{ !(span.n > 1) }`,
 			conditions: []Condition{
 				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(1)),
 			},
-			allConditions: false,
+			allConditions: true,
 		},
 		{
 			query: `{ !(name = "hello" || span.n > 1) }`,
 			conditions: []Condition{
 				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(1)),
+			},
+			allConditions: true,
+		},
+		{
+			// !(a && b) is true for a span with only one of the attributes, when the other comparison is
+			// false, so they can't all be required.
+			query: `{ !(span.m > 1 && span.n > 1) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "m"), OpNone, NewStaticInt(1)),
 				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(1)),
 			},
 			allConditions: false,
