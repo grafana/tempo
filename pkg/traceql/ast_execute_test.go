@@ -2065,6 +2065,11 @@ func TestArithmetic(t *testing.T) {
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(1), NewAttribute("bar"): NewStaticFloat(1)}}}}},
 		},
 		{
+			"{ 2 ^ 10 = 1024 }",
+			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(1), NewAttribute("bar"): NewStaticFloat(1)}}}}},
+			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(1), NewAttribute("bar"): NewStaticFloat(1)}}}}},
+		},
+		{
 			"{ 2m + 2m = 4m }",
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(1), NewAttribute("bar"): NewStaticFloat(1)}}}}},
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(1), NewAttribute("bar"): NewStaticFloat(1)}}}}},
@@ -2127,6 +2132,11 @@ func TestArithmetic(t *testing.T) {
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
 		},
 		{
+			"{ .foo ^ 2 = 9 }",
+			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
+			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
+		},
+		{
 			"{ .bar % 2 = .foo - 2 }",
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
@@ -2144,6 +2154,11 @@ func TestArithmetic(t *testing.T) {
 		},
 		{
 			"{ 2 ^ (.bar * .foo) != 2097152}",
+			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
+			[]*Spanset{},
+		},
+		{
+			"{ .foo ^ 2 != 9 }",
 			[]*Spanset{{Spans: []Span{&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticInt(3), NewAttribute("bar"): NewStaticFloat(7)}}}}},
 			[]*Spanset{},
 		},
@@ -2396,6 +2411,26 @@ func TestIntPow(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got := intPow(tc.base, tc.exp)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestBinOpExecuteScalarPower(t *testing.T) {
+	tests := []struct {
+		name string
+		lhs  Static
+		rhs  Static
+		want Static
+	}{
+		{"int", NewStaticInt(2), NewStaticInt(10), NewStaticInt(1024)},
+		{"float", NewStaticFloat(2), NewStaticFloat(10), NewStaticFloat(1024)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := binOpExecuteScalar(OpPower, tc.lhs, tc.rhs, nil)
+			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
 	}

@@ -21,6 +21,7 @@ import (
 	kitlog "github.com/go-kit/log"
 	"github.com/gogo/status"
 	"github.com/golang/protobuf/proto" // nolint: all  //ProtoReflect
+	"github.com/grafana/dskit/flagext"
 	dslog "github.com/grafana/dskit/log"
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/services"
@@ -563,6 +564,99 @@ func TestRequestsByTraceID(t *testing.T) {
 			},
 			expectedIDs: [][]byte{
 				traceIDB,
+			},
+			expectedStarts: []uint32{30},
+			expectedEnds:   []uint32{60},
+		},
+		{
+			name: "one trace - same scope name and version, different scope attributes",
+			batches: []*v1.ResourceSpans{
+				{
+					ScopeSpans: []*v1.ScopeSpans{
+						{
+							Scope: &v1_common.InstrumentationScope{
+								Name:       "test",
+								Version:    "1.0",
+								Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "alpha")},
+							},
+							Spans: []*v1.Span{
+								{
+									TraceId:           traceIDA,
+									Name:              "spanA",
+									SpanId:            spanID,
+									StartTimeUnixNano: uint64(30 * time.Second),
+									EndTimeUnixNano:   uint64(40 * time.Second),
+								},
+							},
+						},
+						{
+							Scope: &v1_common.InstrumentationScope{
+								Name:       "test",
+								Version:    "1.0",
+								Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "beta")},
+							},
+							Spans: []*v1.Span{
+								{
+									TraceId:           traceIDA,
+									Name:              "spanB",
+									SpanId:            spanID,
+									StartTimeUnixNano: uint64(50 * time.Second),
+									EndTimeUnixNano:   uint64(60 * time.Second),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedKeys: []uint32{util.TokenFor(util.FakeTenantID, traceIDA)},
+			expectedTraces: []*tempopb.Trace{
+				{
+					ResourceSpans: []*v1.ResourceSpans{
+						{
+							ScopeSpans: []*v1.ScopeSpans{
+								{
+									Scope: &v1_common.InstrumentationScope{
+										Name:       "test",
+										Version:    "1.0",
+										Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "alpha")},
+									},
+									Spans: []*v1.Span{
+										{
+											TraceId:           traceIDA,
+											Name:              "spanA",
+											SpanId:            spanID,
+											StartTimeUnixNano: uint64(30 * time.Second),
+											EndTimeUnixNano:   uint64(40 * time.Second),
+										},
+									},
+								},
+							},
+						},
+						{
+							ScopeSpans: []*v1.ScopeSpans{
+								{
+									Scope: &v1_common.InstrumentationScope{
+										Name:       "test",
+										Version:    "1.0",
+										Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "beta")},
+									},
+									Spans: []*v1.Span{
+										{
+											TraceId:           traceIDA,
+											Name:              "spanB",
+											SpanId:            spanID,
+											StartTimeUnixNano: uint64(50 * time.Second),
+											EndTimeUnixNano:   uint64(60 * time.Second),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedIDs: [][]byte{
+				traceIDA,
 			},
 			expectedStarts: []uint32{30},
 			expectedEnds:   []uint32{60},
@@ -1608,7 +1702,7 @@ func TestPushTracesSkipMetricsGenerationIngestStorage(t *testing.T) {
 	distributorCfg.PushSpansToKafka = true
 	distributorCfg.KafkaConfig = ingest.KafkaConfig{}
 	distributorCfg.KafkaConfig.RegisterFlags(&flag.FlagSet{})
-	distributorCfg.KafkaConfig.Address = kafka.ListenAddrs()[0]
+	distributorCfg.KafkaConfig.Address = flagext.StringSliceCSV{kafka.ListenAddrs()[0]}
 	distributorCfg.KafkaConfig.Topic = topic
 
 	d, err := New(
@@ -1700,7 +1794,7 @@ func TestPushTracesKafkaWriteErrorReturnsRetryableStatus(t *testing.T) {
 	distributorCfg.PushSpansToKafka = true
 	distributorCfg.KafkaConfig = ingest.KafkaConfig{}
 	distributorCfg.KafkaConfig.RegisterFlags(&flag.FlagSet{})
-	distributorCfg.KafkaConfig.Address = kafka.ListenAddrs()[0]
+	distributorCfg.KafkaConfig.Address = flagext.StringSliceCSV{kafka.ListenAddrs()[0]}
 	distributorCfg.KafkaConfig.Topic = topic
 	distributorCfg.KafkaConfig.WriteTimeout = time.Second
 
