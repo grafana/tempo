@@ -210,7 +210,7 @@ func TestAttributeIndexMidRGFlushMetadata(t *testing.T) {
 		AttributeIndexEnabled:          true,
 		AttributeIndexMaxBufferedBytes: 4096, // force many mid-RG flushes inside every RG
 	}
-	meta, _, midFlushes := createLocalBlockFromTracesWithStats(t, ctx, cfg, r, w, "tenant-mid", traces, blockStart, blockEnd, false)
+	meta, _, midFlushes := createLocalBlockFromTracesWithStats(t, cfg, r, w, "tenant-mid", traces, blockStart, blockEnd)
 	require.Positive(t, midFlushes, "expected mid-RG flushes to trigger")
 
 	aiPath := filepath.Join(dir, meta.TenantID, uuid.UUID(meta.BlockID).String(), AttributeIndexFileName)
@@ -282,7 +282,7 @@ func TestAttributeIndexStreamingBlockAndCompactionE2E(t *testing.T) {
 		if bi > 0 {
 			sliceStart = max(0, start-5)
 		}
-		meta := createLocalBlockFromTraces(t, ctx, cfg, r, w, "tenant-e2e", traces[sliceStart:end], blockStart, blockEnd, false)
+		meta := createLocalBlockFromTraces(t, cfg, r, w, "tenant-e2e", traces[sliceStart:end], blockStart, blockEnd)
 		inputs = append(inputs, meta)
 
 		aiPath := filepath.Join(dir, meta.TenantID, uuid.UUID(meta.BlockID).String(), AttributeIndexFileName)
@@ -382,7 +382,7 @@ func TestAttributeIndexStreamingSkipsGUIDRuns(t *testing.T) {
 		RowGroupSizeBytes:     2_000_000,
 		AttributeIndexEnabled: true,
 	}
-	meta := createLocalBlockFromTraces(t, ctx, cfg, r, w, "tenant-guid", traces, bStart, bEnd, false)
+	meta := createLocalBlockFromTraces(t, cfg, r, w, "tenant-guid", traces, bStart, bEnd)
 	aiPath := filepath.Join(dir, meta.TenantID, uuid.UUID(meta.BlockID).String(), AttributeIndexFileName)
 	st, err := os.Stat(aiPath)
 	require.NoError(t, err)
@@ -451,7 +451,7 @@ func TestAttributeIndexFailOpenGuardrails(t *testing.T) {
 			AttributeIndexEnabled:       true,
 			AttributeIndexMaxUniqueKeys: 256,
 		}
-		meta := createLocalBlockFromTraces(t, ctx, cfg, r, w, "tenant-bomb", traces, time.Now(), time.Now(), false)
+		meta := createLocalBlockFromTraces(t, cfg, r, w, "tenant-bomb", traces, time.Now(), time.Now())
 		aiPath := filepath.Join(dir, meta.TenantID, uuid.UUID(meta.BlockID).String(), AttributeIndexFileName)
 		_, statErr := os.Stat(aiPath)
 		require.True(t, os.IsNotExist(statErr), "partial attribute.index must be removed on fail-open abort")
@@ -482,7 +482,7 @@ func TestAttributeIndexFailOpenGuardrails(t *testing.T) {
 			AttributeIndexEnabled:  true,
 			AttributeIndexMaxBytes: 1024,
 		}
-		meta := createLocalBlockFromTraces(t, ctx, cfg, r, w, "tenant-cap", traces, bStart, bEnd, false)
+		meta := createLocalBlockFromTraces(t, cfg, r, w, "tenant-cap", traces, bStart, bEnd)
 		aiPath := filepath.Join(dir, meta.TenantID, uuid.UUID(meta.BlockID).String(), AttributeIndexFileName)
 		_, statErr := os.Stat(aiPath)
 		require.True(t, os.IsNotExist(statErr), "partial attribute.index must be deleted when MaxIndexBytes aborts after append")
@@ -500,14 +500,12 @@ func TestAttributeIndexFailOpenGuardrails(t *testing.T) {
 
 func createLocalBlockFromTracesWithStats(
 	tb testing.TB,
-	ctx context.Context,
 	cfg *common.BlockConfig,
 	r backend.Reader,
 	w backend.Writer,
 	tenantID string,
 	traces []*Trace,
 	startTime, endTime time.Time,
-	useRaw bool,
 ) (*backend.BlockMeta, int, int) {
 	tb.Helper()
 	meta := backend.NewBlockMeta(tenantID, uuid.New(), VersionString)
@@ -516,23 +514,13 @@ func createLocalBlockFromTracesWithStats(
 	meta.DedicatedColumns = cfg.DedicatedColumns
 	meta.TotalObjects = int64(len(traces))
 
-	sb, newMeta := newStreamingBlock(ctx, cfg, meta, r, w, tempo_io.NewBufferedWriter)
-	var schema *parquet.Schema
-	var rowBuf parquet.Row
-	if useRaw {
-		schema, _, _ = SchemaWithDynamicChanges(TraceSchemaConfig{DedicatedColumns: cfg.DedicatedColumns})
-	}
+	sb, newMeta := newStreamingBlock(tb.Context(), cfg, meta, r, w, tempo_io.NewBufferedWriter)
 	for _, tr := range traces {
 		if sb.EstimatedBufferedBytes() > 0 && sb.EstimatedBufferedBytes() > cfg.RowGroupSizeBytes {
 			_, err := sb.Flush()
 			require.NoError(tb, err)
 		}
-		if useRaw {
-			rowBuf = schema.Deconstruct(rowBuf[:0], tr)
-			require.NoError(tb, sb.AddRaw(tr.TraceID, rowBuf, 0, 0))
-		} else {
-			require.NoError(tb, sb.Add(tr, 0, 0))
-		}
+		require.NoError(tb, sb.Add(tr, 0, 0))
 		if sb.EstimatedBufferedBytes() > cfg.RowGroupSizeBytes || sb.RowGroupFull() {
 			_, err := sb.Flush()
 			require.NoError(tb, err)
@@ -545,16 +533,14 @@ func createLocalBlockFromTracesWithStats(
 
 func createLocalBlockFromTraces(
 	tb testing.TB,
-	ctx context.Context,
 	cfg *common.BlockConfig,
 	r backend.Reader,
 	w backend.Writer,
 	tenantID string,
 	traces []*Trace,
 	startTime, endTime time.Time,
-	useRaw bool,
 ) *backend.BlockMeta {
-	meta, _, _ := createLocalBlockFromTracesWithStats(tb, ctx, cfg, r, w, tenantID, traces, startTime, endTime, useRaw)
+	meta, _, _ := createLocalBlockFromTracesWithStats(tb, cfg, r, w, tenantID, traces, startTime, endTime)
 	return meta
 }
 
@@ -586,7 +572,7 @@ func BenchmarkAttributeIndexWritePath(b *testing.B) {
 			var peakBuf, midFlushes int
 			b.ResetTimer()
 			for range b.N {
-				lastMeta, peakBuf, midFlushes = createLocalBlockFromTracesWithStats(b, ctx, cfg, r, w, "tenant-bench", traces, bStart, bEnd, false)
+				lastMeta, peakBuf, midFlushes = createLocalBlockFromTracesWithStats(b, cfg, r, w, "tenant-bench", traces, bStart, bEnd)
 			}
 			b.StopTimer()
 			if withIndex && lastMeta != nil {
@@ -616,7 +602,7 @@ func BenchmarkAttributeIndexWritePath(b *testing.B) {
 		}
 		var inputs []*backend.BlockMeta
 		for bi := range 4 {
-			inputs = append(inputs, createLocalBlockFromTraces(b, ctx, baseCfg, r, w, "tenant-compact", traces[bi*2500:(bi+1)*2500], bStart, bEnd, false))
+			inputs = append(inputs, createLocalBlockFromTraces(b, baseCfg, r, w, "tenant-compact", traces[bi*2500:(bi+1)*2500], bStart, bEnd))
 		}
 
 		variants := []struct {
@@ -720,7 +706,7 @@ func BenchmarkAttributeIndexWritePath(b *testing.B) {
 				var peakBuf, midFlushes int
 				b.ResetTimer()
 				for range b.N {
-					lastMeta, peakBuf, midFlushes = createLocalBlockFromTracesWithStats(b, ctx, cfg, r, w, "tenant-hc", hcTraces, bStart, bEnd, false)
+					lastMeta, peakBuf, midFlushes = createLocalBlockFromTracesWithStats(b, cfg, r, w, "tenant-hc", hcTraces, bStart, bEnd)
 				}
 				b.StopTimer()
 				if v.enabled {

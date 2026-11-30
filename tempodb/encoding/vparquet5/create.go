@@ -7,13 +7,18 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/go-kit/log/level"
 	"github.com/google/uuid"
 	"github.com/grafana/tempo/v3/pkg/dataquality"
 	tempo_io "github.com/grafana/tempo/v3/pkg/io"
+	util_log "github.com/grafana/tempo/v3/pkg/util/log"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/parquet-go/parquet-go"
 )
+
+// AWS S3 requires every multipart upload part except the last to be at least 5 MiB.
+const minAttributeIndexBackendFlushBytes = 5 * 1024 * 1024
 
 type backendWriter struct {
 	ctx      context.Context
@@ -212,6 +217,7 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		})
 		if err != nil {
 			sb.attrIndexErr = err
+			level.Warn(util_log.Logger).Log("msg", "failed to initialize inline attribute.index writer (failing open)", "blockID", uuid.UUID(newMeta.BlockID).String(), "tenantID", newMeta.TenantID, "err", err)
 			_ = aiBW.Close()
 			_ = aiW.Close()
 		} else {
@@ -229,6 +235,7 @@ func (b *streamingBlock) abortAttributeIndex(err error) {
 		return
 	}
 	b.attrIndexErr = err
+	level.Warn(util_log.Logger).Log("msg", "aborting inline attribute.index write (failing open)", "blockID", uuid.UUID(b.meta.BlockID).String(), "tenantID", b.meta.TenantID, "err", err)
 	b.attrIndex = nil
 	// Drop BufferedWriter without flushing buffered data to backend storage.
 	b.attrIndexBW = nil
@@ -247,10 +254,7 @@ func (b *streamingBlock) flushAttrIndexBufferIfLarge() {
 	if b.attrIndex == nil || b.attrIndexBW == nil {
 		return
 	}
-	limit := b.attrIndex.options.MaxBufferedBytes
-	if limit <= 0 {
-		return
-	}
+	limit := max(minAttributeIndexBackendFlushBytes, b.attrIndex.options.MaxBufferedBytes)
 	if b.attrIndexBW.Len() >= limit {
 		if err := b.attrIndexBW.Flush(); err != nil {
 			b.abortAttributeIndex(err)
@@ -328,8 +332,8 @@ func (b *streamingBlock) Flush() (int, error) {
 	if b.attrIndex != nil {
 		if err := b.attrIndex.EndRowGroup(); err != nil {
 			b.abortAttributeIndex(err)
-		} else if err := b.attrIndexBW.Flush(); err != nil {
-			b.abortAttributeIndex(err)
+		} else {
+			b.flushAttrIndexBufferIfLarge()
 		}
 	}
 
