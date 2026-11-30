@@ -219,6 +219,13 @@ curl -X POST -H "X-Scope-OrgID: 3" -H "If-Match: 1697726795401423" http://localh
 
 If the version doesn't match the version in the backend, the request is rejected with HTTP error 412.
 
+The backend checks the version atomically with the write on Google Cloud Storage.
+On Amazon S3, Tempo does the same with conditional writes, if the bucket supports them.
+When Tempo starts, it checks whether the S3 backend honours conditional writes.
+If it doesn't, for example on some S3-compatible servers, Tempo logs a warning and checks the version before the write instead.
+In that case, concurrent requests that modify the same overrides at the same time can overwrite each other.
+Azure Blob Storage and deleting overrides on S3 also check the version before the change, without an atomic guarantee.
+
 ### Conflicting runtime overrides check
 
 Overrides set through the user-configurable overrides take priority over runtime overrides.

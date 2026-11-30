@@ -58,6 +58,8 @@ type fakeBucket struct {
 	now      func() time.Time
 	// fail returns the error to answer an authorized request with, if any
 	fail func(r *http.Request) *fakeError
+	// conditional makes the bucket honour the If-Match and If-None-Match headers of PutObject
+	conditional bool
 
 	objects      map[string][]byte
 	uploads      map[string]map[int][]byte
@@ -68,6 +70,8 @@ type fakeBucket struct {
 	sessions     map[string]*fakeSession
 	authFailures []string
 	createdCount int
+	// conditionalPutCount is the number of PutObject requests with preconditions the bucket honoured
+	conditionalPutCount int
 }
 
 // fakeSession is a session of a fakeBucket, by its access key.
@@ -227,6 +231,9 @@ func (b *fakeBucket) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "":
 		b.copyObject(w, r, key)
 	case r.Method == http.MethodPut:
+		if b.conditional && !b.checkPreconditions(w, r, key) {
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			writeS3Error(w, http.StatusBadRequest, "IncompleteBody", err.Error())
@@ -505,6 +512,36 @@ func (b *fakeBucket) list(w http.ResponseWriter, query url.Values) {
 		}
 	}
 	_ = xml.NewEncoder(w).Encode(res)
+}
+
+// checkPreconditions writes the error for a PutObject request whose preconditions fail, and
+// returns false. Every object has the same ETag.
+func (b *fakeBucket) checkPreconditions(w http.ResponseWriter, r *http.Request, key string) bool {
+	ifMatch, ifNoneMatch := r.Header.Get("If-Match"), r.Header.Get("If-None-Match")
+	if ifMatch == "" && ifNoneMatch == "" {
+		return true
+	}
+
+	_, exists := b.objects[key]
+	switch {
+	case ifNoneMatch == "*" && exists:
+		writeS3Error(w, http.StatusPreconditionFailed, minio.PreconditionFailed, "At least one of the preconditions you specified did not hold.")
+	case ifMatch != "" && !exists:
+		writeS3Error(w, http.StatusNotFound, minio.NoSuchKey, "The specified key does not exist.")
+	case ifMatch != "" && ifMatch != `"etag"`:
+		writeS3Error(w, http.StatusPreconditionFailed, minio.PreconditionFailed, "At least one of the preconditions you specified did not hold.")
+	default:
+		b.conditionalPutCount++
+		return true
+	}
+	return false
+}
+
+// conditionalPuts returns the number of PutObject requests with preconditions that held.
+func (b *fakeBucket) conditionalPuts() int {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+	return b.conditionalPutCount
 }
 
 func (b *fakeBucket) getObject(w http.ResponseWriter, r *http.Request, key string) {
