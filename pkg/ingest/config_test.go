@@ -214,6 +214,7 @@ func TestCommonKafkaClientOptions_MultipleSeedBrokers(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 }
+
 func TestKafkaConfig_ProducerLingerFlag(t *testing.T) {
 	var cfg KafkaConfig
 	f := flag.NewFlagSet("test", flag.PanicOnError)
