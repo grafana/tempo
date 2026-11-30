@@ -951,8 +951,7 @@ func TestNextDroppedRetentionJobReleasesRegistration(t *testing.T) {
 
 	// Next drops the stale retention job and finds nothing else to hand out.
 	resp, err := s.Next(ctx, &tempopb.NextJobRequest{WorkerId: "test-worker"})
-	require.Error(t, err)
-	require.Equal(t, codes.NotFound, status.Code(err))
+	require.NoError(t, err)
 	require.Empty(t, resp.JobId, "the stale retention job must not be handed out")
 	require.Nil(t, s.work.GetJob(retJob.ID), "the dropped job must not be promoted to active")
 

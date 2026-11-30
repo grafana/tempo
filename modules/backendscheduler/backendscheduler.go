@@ -257,7 +257,7 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 	case <-timeoutCtx.Done():
 		metricJobsNotFound.WithLabelValues(req.WorkerId).Inc()
 
-		return &tempopb.NextJobResponse{}, status.Error(codes.NotFound, ErrNoJobsFound.Error())
+		return &tempopb.NextJobResponse{}, nil
 	}
 
 	// Loop so that stale jobs (whose preconditions no longer hold) can be
