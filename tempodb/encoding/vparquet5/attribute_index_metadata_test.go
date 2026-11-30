@@ -30,13 +30,13 @@ func (r *attributeIndexBackendReader) ReadRange(ctx context.Context, name string
 	return nil
 }
 
-func makeIndexedBackendBlock(t *testing.T, block *backendBlock, options AttributeIndexBuildOptions) (*backendBlock, common.SearchOptions) {
+func makeIndexedBackendBlock(t *testing.T, block *backendBlock) (*backendBlock, common.SearchOptions) {
 	t.Helper()
 	ctx := context.Background()
 	pf, _, err := block.openForSearch(ctx, common.DefaultSearchOptions())
 	require.NoError(t, err)
 	var object bytes.Buffer
-	_, err = BuildAttributeIndex(pf, block.meta, &object, options)
+	_, err = BuildAttributeIndex(pf, block.meta, &object, AttributeIndexBuildOptions{})
 	require.NoError(t, err)
 
 	indexed := newBackendBlock(block.meta, &attributeIndexBackendReader{Reader: block.r, object: object.Bytes()})
@@ -47,7 +47,7 @@ func makeIndexedBackendBlock(t *testing.T, block *backendBlock, options Attribut
 
 func TestAttributeIndexSearchTagsMatchesParquet(t *testing.T) {
 	block := makeBackendBlockWithTraces(t, []*Trace{fullyPopulatedTestTrace(common.ID{1}), fullyPopulatedTestTrace(common.ID{2})})
-	indexed, opts := makeIndexedBackendBlock(t, block, AttributeIndexBuildOptions{})
+	indexed, opts := makeIndexedBackendBlock(t, block)
 	ctx := context.Background()
 
 	for _, scope := range []traceql.AttributeScope{
@@ -78,7 +78,7 @@ func TestAttributeIndexSearchTagsMatchesParquet(t *testing.T) {
 
 func TestAttributeIndexSearchTagValuesMatchesParquet(t *testing.T) {
 	block := makeBackendBlockWithTraces(t, []*Trace{fullyPopulatedTestTrace(common.ID{1}), fullyPopulatedTestTrace(common.ID{2})})
-	indexed, opts := makeIndexedBackendBlock(t, block, AttributeIndexBuildOptions{})
+	indexed, opts := makeIndexedBackendBlock(t, block)
 	ctx := context.Background()
 
 	for _, identifier := range []string{
@@ -110,7 +110,7 @@ func TestAttributeIndexSearchTagValuesMatchesParquet(t *testing.T) {
 
 func TestAttributeIndexMetadataMatchesParquetForJobShard(t *testing.T) {
 	block := makeBackendBlockWithTraces(t, []*Trace{fullyPopulatedTestTrace(common.ID{1}), fullyPopulatedTestTrace(common.ID{2})})
-	indexed, opts := makeIndexedBackendBlock(t, block, AttributeIndexBuildOptions{})
+	indexed, opts := makeIndexedBackendBlock(t, block)
 	ctx := context.Background()
 
 	for _, shard := range []struct{ start, total int }{{0, 1}, {1, 1}} {
@@ -148,7 +148,7 @@ func TestAttributeIndexMetadataMatchesParquetForJobShard(t *testing.T) {
 
 func TestAttributeIndexTagValuesStopsAtCallback(t *testing.T) {
 	block := makeBackendBlockWithTraces(t, []*Trace{fullyPopulatedTestTrace(common.ID{1})})
-	indexed, opts := makeIndexedBackendBlock(t, block, AttributeIndexBuildOptions{})
+	indexed, opts := makeIndexedBackendBlock(t, block)
 	calls := 0
 	require.NoError(t, indexed.SearchTagValuesV2(context.Background(), traceql.MustParseIdentifier(".foo"), func(traceql.Static) bool {
 		calls++
@@ -159,7 +159,7 @@ func TestAttributeIndexTagValuesStopsAtCallback(t *testing.T) {
 
 func TestInspectAttributeIndex(t *testing.T) {
 	block := makeBackendBlockWithTraces(t, []*Trace{fullyPopulatedTestTrace(common.ID{1}), fullyPopulatedTestTrace(common.ID{2})})
-	indexed, opts := makeIndexedBackendBlock(t, block, AttributeIndexBuildOptions{})
+	indexed, opts := makeIndexedBackendBlock(t, block)
 	inspection, err := InspectAttributeIndex(context.Background(), indexed.r, block.meta, opts.AttributeIndexSize)
 	require.NoError(t, err)
 	require.Equal(t, opts.AttributeIndexSize, inspection.ObjectSizeBytes)
@@ -174,7 +174,7 @@ func TestInspectAttributeIndex(t *testing.T) {
 
 func TestAttributeIndexRejectsMismatchedBlock(t *testing.T) {
 	block := makeBackendBlockWithTraces(t, []*Trace{fullyPopulatedTestTrace(common.ID{1})})
-	indexed, opts := makeIndexedBackendBlock(t, block, AttributeIndexBuildOptions{})
+	indexed, opts := makeIndexedBackendBlock(t, block)
 	meta := *block.meta
 	meta.Size_++
 	indexed.meta = &meta

@@ -84,7 +84,7 @@ func BuildAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io.Wr
 		for scope := range attributeIndexScopeCount {
 			buffer := &buffers[scope]
 			if len(buffer.entries) > 0 && buffer.estimatedSize >= options.FlushBudgetBytes {
-				if err := writeAttributeIndexFlush(writer, attributeIndexScope(scope), buffer, &directory); err != nil {
+				if err := writeAttributeIndexFlush(writer, scope, buffer, &directory); err != nil {
 					return stats, fmt.Errorf("writing %s attribute index flush: %w", attributeIndexScope(scope), err)
 				}
 			}
@@ -92,8 +92,8 @@ func BuildAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io.Wr
 	}
 	for scope := range attributeIndexScopeCount {
 		if len(buffers[scope].entries) > 0 {
-			if err := writeAttributeIndexFlush(writer, attributeIndexScope(scope), &buffers[scope], &directory); err != nil {
-				return stats, fmt.Errorf("writing final %s attribute index flush: %w", attributeIndexScope(scope), err)
+			if err := writeAttributeIndexFlush(writer, scope, &buffers[scope], &directory); err != nil {
+				return stats, fmt.Errorf("writing final %s attribute index flush: %w", scope, err)
 			}
 		}
 	}

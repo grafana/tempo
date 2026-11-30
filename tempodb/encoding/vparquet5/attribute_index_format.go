@@ -194,11 +194,6 @@ func (e *attributeIndexEncoder) string(value string) {
 	_, _ = e.WriteString(value)
 }
 
-func (e *attributeIndexEncoder) bytes(value []byte) {
-	e.uvarint(uint64(len(value)))
-	_, _ = e.Write(value)
-}
-
 type attributeIndexDecoder struct {
 	data   []byte
 	offset int
@@ -619,14 +614,16 @@ func encodeAttributeIndexRun(entries []attributeIndexEntry, dictionary bool) (at
 	}
 	valueType := entries[0].valueType
 	rowGroups := make([]attributeIndexRunRowGroup, 0, 1)
+	previousRowGroup := entries[0].rowGroup
 	for i := range entries {
 		entry := &entries[i]
 		if entry.valueType != valueType {
 			return attributeIndexRunPayload{}, nil, errors.New("attribute index run contains multiple value types")
 		}
-		if i > 0 && entry.rowGroup < entries[i-1].rowGroup {
+		if entry.rowGroup < previousRowGroup {
 			return attributeIndexRunPayload{}, nil, errors.New("attribute index run row groups are not sorted")
 		}
+		previousRowGroup = entry.rowGroup
 		if len(rowGroups) == 0 || rowGroups[len(rowGroups)-1].rowGroup != entry.rowGroup {
 			rowGroups = append(rowGroups, attributeIndexRunRowGroup{rowGroup: entry.rowGroup, firstEntry: uint64(i)})
 		}
