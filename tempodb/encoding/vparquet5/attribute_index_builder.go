@@ -85,7 +85,7 @@ func BuildAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io.Wr
 			buffer := &buffers[scope]
 			if len(buffer.entries) > 0 && buffer.estimatedSize >= options.FlushBudgetBytes {
 				if err := writeAttributeIndexFlush(writer, scope, buffer, &directory); err != nil {
-					return stats, fmt.Errorf("writing %s attribute index flush: %w", attributeIndexScope(scope), err)
+					return stats, fmt.Errorf("writing %s attribute index flush: %w", scope, err)
 				}
 			}
 		}
