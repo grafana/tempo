@@ -493,6 +493,49 @@ func TestWorkerDropsJobUnknownToScheduler(t *testing.T) {
 	}
 }
 
+// TestWorkerRetriesJobReportOnTransientError verifies that a report the scheduler fails to take
+// for any reason other than NotFound is sent again until the scheduler accepts it.
+func TestWorkerRetriesJobReportOnTransientError(t *testing.T) {
+	limitCfg := overrides.Config{}
+	limitCfg.RegisterFlagsAndApplyDefaults(&flag.FlagSet{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	workerCfg, schedulerClientCfg, overridesSvc, _, store := setupDependencies(ctx, t, limitCfg)
+
+	w, err := New(workerCfg, schedulerClientCfg, store, overridesSvc, prometheus.NewRegistry())
+	require.NoError(t, err)
+
+	job := &tempopb.NextJobResponse{
+		JobId:  uuid.New().String(),
+		Type:   tempopb.JobType_JOB_TYPE_RETENTION,
+		Detail: tempopb.JobDetail{Tenant: tenant},
+	}
+	var reports []*tempopb.UpdateJobStatusRequest
+	w.backendScheduler = &mockScheduler{
+		next: func(_ context.Context, _ *tempopb.NextJobRequest, _ ...grpc.CallOption) (*tempopb.NextJobResponse, error) {
+			return job, nil
+		},
+		updateJob: func(_ context.Context, req *tempopb.UpdateJobStatusRequest, _ ...grpc.CallOption) (*tempopb.UpdateJobStatusResponse, error) {
+			reports = append(reports, req)
+			if len(reports) == 1 {
+				return &tempopb.UpdateJobStatusResponse{}, status.Error(codes.Unavailable, "error reading from server: connection reset by peer")
+			}
+			return &tempopb.UpdateJobStatusResponse{Success: true}, nil
+		},
+	}
+
+	retriesBefore := testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues())
+	require.NoError(t, w.processJobs(ctx))
+
+	require.Len(t, reports, 2, "a report that failed with Unavailable must be sent again")
+	for _, r := range reports {
+		require.Equal(t, job.JobId, r.JobId)
+		require.Equal(t, tempopb.JobStatus_JOB_STATUS_SUCCEEDED, r.Status)
+	}
+	require.Equal(t, retriesBefore+1, testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues()))
+}
+
 func TestIsSharded(t *testing.T) {
 	tests := []struct {
 		name     string

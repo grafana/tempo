@@ -447,7 +447,7 @@ func (w *BackendWorker) failJob(ctx context.Context, jobID string, errMsg string
 		Error:  errMsg,
 	})
 	if err != nil {
-		return fmt.Errorf("error marking job %q as failed: %w", jobID, err)
+		return fmt.Errorf("error marking job as failed: %w", err)
 	}
 
 	return fmt.Errorf("%s", errMsg)
