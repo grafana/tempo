@@ -1150,28 +1150,38 @@ func (b *backendBlock) Fetch(ctx context.Context, req traceql.FetchSpansRequest,
 		return traceql.FetchSpansResponse{}, err
 	}
 
+	beforeIndexBytes := b.attributeIndexBytesRead()
+	planner, err := b.openAttributeIndexPlanner(ctx, pf, opts)
+	if err != nil {
+		return traceql.FetchSpansResponse{}, fmt.Errorf("opening attribute index: %w", err)
+	}
+
 	rgs := rowGroupsFromFile(pf, opts)
 
-	iter, err := fetch(ctx, req, pf, rgs, b.meta.DedicatedColumns)
+	iter, err := fetchWithPlanner(ctx, req, pf, rgs, b.meta.DedicatedColumns, planner)
 	if err != nil {
 		return traceql.FetchSpansResponse{}, fmt.Errorf("creating fetch iter: %w", err)
 	}
 
+	totalBytes := func() uint64 {
+		return rr.BytesRead() + (b.attributeIndexBytesRead() - beforeIndexBytes)
+	}
+
 	// The span covers planning and iterator creation. The iterator is consumed
 	// lazily by the caller after this function returns; the deferred attribute
-	// below reads rr.BytesRead() at function exit (before iteration), so
+	// below reads totalBytes() at function exit (before iteration), so
 	// inspectedBytes on the span will under-report relative to the true bytes
 	// read during iteration. Cumulative bytes are available via Stats() on the
 	// returned response. This matches the existing backendBlock.Search pattern.
 	defer func() {
-		span.SetAttributes(attribute.Int64("inspectedBytes", int64(rr.BytesRead())))
+		span.SetAttributes(attribute.Int64("inspectedBytes", int64(totalBytes())))
 	}()
 
 	return traceql.FetchSpansResponse{
 		Results: iter,
 		Stats: func() traceql.FetchSpansStats {
 			// TODO(issue/1274): populate per-iterator and per-role counters.
-			return traceql.FetchSpansStats{Bytes: rr.BytesRead()}
+			return traceql.FetchSpansStats{Bytes: totalBytes()}
 		},
 	}, nil
 }
@@ -1673,7 +1683,11 @@ func (i *spansetIterator) Close() {
 //                                                            V
 
 func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
-	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
+	return fetchWithPlanner(ctx, req, pf, rowGroups, dc, nil)
+}
+
+func fetchWithPlanner(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns, planner *attributeIndexPlanner) (*spansetIterator, error) {
+	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler, planner)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
 	}
@@ -1681,7 +1695,7 @@ func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File,
 	if req.SecondPass != nil {
 		iter = newBridgeIterator(newRebatchIterator(iter), req.SecondPass)
 
-		iter, err = createAllIterator(ctx, iter, req.SecondPassConditions, false, 0, 0, rowGroups, pf, dc, req.SecondPassSelectAll, nil, nil)
+		iter, err = createAllIterator(ctx, iter, req.SecondPassConditions, false, 0, 0, rowGroups, pf, dc, req.SecondPassSelectAll, nil, nil, planner)
 		if err != nil {
 			return nil, fmt.Errorf("error creating second pass iterator: %w", err)
 		}
@@ -1701,6 +1715,10 @@ type categorizedConditions struct {
 
 // categorizeConditions categorizes conditions by scope
 func categorizeConditions(conditions []traceql.Condition) (*categorizedConditions, bool, error) {
+	return categorizeConditionsWithPlanner(conditions, nil)
+}
+
+func categorizeConditionsWithPlanner(conditions []traceql.Condition, planner *attributeIndexPlanner) (*categorizedConditions, bool, error) {
 	var mingled bool
 	var categorizedCond categorizedConditions
 
@@ -1710,6 +1728,8 @@ func categorizeConditions(conditions []traceql.Condition) (*categorizedCondition
 		if cond.Attribute.Scope == traceql.AttributeScopeNone {
 			if lookup, ok := intrinsicColumnLookups[cond.Attribute.Intrinsic]; ok {
 				scope = lookup.scope
+			} else if narrowed, ok := planner.resolveUnscopedScope(cond); ok {
+				scope = narrowed
 			}
 		}
 
@@ -1749,9 +1769,10 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	pf *parquet.File, dc backend.DedicatedColumns, selectAll bool,
 	traceSampler traceql.Sampler,
 	spanSampler traceql.Sampler,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	// categorize conditions by scope
-	catConditions, mingledConditions, err := categorizeConditions(conditions)
+	catConditions, mingledConditions, err := categorizeConditionsWithPlanner(conditions, planner)
 	if err != nil {
 		return nil, err
 	}
@@ -1783,7 +1804,7 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 		innerIterators = append(innerIterators, primaryIter)
 	}
 
-	eventIter, err := createEventIterator(makeIter, makeNilIter, catConditions.event, allConditions, dc, selectAll)
+	eventIter, err := createEventIterator(makeIter, makeNilIter, catConditions.event, allConditions, dc, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating event iterator: %w", err)
 	}
@@ -1791,7 +1812,7 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 		innerIterators = append(innerIterators, eventIter)
 	}
 
-	linkIter, err := createLinkIterator(makeIter, makeNilIter, catConditions.link, allConditions, selectAll)
+	linkIter, err := createLinkIterator(makeIter, makeNilIter, catConditions.link, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating link iterator: %w", err)
 	}
@@ -1799,17 +1820,17 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 		innerIterators = append(innerIterators, linkIter)
 	}
 
-	spanIter, err := createSpanIterator(makeIter, makeNilIter, innerIterators, catConditions.span, allConditions, dc, selectAll, spanSampler)
+	spanIter, err := createSpanIterator(makeIter, makeNilIter, innerIterators, catConditions.span, allConditions, dc, selectAll, spanSampler, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating span iterator: %w", err)
 	}
 
-	instrumentationIter, err := createInstrumentationIterator(makeIter, makeNilIter, spanIter, catConditions.instrumentation, allConditions, selectAll)
+	instrumentationIter, err := createInstrumentationIterator(makeIter, makeNilIter, spanIter, catConditions.instrumentation, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating scope iterator: %w", err)
 	}
 
-	resourceIter, err := createResourceIterator(makeIter, makeNilIter, instrumentationIter, catConditions.resource, batchRequireAtLeastOneMatchOverall, allConditions, dc, selectAll)
+	resourceIter, err := createResourceIterator(makeIter, makeNilIter, instrumentationIter, catConditions.resource, batchRequireAtLeastOneMatchOverall, allConditions, dc, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating resource iterator: %w", err)
 	}
@@ -1817,7 +1838,7 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	return createTraceIterator(makeIter, resourceIter, catConditions.trace, start, end, allConditions, selectAll, traceSampler)
 }
 
-func createEventIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.Condition, allConditions bool, dedicatedColumns backend.DedicatedColumns, selectAll bool) (parquetquery.Iterator, error) {
+func createEventIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.Condition, allConditions bool, dedicatedColumns backend.DedicatedColumns, selectAll bool, planner *attributeIndexPlanner) (parquetquery.Iterator, error) {
 	if len(conditions) == 0 {
 		return nil, nil
 	}
@@ -1859,11 +1880,11 @@ func createEventIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.
 				if !existsIters.add(c.ColumnPath, existsCond.Op) {
 					continue
 				}
-				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, c.ColumnPath,
+				existsIter, err := createDedicatedExistenceIteratorWithPlanner(makeIter, makeNilIter, existsCond, c.ColumnPath,
 					DefinitionLevelResourceSpansILSSpanEvent, columnPathEventAttrKey, func() (parquetquery.Iterator, error) {
 						return createAttributeIterator(makeIter, []traceql.Condition{existsCond}, DefinitionLevelResourceSpansILSSpanEventAttrs,
-							columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool, false, false)
-					})
+							columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool, false, false, planner)
+					}, planner)
 				if err != nil {
 					return nil, fmt.Errorf("creating event existence iterator: %w", err)
 				}
@@ -1899,7 +1920,7 @@ func createEventIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.
 	}
 
 	attrIter, err := createAttributeIterator(makeIter, genericConditions, DefinitionLevelResourceSpansILSSpanEventAttrs,
-		columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool, allConditions, selectAll)
+		columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating event attribute iterator: %w", err)
 	}
@@ -1943,7 +1964,7 @@ func createEventIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.
 	return parquetquery.NewLeftJoinIterator(DefinitionLevelResourceSpansILSSpanEvent, required, iters, eventCol, parquetquery.WithPool(pqEventPool))
 }
 
-func createLinkIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.Condition, allConditions, selectAll bool) (parquetquery.Iterator, error) {
+func createLinkIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.Condition, allConditions, selectAll bool, planner *attributeIndexPlanner) (parquetquery.Iterator, error) {
 	if len(conditions) == 0 {
 		return nil, nil
 	}
@@ -1981,7 +2002,7 @@ func createLinkIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.C
 	}
 
 	attrIter, err := createAttributeIterator(makeIter, genericConditions, DefinitionLevelResourceSpansILSSpanLinkAttrs,
-		columnPathLinkAttrKey, columnPathLinkAttrString, columnPathLinkAttrInt, columnPathLinkAttrDouble, columnPathLinkAttrBool, allConditions, selectAll)
+		columnPathLinkAttrKey, columnPathLinkAttrString, columnPathLinkAttrInt, columnPathLinkAttrDouble, columnPathLinkAttrBool, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating link attribute iterator: %w", err)
 	}
@@ -2025,7 +2046,7 @@ func createLinkIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.C
 // createSpanIterator iterates through all span-level columns, groups them into rows representing
 // one span each.  Spans are returned that match any of the given conditions.
 func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parquetquery.Iterator, conditions []traceql.Condition, allConditions bool, dedicatedColumns backend.DedicatedColumns, selectAll bool,
-	sampler traceql.Sampler,
+	sampler traceql.Sampler, planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		columnSelectAs          = map[string]string{}
@@ -2231,11 +2252,11 @@ func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parqu
 				if !existsIters.add(c.ColumnPath, existsCond.Op) {
 					continue
 				}
-				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, c.ColumnPath,
+				existsIter, err := createDedicatedExistenceIteratorWithPlanner(makeIter, makeNilIter, existsCond, c.ColumnPath,
 					DefinitionLevelResourceSpansILSSpan, columnPathSpanAttrKey, func() (parquetquery.Iterator, error) {
 						return createAttributeIterator(makeIter, []traceql.Condition{existsCond}, DefinitionLevelResourceSpansILSSpanAttrs,
-							columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool, false, false)
-					})
+							columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool, false, false, planner)
+					}, planner)
 				if err != nil {
 					return nil, fmt.Errorf("creating span existence iterator: %w", err)
 				}
@@ -2312,7 +2333,7 @@ func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parqu
 	}
 
 	attrIter, err := createAttributeIterator(makeIter, genericConditions, DefinitionLevelResourceSpansILSSpanAttrs,
-		columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool, allConditions, selectAll)
+		columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating span attribute iterator: %w", err)
 	}
@@ -2364,7 +2385,7 @@ func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parqu
 	return parquetquery.NewLeftJoinIterator(DefinitionLevelResourceSpansILSSpan, required, iters, spanCol, parquetquery.WithPool(pqSpanPool))
 }
 
-func createInstrumentationIterator(makeIter, makeNilIter makeIterFn, spanIterator parquetquery.Iterator, conditions []traceql.Condition, allConditions, selectAll bool) (parquetquery.Iterator, error) {
+func createInstrumentationIterator(makeIter, makeNilIter makeIterFn, spanIterator parquetquery.Iterator, conditions []traceql.Condition, allConditions, selectAll bool, planner *attributeIndexPlanner) (parquetquery.Iterator, error) {
 	var (
 		iters             = []parquetquery.Iterator{}
 		genericConditions []traceql.Condition
@@ -2412,7 +2433,7 @@ func createInstrumentationIterator(makeIter, makeNilIter makeIterFn, spanIterato
 	}
 
 	attrIter, err := createAttributeIterator(makeIter, genericConditions, DefinitionLevelInstrumentationScopeAttrs,
-		columnPathInstrumentationAttrKey, columnPathInstrumentationAttrString, columnPathInstrumentationAttrInt, columnPathInstrumentationAttrDouble, columnPathInstrumentationAttrBool, allConditions, selectAll)
+		columnPathInstrumentationAttrKey, columnPathInstrumentationAttrString, columnPathInstrumentationAttrInt, columnPathInstrumentationAttrDouble, columnPathInstrumentationAttrBool, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating instrumentation attribute iterator: %w", err)
 	}
@@ -2453,7 +2474,7 @@ func createInstrumentationIterator(makeIter, makeNilIter makeIterFn, spanIterato
 // createResourceIterator iterates through all resourcespans-level (batch-level) columns, groups them into rows representing
 // one batch each. It builds on top of the span iterator, and turns the groups of spans and resource-level values into
 // spansets. Spansets are returned that match any of the given conditions.
-func createResourceIterator(makeIter, makeNilIter makeIterFn, instrumentationIterator parquetquery.Iterator, conditions []traceql.Condition, requireAtLeastOneMatchOverall, allConditions bool, dedicatedColumns backend.DedicatedColumns, selectAll bool) (parquetquery.Iterator, error) {
+func createResourceIterator(makeIter, makeNilIter makeIterFn, instrumentationIterator parquetquery.Iterator, conditions []traceql.Condition, requireAtLeastOneMatchOverall, allConditions bool, dedicatedColumns backend.DedicatedColumns, selectAll bool, planner *attributeIndexPlanner) (parquetquery.Iterator, error) {
 	var (
 		columnSelectAs    = map[string]string{}
 		columnPredicates  = map[string][]parquetquery.Predicate{}
@@ -2510,11 +2531,11 @@ func createResourceIterator(makeIter, makeNilIter makeIterFn, instrumentationIte
 				if !existsIters.add(c.ColumnPath, existsCond.Op) {
 					continue
 				}
-				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, c.ColumnPath,
+				existsIter, err := createDedicatedExistenceIteratorWithPlanner(makeIter, makeNilIter, existsCond, c.ColumnPath,
 					DefinitionLevelResourceSpans, columnPathResourceAttrKey, func() (parquetquery.Iterator, error) {
 						return createAttributeIterator(makeIter, []traceql.Condition{existsCond}, DefinitionLevelResourceAttrs,
-							columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool, false, false)
-					})
+							columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool, false, false, planner)
+					}, planner)
 				if err != nil {
 					return nil, fmt.Errorf("creating resource existence iterator: %w", err)
 				}
@@ -2568,7 +2589,7 @@ func createResourceIterator(makeIter, makeNilIter makeIterFn, instrumentationIte
 	}
 
 	attrIter, err := createAttributeIterator(makeIter, genericConditions, DefinitionLevelResourceAttrs,
-		columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool, allConditions, selectAll)
+		columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool, allConditions, selectAll, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating span attribute iterator: %w", err)
 	}
@@ -3182,6 +3203,26 @@ func hasAttr(attrs []attrVal, a traceql.Attribute) bool {
 func createDedicatedExistenceIterator(makeIter, makeNilIter makeIterFn, cond traceql.Condition, columnPath string,
 	definitionLevel int, keyPath string, newGenericIter func() (parquetquery.Iterator, error),
 ) (parquetquery.Iterator, error) {
+	return createDedicatedExistenceIteratorWithPlanner(makeIter, makeNilIter, cond, columnPath, definitionLevel, keyPath, newGenericIter, nil)
+}
+
+func createDedicatedExistenceIteratorWithPlanner(makeIter, makeNilIter makeIterFn, cond traceql.Condition, columnPath string,
+	definitionLevel int, keyPath string, newGenericIter func() (parquetquery.Iterator, error),
+	planner *attributeIndexPlanner,
+) (parquetquery.Iterator, error) {
+	if planner != nil && planner.isCleanDedicatedKey(keyPath, cond.Attribute.Name) {
+		switch cond.Op {
+		case traceql.OpExists:
+			return makeIter(columnPath, &parquetquery.SkipNilsPredicate{}, cond.Attribute.Name), nil
+		case traceql.OpNotExists:
+			return newDefinedAtLevelIterator(makeIter(columnPath, parquetquery.NewNilValuePredicate(), cond.Attribute.Name), definitionLevel), nil
+		case traceql.OpNone:
+			return makeIter(columnPath, nil, cond.Attribute.Name), nil
+		default:
+			return nil, fmt.Errorf("unexpected operator %s for dedicated column existence", cond.Op)
+		}
+	}
+
 	switch cond.Op {
 	case traceql.OpExists:
 		genericIter, err := newGenericIter()
@@ -3225,6 +3266,7 @@ func createAttributeIterator(makeIter makeIterFn, conditions []traceql.Condition
 	definitionLevel int,
 	keyPath, strPath, intPath, floatPath, boolPath string,
 	allConditions bool, selectAll bool,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	skipNils := &parquetquery.SkipNilsPredicate{}
 
@@ -3310,18 +3352,58 @@ func createAttributeIterator(makeIter makeIterFn, conditions []traceql.Condition
 		}
 	}
 
-	var valueIters []parquetquery.Iterator
+	numTypes := 0
+	var strPred, intPred, fltPred, boolPred parquetquery.Predicate
 	if len(attrStringPreds) > 0 {
-		valueIters = append(valueIters, makeIter(strPath, orIfNeeded(attrStringPreds), "string"))
+		numTypes++
+		strPred = orIfNeeded(attrStringPreds)
 	}
 	if len(attrIntPreds) > 0 {
-		valueIters = append(valueIters, makeIter(intPath, orIfNeeded(attrIntPreds), "int"))
+		numTypes++
+		intPred = orIfNeeded(attrIntPreds)
 	}
 	if len(attrFltPreds) > 0 {
-		valueIters = append(valueIters, makeIter(floatPath, orIfNeeded(attrFltPreds), "float"))
+		numTypes++
+		fltPred = orIfNeeded(attrFltPreds)
 	}
 	if len(boolPreds) > 0 {
-		valueIters = append(valueIters, makeIter(boolPath, orIfNeeded(boolPreds), "bool"))
+		numTypes++
+		boolPred = orIfNeeded(boolPreds)
+	}
+	if numTypes == 0 {
+		return nil, nil
+	}
+
+	if planner != nil {
+		iter, ok, err := planner.planAttributeIterator(
+			attrKeys,
+			strPred, intPred, fltPred, boolPred,
+			len(attrStringPreds) > 0, len(attrIntPreds) > 0, len(attrFltPreds) > 0, len(boolPreds) > 0,
+			allConditions && numTypes == 1,
+			definitionLevel,
+			keyPath, strPath, intPath, floatPath, boolPath,
+			&attributeCollector{}, nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return iter, nil
+		}
+	}
+
+	var valueIters []parquetquery.Iterator
+	if len(attrStringPreds) > 0 {
+		valueIters = append(valueIters, makeIter(strPath, strPred, "string"))
+	}
+	if len(attrIntPreds) > 0 {
+		valueIters = append(valueIters, makeIter(intPath, intPred, "int"))
+	}
+	if len(attrFltPreds) > 0 {
+		valueIters = append(valueIters, makeIter(floatPath, fltPred, "float"))
+	}
+	if len(boolPreds) > 0 {
+		valueIters = append(valueIters, makeIter(boolPath, boolPred, "bool"))
 	}
 
 	if len(valueIters) > 0 {
