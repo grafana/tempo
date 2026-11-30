@@ -273,7 +273,6 @@ func TestUpdateJobWaitsForWorkCache(t *testing.T) {
 	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
 
-	// The scheduler before the restart assigns a job and persists it to the local work cache.
 	before, err := New(cfg, store, limits, rr, ww)
 	require.NoError(t, err)
 	j := &work.Job{
@@ -287,7 +286,6 @@ func TestUpdateJobWaitsForWorkCache(t *testing.T) {
 	before.work.StartJob(j.ID)
 	require.NoError(t, before.work.FlushToLocal(ctx, cfg.LocalWorkPath, []string{j.ID}))
 
-	// The worker reports the job to the restarted scheduler before it has finished starting.
 	after, err := New(cfg, store, limits, rr, ww)
 	require.NoError(t, err)
 	type answer struct {

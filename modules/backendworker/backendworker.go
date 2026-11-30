@@ -41,7 +41,6 @@ const (
 
 var ringOp = ring.NewOp([]ring.InstanceState{ring.ACTIVE}, nil)
 
-// errJobUnknown is returned when the scheduler answers a job report with NotFound.
 var errJobUnknown = errors.New("scheduler has no record of the job")
 
 type BackendWorker struct {
@@ -453,8 +452,6 @@ func (w *BackendWorker) failJob(ctx context.Context, jobID string, errMsg string
 	return fmt.Errorf("%s", errMsg)
 }
 
-// updateJob reports a job's status to the scheduler. It returns an error wrapping errJobUnknown,
-// without retrying, when the scheduler has no record of the job.
 func (w *BackendWorker) updateJob(ctx context.Context, req *tempopb.UpdateJobStatusRequest) error {
 	return w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
 		_, err := w.backendScheduler.UpdateJob(ctx, req)
@@ -545,7 +542,6 @@ func (w *BackendWorker) callSchedulerWithBackoff(ctx context.Context, f func(con
 				}
 
 				if errors.Is(err, errJobUnknown) {
-					// The scheduler has no record of the job, so asking again cannot succeed.
 					return err
 				}
 

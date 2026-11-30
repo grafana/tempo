@@ -394,7 +394,7 @@ func TestWorkerDropsJobUnknownToScheduler(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	workerCfg, schedulerClientCfg, overridesSvc, _, store := setupDependencies(ctx, t, limitCfg)
-	workerCfg.FinishOnShutdownTimeout = 0 // stop with the test context, not 30s after it
+	workerCfg.FinishOnShutdownTimeout = 0
 
 	compactionJob, err := nextFuncWithJob(store, tenant)(ctx, nil)
 	require.NoError(t, err)
