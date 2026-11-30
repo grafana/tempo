@@ -29,6 +29,12 @@ type BlockConfig struct {
 
 	// used internally. If true, the block will be created by default with the nocompact flag set.
 	CreateWithNoCompactFlag bool `yaml:"-"`
+
+	// Experimental attribute.index streaming write options (opt-in; fail-open on safety limits).
+	AttributeIndexEnabled          bool `yaml:"-"`
+	AttributeIndexMaxBufferedBytes int  `yaml:"-"` // 0 uses default 32 MiB mid-RG safety cap
+	AttributeIndexMaxUniqueKeys    int  `yaml:"-"` // 0 uses default 65536
+	AttributeIndexMaxBytes         int  `yaml:"-"` // 0 means no size cap
 }
 
 func (cfg *BlockConfig) RegisterFlagsAndApplyDefaults(prefix string, f *flag.FlagSet) {

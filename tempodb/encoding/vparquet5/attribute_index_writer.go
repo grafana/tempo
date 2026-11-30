@@ -16,15 +16,30 @@ import (
 )
 
 const (
-	attributeIndexValueTypeCount  = 5
-	attributeIndexDictSwitchCount = 4096
+	attributeIndexValueTypeCount      = 5
+	attributeIndexEarlySwitchCount    = 512
+	attributeIndexDictSwitchCount     = 4096
+	attributeIndexMaxRecycledBufBytes = 1024 * 1024
+	defaultAttributeIndexMaxBuffered  = 32 * 1024 * 1024
+	defaultAttributeIndexMaxKeys      = 65536
 )
+
+var errAttributeIndexLimitExceeded = errors.New("attribute index safety limit exceeded")
 
 // attributeIndexWriterOptions configures incremental attribute index generation.
 type attributeIndexWriterOptions struct {
 	// FlushBudgetBytes bounds buffered bytes per scope before flushing at a row-group boundary.
 	// Zero flushes every scope at every row-group boundary (row-group-aligned flushes).
 	FlushBudgetBytes int
+	// MaxBufferedBytes triggers a mid-row-group safety flush at trace boundaries whenever total
+	// buffered bytes across scopes reach this cap. Zero disables mid-row-group flushes.
+	MaxBufferedBytes int
+	// MaxUniqueKeys aborts index generation (fail-open) if distinct keys across the block exceed
+	// this threshold, protecting against key cardinality bombs. Zero disables the limit.
+	MaxUniqueKeys int
+	// MaxIndexBytes aborts index generation (fail-open) if the written index exceeds this size.
+	// Zero disables the limit.
+	MaxIndexBytes int
 	// IncludeIterators writes per-RG topology and per-run owners/attrIdx/elemIdx sections
 	// gated by attributeIndexFeatureIterators.
 	IncludeIterators bool
@@ -49,6 +64,11 @@ type attributeIndexWriter struct {
 	topoEncodeBuf     []byte
 	snappyDst         []byte
 	dictScratch       attributeIndexEncoder
+	runFreeList       []*attributeIndexRunBuilder
+	blockKeys         map[string]struct{}
+	limitExceeded     bool
+	peakBufferedBytes int
+	midRGFlushes      int
 }
 
 type attributeIndexDedicatedSpec struct {
@@ -66,32 +86,35 @@ type attributeIndexScopeWriter struct {
 }
 
 type attributeIndexRunBuilder struct {
-	keyID      uint32
-	key        string
-	scope      attributeIndexScope
-	valueType  attributeIndexValueType
-	column     bool
-	count      uint64
-	rowGroups  []attributeIndexRunRowGroup
-	lastRG     uint32
-	hasRG      bool
-	useDict    bool
-	strDict    map[string]uint32
-	strVals    []string
-	intDict    map[int64]uint32
-	intVals    []int64
-	dblDict    map[uint64]uint32
-	dblVals    []uint64
-	boolDict   [2]int32
-	boolVals   []bool
-	codesBuf   []byte
-	rawBuf     []byte
-	lastOwner  uint32
-	hasOwner   bool
-	ownersBuf  []byte
-	attrIdxBuf []byte
-	elemIdxBuf []byte
-	hasArray   bool
+	keyID       uint32
+	key         string
+	scope       attributeIndexScope
+	valueType   attributeIndexValueType
+	column      bool
+	count       uint64
+	rowGroups   []attributeIndexRunRowGroup
+	lastRG      uint32
+	hasRG       bool
+	useDict     bool
+	strDict     map[string]uint32
+	strVals     []string
+	lastStr     string
+	lastStrCode uint32
+	hasLastStr  bool
+	intDict     map[int64]uint32
+	intVals     []int64
+	dblDict     map[uint64]uint32
+	dblVals     []uint64
+	boolDict    [2]int32
+	boolVals    []bool
+	codesBuf    []byte
+	rawBuf      []byte
+	lastOwner   uint32
+	hasOwner    bool
+	ownersBuf   []byte
+	attrIdxBuf  []byte
+	elemIdxBuf  []byte
+	hasArray    bool
 }
 
 type attributeIndexRowGroupTopologyData struct {
@@ -210,6 +233,9 @@ func newAttributeIndexWriter(meta *backend.BlockMeta, schema *parquet.Schema, ou
 	for scope := range attributeIndexScopeCount {
 		w.scopes[scope].keys = make(map[string]uint32)
 	}
+	if options.MaxUniqueKeys > 0 {
+		w.blockKeys = make(map[string]struct{}, min(options.MaxUniqueKeys, 256))
+	}
 
 	initDedicated := func(scope attributeIndexScope, dcScope backend.DedicatedColumnScope) {
 		mapping := dedicatedColumnsToColumnMapping(meta.DedicatedColumns, dcScope)
@@ -302,6 +328,107 @@ func (w *attributeIndexWriter) takeOwner(scope attributeIndexScope) (uint32, err
 	return owner, nil
 }
 
+func (w *attributeIndexWriter) trackBlockKey(key string) {
+	if w.blockKeys == nil {
+		return
+	}
+	if _, exists := w.blockKeys[key]; exists {
+		return
+	}
+	w.blockKeys[key] = struct{}{}
+	if len(w.blockKeys) > w.options.MaxUniqueKeys {
+		w.limitExceeded = true
+	}
+}
+
+func (w *attributeIndexWriter) acquireRunBuilder(keyID uint32, key string, scope attributeIndexScope, valueType attributeIndexValueType, column bool) *attributeIndexRunBuilder {
+	var run *attributeIndexRunBuilder
+	if n := len(w.runFreeList); n > 0 {
+		run = w.runFreeList[n-1]
+		w.runFreeList[n-1] = nil
+		w.runFreeList = w.runFreeList[:n-1]
+	} else {
+		run = &attributeIndexRunBuilder{}
+	}
+	run.keyID = keyID
+	run.key = key
+	run.scope = scope
+	run.valueType = valueType
+	run.column = column
+	run.count = 0
+	run.rowGroups = run.rowGroups[:0]
+	run.lastRG = 0
+	run.hasRG = false
+	run.useDict = true
+	run.hasLastStr = false
+	run.lastStr = ""
+	run.lastStrCode = 0
+	run.boolDict = [2]int32{-1, -1}
+	run.lastOwner = 0
+	run.hasOwner = false
+	run.hasArray = false
+	return run
+}
+
+func (w *attributeIndexWriter) recycleRunBuilder(run *attributeIndexRunBuilder) {
+	run.key = ""
+	run.lastStr = ""
+	run.hasLastStr = false
+	if run.strDict != nil {
+		if len(run.strDict) > 1024 {
+			run.strDict = nil
+		} else {
+			clear(run.strDict)
+		}
+	}
+	if cap(run.strVals) > 1024 {
+		run.strVals = nil
+	} else {
+		clear(run.strVals)
+		run.strVals = run.strVals[:0]
+	}
+	if run.intDict != nil {
+		if len(run.intDict) > 1024 {
+			run.intDict = nil
+		} else {
+			clear(run.intDict)
+		}
+	}
+	if cap(run.intVals) > 1024 {
+		run.intVals = nil
+	} else {
+		run.intVals = run.intVals[:0]
+	}
+	if run.dblDict != nil {
+		if len(run.dblDict) > 1024 {
+			run.dblDict = nil
+		} else {
+			clear(run.dblDict)
+		}
+	}
+	if cap(run.dblVals) > 1024 {
+		run.dblVals = nil
+	} else {
+		run.dblVals = run.dblVals[:0]
+	}
+	run.boolVals = run.boolVals[:0]
+	resetBuf := func(b []byte) []byte {
+		if cap(b) > attributeIndexMaxRecycledBufBytes {
+			return nil
+		}
+		return b[:0]
+	}
+	run.codesBuf = resetBuf(run.codesBuf)
+	run.rawBuf = resetBuf(run.rawBuf)
+	run.ownersBuf = resetBuf(run.ownersBuf)
+	run.attrIdxBuf = resetBuf(run.attrIdxBuf)
+	run.elemIdxBuf = resetBuf(run.elemIdxBuf)
+	run.rowGroups = nil // transferred to directory.Runs
+	if len(w.runFreeList) < 1024 {
+		w.runFreeList = append(w.runFreeList, run)
+	}
+}
+
 func (w *attributeIndexWriter) getRun(scope attributeIndexScope, keyBytes []byte, keyStr string, valueType attributeIndexValueType, column bool) *attributeIndexRunBuilder {
 	sw := &w.scopes[scope]
 	var keyID uint32
@@ -315,6 +442,7 @@ func (w *attributeIndexWriter) getRun(scope attributeIndexScope, keyBytes []byte
 			sw.keyNames = append(sw.keyNames, copied)
 			sw.slots = append(sw.slots, [2][attributeIndexValueTypeCount]*attributeIndexRunBuilder{})
 			sw.estimatedBytes += len(copied) + 64
+			w.trackBlockKey(copied)
 		}
 	} else {
 		keyID, ok = sw.keys[keyStr]
@@ -324,6 +452,7 @@ func (w *attributeIndexWriter) getRun(scope attributeIndexScope, keyBytes []byte
 			sw.keyNames = append(sw.keyNames, keyStr)
 			sw.slots = append(sw.slots, [2][attributeIndexValueTypeCount]*attributeIndexRunBuilder{})
 			sw.estimatedBytes += len(keyStr) + 64
+			w.trackBlockKey(keyStr)
 		}
 	}
 
@@ -335,18 +464,56 @@ func (w *attributeIndexWriter) getRun(scope attributeIndexScope, keyBytes []byte
 	if run != nil {
 		return run
 	}
-	run = &attributeIndexRunBuilder{
-		keyID:     keyID,
-		key:       sw.keyNames[keyID],
-		scope:     scope,
-		valueType: valueType,
-		column:    column,
-		useDict:   true,
-		boolDict:  [2]int32{-1, -1},
-	}
+	run = w.acquireRunBuilder(keyID, sw.keyNames[keyID], scope, valueType, column)
 	sw.slots[keyID][colIdx][valueType] = run
 	sw.activeRuns = append(sw.activeRuns, run)
 	return run
+}
+
+func (w *attributeIndexWriter) totalEstimatedBytes() int {
+	total := 0
+	for scope := range attributeIndexScopeCount {
+		total += w.scopes[scope].estimatedBytes
+	}
+	return total
+}
+
+// maybeFlushMidRowGroup enforces MaxUniqueKeys and MaxBufferedBytes at trace boundaries.
+func (w *attributeIndexWriter) maybeFlushMidRowGroup() error {
+	if w.limitExceeded {
+		return errAttributeIndexLimitExceeded
+	}
+	total := w.totalEstimatedBytes()
+	if total > w.peakBufferedBytes {
+		w.peakBufferedBytes = total
+	}
+	for w.options.MaxBufferedBytes > 0 && total >= w.options.MaxBufferedBytes {
+		bestScope := attributeIndexScope(0)
+		bestBytes := 0
+		for scope := range attributeIndexScopeCount {
+			sw := &w.scopes[scope]
+			if len(sw.activeRuns) > 0 && sw.estimatedBytes > bestBytes {
+				bestBytes = sw.estimatedBytes
+				bestScope = scope
+			}
+		}
+		if bestBytes == 0 {
+			break
+		}
+		if err := w.flushScope(bestScope); err != nil {
+			return err
+		}
+		w.midRGFlushes++
+		total -= bestBytes
+	}
+	return nil
+}
+
+func appendSmallUvarint(buf []byte, v uint64) []byte {
+	if v < 0x80 {
+		return append(buf, byte(v))
+	}
+	return binary.AppendUvarint(buf, v)
 }
 
 func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, owner uint32, attrIdx int32, elemIdx uint32) int {
@@ -367,12 +534,12 @@ func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, ow
 		run.lastOwner = owner
 		run.hasOwner = true
 		before := len(run.ownersBuf)
-		run.ownersBuf = binary.AppendUvarint(run.ownersBuf, uint64(delta))
+		run.ownersBuf = appendSmallUvarint(run.ownersBuf, uint64(delta))
 		added += len(run.ownersBuf) - before
 
 		if !run.column {
 			before = len(run.attrIdxBuf)
-			run.attrIdxBuf = binary.AppendUvarint(run.attrIdxBuf, uint64(attrIdx))
+			run.attrIdxBuf = appendSmallUvarint(run.attrIdxBuf, uint64(attrIdx))
 			added += len(run.attrIdxBuf) - before
 		}
 		if elemIdx > 0 || run.hasArray {
@@ -382,7 +549,7 @@ func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, ow
 				added += int(run.count)
 			}
 			before = len(run.elemIdxBuf)
-			run.elemIdxBuf = binary.AppendUvarint(run.elemIdxBuf, uint64(elemIdx))
+			run.elemIdxBuf = appendSmallUvarint(run.elemIdxBuf, uint64(elemIdx))
 			added += len(run.elemIdxBuf) - before
 		}
 	}
@@ -396,47 +563,64 @@ func (w *attributeIndexWriter) addPresence(scope attributeIndexScope, keyBytes [
 	w.scopes[scope].estimatedBytes += added
 }
 
+func shouldSwitchDictToRaw(count, distinct uint64) bool {
+	if count == attributeIndexEarlySwitchCount {
+		return distinct*20 >= count*19 // >= 95% unique at 512 entries
+	}
+	if count == attributeIndexDictSwitchCount {
+		return distinct*10 >= count*9 // >= 90% unique at 4096 entries
+	}
+	return false
+}
+
 func (w *attributeIndexWriter) addString(scope attributeIndexScope, keyBytes []byte, keyStr string, column bool, owner uint32, attrIdx int32, elemIdx uint32, valBytes []byte, valStr string) {
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexString, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
 	if run.useDict {
-		if run.strDict == nil {
-			run.strDict = make(map[string]uint32, 8)
-		}
 		var code uint32
-		var ok bool
-		if valBytes != nil {
-			code, ok = run.strDict[string(valBytes)]
-			if !ok {
-				copied := string(valBytes)
-				code = uint32(len(run.strVals))
-				run.strDict[copied] = code
-				run.strVals = append(run.strVals, copied)
-				added += len(copied) + 32
-			}
+		if run.hasLastStr && ((valBytes != nil && string(valBytes) == run.lastStr) || (valBytes == nil && valStr == run.lastStr)) {
+			code = run.lastStrCode
 		} else {
-			code, ok = run.strDict[valStr]
-			if !ok {
-				code = uint32(len(run.strVals))
-				run.strDict[valStr] = code
-				run.strVals = append(run.strVals, valStr)
-				added += len(valStr) + 32
+			if run.strDict == nil {
+				run.strDict = make(map[string]uint32, 8)
 			}
+			var ok bool
+			if valBytes != nil {
+				code, ok = run.strDict[string(valBytes)]
+				if !ok {
+					copied := string(valBytes)
+					code = uint32(len(run.strVals))
+					run.strDict[copied] = code
+					run.strVals = append(run.strVals, copied)
+					added += len(copied) + 32
+				}
+			} else {
+				code, ok = run.strDict[valStr]
+				if !ok {
+					code = uint32(len(run.strVals))
+					run.strDict[valStr] = code
+					run.strVals = append(run.strVals, valStr)
+					added += len(valStr) + 32
+				}
+			}
+			run.lastStr = run.strVals[code]
+			run.lastStrCode = code
+			run.hasLastStr = true
 		}
 		before := len(run.codesBuf)
-		run.codesBuf = binary.AppendUvarint(run.codesBuf, uint64(code))
+		run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
 		added += len(run.codesBuf) - before
 
-		if run.count == attributeIndexDictSwitchCount && uint64(len(run.strVals))*10 >= run.count*9 {
+		if shouldSwitchDictToRaw(run.count, uint64(len(run.strVals))) {
 			run.switchStringToRaw()
 		}
 	} else {
 		before := len(run.rawBuf)
 		if valBytes != nil {
-			run.rawBuf = binary.AppendUvarint(run.rawBuf, uint64(len(valBytes)))
+			run.rawBuf = appendSmallUvarint(run.rawBuf, uint64(len(valBytes)))
 			run.rawBuf = append(run.rawBuf, valBytes...)
 		} else {
-			run.rawBuf = binary.AppendUvarint(run.rawBuf, uint64(len(valStr)))
+			run.rawBuf = appendSmallUvarint(run.rawBuf, uint64(len(valStr)))
 			run.rawBuf = append(run.rawBuf, valStr...)
 		}
 		added += len(run.rawBuf) - before
@@ -459,6 +643,8 @@ func (r *attributeIndexRunBuilder) switchStringToRaw() {
 	r.useDict = false
 	r.strDict = nil
 	r.strVals = nil
+	r.lastStr = ""
+	r.hasLastStr = false
 	r.codesBuf = nil
 }
 
@@ -477,10 +663,10 @@ func (w *attributeIndexWriter) addInt(scope attributeIndexScope, keyBytes []byte
 			added += 24
 		}
 		before := len(run.codesBuf)
-		run.codesBuf = binary.AppendUvarint(run.codesBuf, uint64(code))
+		run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
 		added += len(run.codesBuf) - before
 
-		if run.count == attributeIndexDictSwitchCount && uint64(len(run.intVals))*10 >= run.count*9 {
+		if shouldSwitchDictToRaw(run.count, uint64(len(run.intVals))) {
 			run.switchIntToRaw()
 		}
 	} else {
@@ -523,10 +709,10 @@ func (w *attributeIndexWriter) addDouble(scope attributeIndexScope, keyBytes []b
 			added += 24
 		}
 		before := len(run.codesBuf)
-		run.codesBuf = binary.AppendUvarint(run.codesBuf, uint64(code))
+		run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
 		added += len(run.codesBuf) - before
 
-		if run.count == attributeIndexDictSwitchCount && uint64(len(run.dblVals))*10 >= run.count*9 {
+		if shouldSwitchDictToRaw(run.count, uint64(len(run.dblVals))) {
 			run.switchDoubleToRaw()
 		}
 	} else {
@@ -661,7 +847,7 @@ func (w *attributeIndexWriter) AddTrace(trace *Trace) error {
 			}
 		}
 	}
-	return nil
+	return w.maybeFlushMidRowGroup()
 }
 
 func (w *attributeIndexWriter) addGenericAttrsFromTrace(scope attributeIndexScope, owner uint32, attrs []Attribute) error {
@@ -797,12 +983,18 @@ func (w *attributeIndexWriter) EndRowGroup() error {
 	if !w.rowGroupHasTraces {
 		return nil
 	}
+	if total := w.totalEstimatedBytes(); total > w.peakBufferedBytes {
+		w.peakBufferedBytes = total
+	}
 	if w.options.IncludeIterators {
 		topoOffset := w.output.offset
 		compressed, rawLen := encodeAttributeIndexTopology(&w.topology, w.topoEncodeBuf, w.snappyDst)
 		w.snappyDst = compressed[:0]
 		if err := writeAttributeIndexBytes(w.output, compressed); err != nil {
 			return fmt.Errorf("writing attribute index topology: %w", err)
+		}
+		if w.options.MaxIndexBytes > 0 && w.output.offset > uint64(w.options.MaxIndexBytes) {
+			return errAttributeIndexLimitExceeded
 		}
 		var ownerCount [attributeIndexScopeCount]uint32
 		for scope := range attributeIndexScopeCount {
@@ -887,16 +1079,23 @@ func (w *attributeIndexWriter) flushScope(scope attributeIndexScope) error {
 		flush.RunCount++
 		w.directory.Stats.Entries += runRecord.EntryCount
 		w.directory.Stats.RunBytes += runRecord.Length
+		w.recycleRunBuilder(r)
 	}
 
 	flush.Length = w.output.offset - flush.Offset
 	w.directory.Flushes = append(w.directory.Flushes, flush)
 
 	clear(sw.keys)
+	clear(sw.keyNames)
 	sw.keyNames = sw.keyNames[:0]
+	clear(sw.slots)
 	sw.slots = sw.slots[:0]
+	clear(sw.activeRuns)
 	sw.activeRuns = sw.activeRuns[:0]
 	sw.estimatedBytes = 0
+	if w.options.MaxIndexBytes > 0 && w.output.offset > uint64(w.options.MaxIndexBytes) {
+		return errAttributeIndexLimitExceeded
+	}
 	return nil
 }
 
@@ -1058,6 +1257,10 @@ func (w *attributeIndexWriter) Complete(dataSize uint64, footerSize uint32, foot
 	finalizeAttributeIndexKeys(&w.directory)
 	directoryOffset := w.output.offset
 	encodedDirectory := marshalAttributeIndexDirectory(&w.directory)
+	totalSize := directoryOffset + uint64(len(encodedDirectory)) + attributeIndexTrailerSize
+	if w.options.MaxIndexBytes > 0 && totalSize > uint64(w.options.MaxIndexBytes) {
+		return stats, errAttributeIndexLimitExceeded
+	}
 	if err := writeAttributeIndexBytes(w.output, encodedDirectory); err != nil {
 		return stats, fmt.Errorf("writing attribute index directory: %w", err)
 	}
@@ -1310,7 +1513,7 @@ func (w *attributeIndexWriter) AddRaw(row parquet.Row) error {
 		}
 	}
 
-	return nil
+	return w.maybeFlushMidRowGroup()
 }
 
 func recordRawParentTopology(vals []parquet.Value, parentLevel int, childBase uint32, dst *[]uint32) {
@@ -1332,6 +1535,21 @@ func recordRawParentTopology(vals []parquet.Value, parentLevel int, childBase ui
 	}
 }
 
+func advanceParquetRepeatedSlice(vals []parquet.Value, idx, valRep, valDef int) (int, int, int) {
+	if idx >= len(vals) {
+		return 0, 0, idx
+	}
+	start := idx
+	idx++
+	for idx < len(vals) && vals[idx].RepetitionLevel() == valRep {
+		idx++
+	}
+	if vals[start].DefinitionLevel() == valDef {
+		return start, idx, idx
+	}
+	return 0, 0, idx
+}
+
 func (w *attributeIndexWriter) addRawGenericScope(scope attributeIndexScope, slices [][]parquet.Value, cols *attributeIndexRawGenericCols) error {
 	keys := slices[cols.keyCol]
 	strVals := slices[cols.strCol]
@@ -1346,27 +1564,13 @@ func (w *attributeIndexWriter) addRawGenericScope(scope attributeIndexScope, sli
 	valRep := cols.valRep
 	valDef := cols.valDef
 
-	advanceSlice := func(vals []parquet.Value, idx *int) (int, int) {
-		if *idx >= len(vals) {
-			return 0, 0
-		}
-		start := *idx
-		*idx++
-		for *idx < len(vals) && vals[*idx].RepetitionLevel() == valRep {
-			*idx++
-		}
-		if vals[start].DefinitionLevel() == valDef {
-			return start, *idx
-		}
-		return 0, 0
-	}
-
 	for k := range keys {
 		kv := &keys[k]
-		strStart, strEnd := advanceSlice(strVals, &strIdx)
-		intStart, intEnd := advanceSlice(intVals, &intIdx)
-		dblStart, dblEnd := advanceSlice(dblVals, &dblIdx)
-		boolStart, boolEnd := advanceSlice(boolVals, &boolIdx)
+		var strStart, strEnd, intStart, intEnd, dblStart, dblEnd, boolStart, boolEnd int
+		strStart, strEnd, strIdx = advanceParquetRepeatedSlice(strVals, strIdx, valRep, valDef)
+		intStart, intEnd, intIdx = advanceParquetRepeatedSlice(intVals, intIdx, valRep, valDef)
+		dblStart, dblEnd, dblIdx = advanceParquetRepeatedSlice(dblVals, dblIdx, valRep, valDef)
+		boolStart, boolEnd, boolIdx = advanceParquetRepeatedSlice(boolVals, boolIdx, valRep, valDef)
 
 		def := kv.DefinitionLevel()
 		if def < cols.ownerRep {
