@@ -16,8 +16,8 @@ issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  A backend-scheduler that restarts without its `local_work_path` forgets the jobs it assigned since its last backend flush, and answered their reports with NotFound. The worker retried those reports indefinitely and took no other job.
-  The backend-scheduler now answers job reports only after it has reloaded its work cache on startup, so a worker never drops a job the scheduler is about to load.
+  A backend-scheduler that restarts without its `local_work_path` forgets the jobs it assigned since its last backend flush, and answers their reports with NotFound. The worker retried those reports indefinitely and took no other job.
+  On startup, the backend-scheduler now waits up to `job_timeout` for its work cache to load before it answers a job report, and answers Unavailable if the cache is still not loaded. A worker therefore doesn't drop a job that the scheduler is about to load.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: ShikhJohari
