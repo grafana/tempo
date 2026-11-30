@@ -35,12 +35,10 @@ const (
 	labelTenant = "tenant"
 )
 
-var (
-	levelDesc = prometheus.NewDesc(
-		"tempo_query_frontend_query_budget_level",
-		"Units left in the query budget bucket of a tenant. Negative values are debt that has to refill before queries are admitted again.",
-		[]string{labelTenant}, nil,
-	)
+var levelDesc = prometheus.NewDesc(
+	"tempo_query_frontend_query_budget_level",
+	"Units left in the query budget bucket of a tenant. Negative values are debt that has to refill before queries are admitted again.",
+	[]string{labelTenant}, nil,
 )
 
 // Limits are the per-tenant limits of the query budget.
