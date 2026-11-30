@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -23,6 +24,35 @@ type attributeIndexReader struct {
 	directory     attributeIndexDirectory
 	directorySize uint64
 	bytesRead     atomic.Uint64
+
+	topologyMu    sync.Mutex
+	topologyCache map[uint32]*attributeIndexRowGroupTopologyData
+
+	// Iterator planner telemetry counters.
+	iteratorsChosen          atomic.Uint64
+	iteratorsPrunedEmpty     atomic.Uint64
+	iteratorsFallbackParquet atomic.Uint64
+	dedicatedPrunedClean     atomic.Uint64
+	runsDictPruned           atomic.Uint64
+	unscopedNarrowed         atomic.Uint64
+}
+
+func (i *attributeIndexReader) hasIterators() bool {
+	return i != nil && i.directory.FeatureFlags&attributeIndexFeatureIterators != 0
+}
+
+func (i *attributeIndexReader) hasGenericKey(scope attributeIndexScope, keyName string) bool {
+	key, _ := i.lookup(keyName)
+	return key != nil && key.GenericTypes[scope] != 0
+}
+
+func (i *attributeIndexReader) hasAnyKey(scope attributeIndexScope, keyName string) bool {
+	if scope == attributeIndexScopeResource && keyName == LabelServiceName {
+		// Required resource.service.name may be empty string, which is omitted from the index.
+		return true
+	}
+	key, _ := i.lookup(keyName)
+	return key != nil && (key.GenericTypes[scope] != 0 || key.ColumnTypes[scope] != 0)
 }
 
 func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.BlockMeta, objectSize uint64) (*attributeIndexReader, error) {
@@ -43,11 +73,12 @@ func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.Blo
 	if err != nil {
 		return nil, fmt.Errorf("reading attribute index header: %w", err)
 	}
+	headerFlags := binary.LittleEndian.Uint16(header[14:])
 	if !bytes.Equal(header[:8], attributeIndexMagic[:]) ||
 		binary.LittleEndian.Uint16(header[8:]) != attributeIndexFormatVersion ||
 		binary.LittleEndian.Uint16(header[10:]) != attributeIndexDirectoryVersion ||
 		binary.LittleEndian.Uint16(header[12:]) != attributeIndexRunVersion ||
-		binary.LittleEndian.Uint16(header[14:]) != 0 {
+		headerFlags&^attributeIndexFeatureIterators != 0 {
 		return nil, errors.New("unsupported attribute index header")
 	}
 
@@ -58,6 +89,9 @@ func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.Blo
 	trailer, err := parseAttributeIndexTrailer(trailerData)
 	if err != nil {
 		return nil, err
+	}
+	if trailer.FeatureFlags != headerFlags {
+		return nil, errors.New("attribute index header and trailer feature flags mismatch")
 	}
 	if trailer.DirectoryOffset < attributeIndexHeaderSize || trailer.DirectoryOffset > objectSize ||
 		trailer.DirectoryLength != objectSize-attributeIndexTrailerSize-trailer.DirectoryOffset {
@@ -71,9 +105,13 @@ func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.Blo
 	if err != nil {
 		return nil, fmt.Errorf("decoding attribute index directory: %w", err)
 	}
+	if directory.FeatureFlags != headerFlags {
+		return nil, errors.New("attribute index directory feature flags mismatch")
+	}
 	index.directory = directory
 	index.directorySize = trailer.DirectoryLength
 	index.dataEnd = trailer.DirectoryOffset
+	index.topologyCache = make(map[uint32]*attributeIndexRowGroupTopologyData)
 	if err := index.validate(meta); err != nil {
 		return nil, fmt.Errorf("validating attribute index: %w", err)
 	}
@@ -113,6 +151,21 @@ func (i *attributeIndexReader) validate(meta *backend.BlockMeta) error {
 	if i.directory.RowGroups == 0 && meta.TotalObjects != 0 {
 		return errors.New("attribute index has no row groups")
 	}
+	hasIterators := i.hasIterators()
+	if hasIterators {
+		if uint32(len(i.directory.RowGroupMetas)) != i.directory.RowGroups {
+			return errors.New("attribute index row-group metadata count mismatch")
+		}
+		for pos := range i.directory.RowGroupMetas {
+			rg := &i.directory.RowGroupMetas[pos]
+			if rg.TopologyLength > 0 && (rg.TopologyOffset < attributeIndexHeaderSize || rg.TopologyOffset > i.dataEnd || rg.TopologyLength > i.dataEnd-rg.TopologyOffset) {
+				return errors.New("attribute index row-group topology is outside object bounds")
+			}
+			if rg.TopologyRawLength > attributeIndexMaxStringSize {
+				return errors.New("attribute index row-group topology exceeds size limit")
+			}
+		}
+	}
 	for position := range i.directory.Keys {
 		if position > 0 && i.directory.Keys[position-1].Key >= i.directory.Keys[position].Key {
 			return errors.New("attribute index keys are not strictly sorted")
@@ -150,13 +203,30 @@ func (i *attributeIndexReader) validate(meta *backend.BlockMeta) error {
 			return errors.New("attribute index run is outside object bounds")
 		}
 		remainingLength := run.Length
-		for _, section := range []struct {
+		sections := []struct {
 			length    uint64
 			rawLength uint64
 		}{
 			{run.DictionaryLength, run.DictionaryRawLength},
 			{run.ValuesLength, run.ValuesRawLength},
-		} {
+		}
+		if hasIterators {
+			sections = append(sections,
+				struct {
+					length    uint64
+					rawLength uint64
+				}{run.OwnersLength, run.OwnersRawLength},
+				struct {
+					length    uint64
+					rawLength uint64
+				}{run.AttrIndexLength, run.AttrIndexRawLength},
+				struct {
+					length    uint64
+					rawLength uint64
+				}{run.ElemIndexLength, run.ElemIndexRawLength},
+			)
+		}
+		for _, section := range sections {
 			if section.length > remainingLength || section.rawLength > attributeIndexMaxStringSize {
 				return errors.New("attribute index run has invalid section lengths")
 			}
@@ -164,6 +234,12 @@ func (i *attributeIndexReader) validate(meta *backend.BlockMeta) error {
 		}
 		if remainingLength != 0 {
 			return errors.New("attribute index run sections do not cover its body")
+		}
+		if hasIterators && (run.OwnersLength == 0 || run.OwnersRawLength == 0) {
+			return errors.New("attribute index iterator run has no owners")
+		}
+		if hasIterators && !run.Column && (run.AttrIndexLength == 0 || run.AttrIndexRawLength == 0) {
+			return errors.New("attribute index generic iterator run has no attribute indexes")
 		}
 		if run.ValueType == attributeIndexPresence {
 			if run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {

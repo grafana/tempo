@@ -21,6 +21,8 @@ const (
 	attributeIndexMaxDirectorySize = 1 << 30
 	attributeIndexMaxEntries       = 1 << 30
 	attributeIndexMaxStringSize    = 1 << 30
+
+	attributeIndexFeatureIterators uint16 = 1
 )
 
 var (
@@ -76,7 +78,27 @@ type attributeIndexRun struct {
 	ValuesLength        uint64
 	ValuesRawLength     uint64
 	ValuesChecksum      uint32
+	OwnersLength        uint64
+	OwnersRawLength     uint64
+	OwnersChecksum      uint32
+	AttrIndexLength     uint64
+	AttrIndexRawLength  uint64
+	AttrIndexChecksum   uint32
+	ElemIndexLength     uint64
+	ElemIndexRawLength  uint64
+	ElemIndexChecksum   uint32
 	RowGroups           []attributeIndexRunRowGroup
+}
+
+type attributeIndexRowGroupMeta struct {
+	FirstTrace        uint32
+	TraceCount        uint32
+	FirstOwner        [attributeIndexScopeCount]uint32
+	OwnerCount        [attributeIndexScopeCount]uint32
+	TopologyOffset    uint64
+	TopologyLength    uint64
+	TopologyRawLength uint64
+	TopologyChecksum  uint32
 }
 
 type attributeIndexStats struct {
@@ -85,36 +107,49 @@ type attributeIndexStats struct {
 }
 
 type attributeIndexDirectory struct {
-	Source    attributeIndexSource
-	RowGroups uint32
-	Keys      []attributeIndexKey
-	Flushes   []attributeIndexFlush
-	Runs      []attributeIndexRun
-	Stats     attributeIndexStats
+	FeatureFlags  uint16
+	Source        attributeIndexSource
+	RowGroups     uint32
+	RowGroupMetas []attributeIndexRowGroupMeta
+	Keys          []attributeIndexKey
+	Flushes       []attributeIndexFlush
+	Runs          []attributeIndexRun
+	Stats         attributeIndexStats
 }
 
 type attributeIndexTrailer struct {
 	DirectoryOffset uint64
 	DirectoryLength uint64
+	FeatureFlags    uint16
 }
 
 func writeAttributeIndexHeader(w io.Writer) error {
+	return writeAttributeIndexHeaderWithFlags(w, 0)
+}
+
+func writeAttributeIndexHeaderWithFlags(w io.Writer, featureFlags uint16) error {
 	header := make([]byte, attributeIndexHeaderSize)
 	copy(header, attributeIndexMagic[:])
 	binary.LittleEndian.PutUint16(header[8:], attributeIndexFormatVersion)
 	binary.LittleEndian.PutUint16(header[10:], attributeIndexDirectoryVersion)
 	binary.LittleEndian.PutUint16(header[12:], attributeIndexRunVersion)
+	binary.LittleEndian.PutUint16(header[14:], featureFlags)
 	_, err := w.Write(header)
 	return err
 }
 
 func writeAttributeIndexTrailer(w io.Writer, directoryOffset, directoryLength uint64) error {
+	return writeAttributeIndexTrailerWithFlags(w, directoryOffset, directoryLength, 0)
+}
+
+func writeAttributeIndexTrailerWithFlags(w io.Writer, directoryOffset, directoryLength uint64, featureFlags uint16) error {
 	trailer := make([]byte, attributeIndexTrailerSize)
 	binary.LittleEndian.PutUint64(trailer, directoryOffset)
 	binary.LittleEndian.PutUint64(trailer[8:], directoryLength)
 	binary.LittleEndian.PutUint16(trailer[16:], attributeIndexFormatVersion)
 	binary.LittleEndian.PutUint16(trailer[18:], attributeIndexDirectoryVersion)
 	binary.LittleEndian.PutUint16(trailer[20:], attributeIndexRunVersion)
+	binary.LittleEndian.PutUint16(trailer[22:], featureFlags)
 	copy(trailer[24:], attributeIndexTrailerMagic[:])
 	_, err := w.Write(trailer)
 	return err
@@ -140,9 +175,11 @@ func parseAttributeIndexTrailer(data []byte) (attributeIndexTrailer, error) {
 		binary.LittleEndian.Uint16(data[20:]) != attributeIndexRunVersion {
 		return trailer, errors.New("unsupported attribute index version")
 	}
-	if binary.LittleEndian.Uint16(data[22:]) != 0 {
+	featureFlags := binary.LittleEndian.Uint16(data[22:])
+	if featureFlags&^attributeIndexFeatureIterators != 0 {
 		return trailer, errors.New("unsupported attribute index feature flags")
 	}
+	trailer.FeatureFlags = featureFlags
 	trailer.DirectoryOffset = binary.LittleEndian.Uint64(data)
 	trailer.DirectoryLength = binary.LittleEndian.Uint64(data[8:])
 	if trailer.DirectoryLength > attributeIndexMaxDirectorySize {
@@ -304,8 +341,9 @@ func (d *attributeIndexDecoder) count(limit uint64) (int, error) {
 
 func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 	var e attributeIndexEncoder
+	hasIterators := directory.FeatureFlags&attributeIndexFeatureIterators != 0
 	e.uint16(attributeIndexDirectoryVersion)
-	e.uint16(0)
+	e.uint16(directory.FeatureFlags)
 	e.string(directory.Source.TenantID)
 	_, _ = e.Write(directory.Source.BlockID[:])
 	e.uint64(directory.Source.DataSize)
@@ -316,6 +354,22 @@ func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 	e.uint8(directory.Source.Scopes)
 	e.uint8(0)
 	e.uvarint(uint64(directory.RowGroups))
+	if hasIterators {
+		e.uvarint(uint64(len(directory.RowGroupMetas)))
+		for i := range directory.RowGroupMetas {
+			rg := &directory.RowGroupMetas[i]
+			e.uvarint(uint64(rg.FirstTrace))
+			e.uvarint(uint64(rg.TraceCount))
+			for scope := range attributeIndexScopeCount {
+				e.uvarint(uint64(rg.FirstOwner[scope]))
+				e.uvarint(uint64(rg.OwnerCount[scope]))
+			}
+			e.uint64(rg.TopologyOffset)
+			e.uint64(rg.TopologyLength)
+			e.uint64(rg.TopologyRawLength)
+			e.uint32(rg.TopologyChecksum)
+		}
+	}
 	e.uvarint(uint64(len(directory.Keys)))
 	for i := range directory.Keys {
 		key := &directory.Keys[i]
@@ -361,6 +415,17 @@ func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 		e.uint64(run.ValuesLength)
 		e.uint64(run.ValuesRawLength)
 		e.uint32(run.ValuesChecksum)
+		if hasIterators {
+			e.uint64(run.OwnersLength)
+			e.uint64(run.OwnersRawLength)
+			e.uint32(run.OwnersChecksum)
+			e.uint64(run.AttrIndexLength)
+			e.uint64(run.AttrIndexRawLength)
+			e.uint32(run.AttrIndexChecksum)
+			e.uint64(run.ElemIndexLength)
+			e.uint64(run.ElemIndexRawLength)
+			e.uint32(run.ElemIndexChecksum)
+		}
 		e.uvarint(uint64(len(run.RowGroups)))
 		for _, rowGroup := range run.RowGroups {
 			e.uvarint(uint64(rowGroup.rowGroup))
@@ -389,9 +454,11 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 	if err != nil {
 		return directory, err
 	}
-	if flags != 0 {
+	if flags&^attributeIndexFeatureIterators != 0 {
 		return directory, errors.New("unsupported attribute index directory flags")
 	}
+	directory.FeatureFlags = flags
+	hasIterators := flags&attributeIndexFeatureIterators != 0
 	if directory.Source.TenantID, err = d.string(); err != nil {
 		return directory, err
 	}
@@ -435,6 +502,57 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		return directory, errors.New("too many attribute index row groups")
 	}
 	directory.RowGroups = uint32(rowGroups)
+
+	if hasIterators {
+		rgMetaCount, err := d.count(uint64(directory.RowGroups))
+		if err != nil {
+			return directory, err
+		}
+		directory.RowGroupMetas = make([]attributeIndexRowGroupMeta, rgMetaCount)
+		for i := range directory.RowGroupMetas {
+			rg := &directory.RowGroupMetas[i]
+			firstTrace, err := d.uvarint()
+			if err != nil {
+				return directory, err
+			}
+			traceCount, err := d.uvarint()
+			if err != nil {
+				return directory, err
+			}
+			if firstTrace > math.MaxUint32 || traceCount > math.MaxUint32 {
+				return directory, errors.New("attribute index row group trace count overflows uint32")
+			}
+			rg.FirstTrace = uint32(firstTrace)
+			rg.TraceCount = uint32(traceCount)
+			for scope := range attributeIndexScopeCount {
+				firstOwner, err := d.uvarint()
+				if err != nil {
+					return directory, err
+				}
+				ownerCount, err := d.uvarint()
+				if err != nil {
+					return directory, err
+				}
+				if firstOwner > math.MaxUint32 || ownerCount > math.MaxUint32 {
+					return directory, errors.New("attribute index row group owner count overflows uint32")
+				}
+				rg.FirstOwner[scope] = uint32(firstOwner)
+				rg.OwnerCount[scope] = uint32(ownerCount)
+			}
+			if rg.TopologyOffset, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if rg.TopologyLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if rg.TopologyRawLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if rg.TopologyChecksum, err = d.uint32(); err != nil {
+				return directory, err
+			}
+		}
+	}
 
 	keyCount, err := d.count(attributeIndexMaxEntries)
 	if err != nil {
@@ -562,6 +680,35 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		}
 		if run.ValuesChecksum, err = d.uint32(); err != nil {
 			return directory, err
+		}
+		if hasIterators {
+			if run.OwnersLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if run.OwnersRawLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if run.OwnersChecksum, err = d.uint32(); err != nil {
+				return directory, err
+			}
+			if run.AttrIndexLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if run.AttrIndexRawLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if run.AttrIndexChecksum, err = d.uint32(); err != nil {
+				return directory, err
+			}
+			if run.ElemIndexLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if run.ElemIndexRawLength, err = d.uint64(); err != nil {
+				return directory, err
+			}
+			if run.ElemIndexChecksum, err = d.uint32(); err != nil {
+				return directory, err
+			}
 		}
 		rowGroupCount, err := d.count(uint64(directory.RowGroups))
 		if err != nil {
