@@ -16,7 +16,8 @@ import (
 // buildMetricsTraces spreads realistic traces across a 30-minute window with
 // properly populated StartTimeRounded* columns so TraceQL Metrics time-window
 // pushdown, step bucketing, and SpanStartTime drivers behave identically to production.
-func buildMetricsTraces(numTraces, spansPerTrace int, spilledDedicated bool) ([]*Trace, backend.DedicatedColumns, time.Time, time.Time) {
+func buildMetricsTraces(numTraces int, spilledDedicated bool) ([]*Trace, backend.DedicatedColumns, time.Time, time.Time) {
+	const spansPerTrace = 10
 	traces, dcs := buildRealisticBenchTraces(numTraces, spansPerTrace, spilledDedicated)
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	totalSpans := numTraces * spansPerTrace
@@ -116,7 +117,7 @@ func TestAttributeIndexTraceQLMetricsEquivalence(t *testing.T) {
 			mode = "spilled"
 		}
 		t.Run(mode, func(t *testing.T) {
-			traces, dcs, blockStart, blockEnd := buildMetricsTraces(400, 10, spilled)
+			traces, dcs, blockStart, blockEnd := buildMetricsTraces(400, spilled)
 			pqBlock, idxBlock, _, idxOpts, _ := buildMultiRGTestBlock(t, traces, 100, dcs, attributeIndexWriterOptions{
 				FlushBudgetBytes: 0,
 				IncludeIterators: true,
@@ -174,7 +175,7 @@ func TestAttributeIndexTraceQLMetricsEquivalence(t *testing.T) {
 
 func BenchmarkAttributeIndexMetrics(b *testing.B) {
 	// 100,000 spans (10,000 traces x 10 spans) across 4 RGs over a 30-minute window.
-	traces, dcs, blockStart, blockEnd := buildMetricsTraces(10_000, 10, false)
+	traces, dcs, blockStart, blockEnd := buildMetricsTraces(10_000, false)
 	pqBlock, idxBlock, counting, idxOpts, pqSize := buildMultiRGTestBlock(b, traces, 2500, dcs, attributeIndexWriterOptions{
 		FlushBudgetBytes: 0,
 		IncludeIterators: true,
@@ -182,7 +183,7 @@ func BenchmarkAttributeIndexMetrics(b *testing.B) {
 	pqCounting := pqBlock.r.(*countingAttributeIndexReader)
 	pqOpts := common.DefaultSearchOptions()
 
-	spilledTraces, _, spStart, spEnd := buildMetricsTraces(10_000, 10, true)
+	spilledTraces, _, spStart, spEnd := buildMetricsTraces(10_000, true)
 	pqSpilled, idxSpilled, countingSpilled, idxSpilledOpts, _ := buildMultiRGTestBlock(b, spilledTraces, 2500, dcs, attributeIndexWriterOptions{
 		FlushBudgetBytes: 0,
 		IncludeIterators: true,

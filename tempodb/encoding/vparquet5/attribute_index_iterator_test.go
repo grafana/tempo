@@ -200,22 +200,17 @@ func normalizeTraceQLSpan(s traceql.Span, conds []traceql.Condition) normalizedS
 	return ns
 }
 
-func collectFetchSpansOnly(t *testing.T, b *backendBlock, req traceql.FetchSpansRequest, opts common.SearchOptions, forceIndex bool) ([]normalizedSpan, uint64) {
+func collectFetchSpansOnly(t *testing.T, b *backendBlock, req traceql.FetchSpansRequest, opts common.SearchOptions, forceIndex bool) []normalizedSpan {
 	t.Helper()
 	ctx := context.Background()
-	var (
-		iter       traceql.SpanIterator
-		totalBytes func() uint64
-	)
+	var iter traceql.SpanIterator
 	if !forceIndex {
 		resp, err := b.FetchSpans(ctx, req, opts)
 		require.NoError(t, err)
 		iter = resp.Results
-		totalBytes = func() uint64 { return resp.Stats().Bytes }
 	} else {
-		pf, rr, err := b.openForSearch(ctx, opts)
+		pf, _, err := b.openForSearch(ctx, opts)
 		require.NoError(t, err)
-		before := b.attributeIndexBytesRead()
 		planner, err := b.openAttributeIndexPlanner(ctx, pf, opts)
 		require.NoError(t, err)
 		require.NotNil(t, planner)
@@ -223,7 +218,6 @@ func collectFetchSpansOnly(t *testing.T, b *backendBlock, req traceql.FetchSpans
 		rawIter, err := fetchSpansWithPlanner(ctx, req, pf, rowGroupsFromFile(pf, opts), b.meta.DedicatedColumns, planner)
 		require.NoError(t, err)
 		iter = rawIter
-		totalBytes = func() uint64 { return rr.BytesRead() + (b.attributeIndexBytesRead() - before) }
 	}
 	defer iter.Close()
 
@@ -237,7 +231,7 @@ func collectFetchSpansOnly(t *testing.T, b *backendBlock, req traceql.FetchSpans
 		out = append(out, normalizeTraceQLSpan(sp, req.Conditions))
 	}
 	sortNormalizedSpans(out)
-	return out, totalBytes()
+	return out
 }
 
 func sortNormalizedSpans(spans []normalizedSpan) {
@@ -469,11 +463,11 @@ func TestAttributeIndexIteratorEquivalence(t *testing.T) {
 						require.Equal(t, wantFetch, gotForcedFetch, "Fetch forced-index mismatch for %s", tc.query)
 
 						// FetchSpans equivalence: auto planner AND forced index!
-						wantSpans, _ := collectFetchSpansOnly(t, parquetBlock, req, pqOpts, false)
-						gotAutoSpans, _ := collectFetchSpansOnly(t, indexedBlock, req, idxOpts, false)
+						wantSpans := collectFetchSpansOnly(t, parquetBlock, req, pqOpts, false)
+						gotAutoSpans := collectFetchSpansOnly(t, indexedBlock, req, idxOpts, false)
 						require.Equal(t, wantSpans, gotAutoSpans, "FetchSpans auto mismatch for %s", tc.query)
 
-						gotForcedSpans, _ := collectFetchSpansOnly(t, indexedBlock, req, idxOpts, true)
+						gotForcedSpans := collectFetchSpansOnly(t, indexedBlock, req, idxOpts, true)
 						require.Equal(t, wantSpans, gotForcedSpans, "FetchSpans forced-index mismatch for %s", tc.query)
 					})
 				}
@@ -696,8 +690,8 @@ func TestAttributeIndexIteratorShardedRowGroups(t *testing.T) {
 			got, _ := collectFetchSpans(t, indexedBlock, req, shardedIdxOpts, true)
 			require.Equal(t, want, got, "sharded Fetch mismatch shard=%+v query=%s", sh, q)
 
-			wantSpans, _ := collectFetchSpansOnly(t, parquetBlock, req, pqOpts, false)
-			gotSpans, _ := collectFetchSpansOnly(t, indexedBlock, req, shardedIdxOpts, true)
+			wantSpans := collectFetchSpansOnly(t, parquetBlock, req, pqOpts, false)
+			gotSpans := collectFetchSpansOnly(t, indexedBlock, req, shardedIdxOpts, true)
 			require.Equal(t, wantSpans, gotSpans, "sharded FetchSpans mismatch shard=%+v query=%s", sh, q)
 		}
 	}
@@ -817,8 +811,10 @@ func buildRealisticBenchTraces(numTraces, spansPerTrace int, spilledDedicated bo
 	clusters := []string{"prod-us-east-1", "prod-us-west-2", "prod-eu-west-1", "prod-ap-south-1"}
 	methods := []string{"GET", "POST", "PUT", "DELETE"}
 	codes := []int64{200, 200, 200, 200, 200, 201, 400, 404, 500}
-	errCodes := []string{"E_CONN", "E_RATE", "E_AUTH", "E_PARSE", "E_BUSY", "E_RETRY", "E_QUOTA", "E_EOF", "E_BAD", "E_LOCK",
-		"E_MEM", "E_NET", "E_TLS", "E_DNS", "E_PERM", "E_VAL", "E_STATE", "E_DEP", "E_CFG", "E_TIMEOUT"}
+	errCodes := []string{
+		"E_CONN", "E_RATE", "E_AUTH", "E_PARSE", "E_BUSY", "E_RETRY", "E_QUOTA", "E_EOF", "E_BAD", "E_LOCK",
+		"E_MEM", "E_NET", "E_TLS", "E_DNS", "E_PERM", "E_VAL", "E_STATE", "E_DEP", "E_CFG", "E_TIMEOUT",
+	}
 	routes := []string{"/api/v1/items", "/api/v1/cart", "/api/v1/checkout", "/api/v1/orders", "/api/v1/users", "/healthz"}
 
 	traces := make([]*Trace, numTraces)
@@ -1250,25 +1246,31 @@ func TestAttributeIndexSkippedGUIDQueryEquivalence(t *testing.T) {
 		gotF, _ := collectFetchSpans(t, idxBlock, req, idxOpts, true)
 		require.Equal(t, wantF, gotF, "Fetch mismatch on skipped GUID query %s", q)
 
-		wantS, _ := collectFetchSpansOnly(t, pqBlock, req, pqOpts, false)
-		gotS, _ := collectFetchSpansOnly(t, idxBlock, req, idxOpts, true)
+		wantS := collectFetchSpansOnly(t, pqBlock, req, pqOpts, false)
+		gotS := collectFetchSpansOnly(t, idxBlock, req, idxOpts, true)
 		require.Equal(t, wantS, gotS, "FetchSpans mismatch on skipped GUID query %s", q)
 	}
 
 	// Autocomplete FetchTagValues with a skipped GUID selector must match Parquet.
 	acTag := traceql.MustParseIdentifier("span.tenant.tier")
-	acConds := append(parseTestFetchRequest(fmt.Sprintf(`{ span.req.guid = %q }`, targetGUID)).Conditions, traceql.Condition{Attribute: acTag, Op: traceql.OpNone})
+	acConds := parseTestFetchRequest(fmt.Sprintf(`{ span.req.guid = %q }`, targetGUID)).Conditions
+	acConds = append(acConds, traceql.Condition{Attribute: acTag, Op: traceql.OpNone})
 	acReq := traceql.FetchTagValuesRequest{TagName: acTag, ConditionGroups: [][]traceql.Condition{acConds}}
-	collectTV := func(b *backendBlock, o common.SearchOptions) []string {
+	collectTV := func(b *backendBlock, req traceql.FetchTagValuesRequest, o common.SearchOptions) []string {
 		var vals []string
-		require.NoError(t, b.FetchTagValues(ctx, acReq, func(v traceql.Static) bool {
+		require.NoError(t, b.FetchTagValues(ctx, req, func(v traceql.Static) bool {
 			vals = append(vals, fmt.Sprintf("%d:%s", v.Type, v.EncodeToString(false)))
 			return false
 		}, func(uint64) {}, o))
 		sort.Strings(vals)
 		return vals
 	}
-	require.Equal(t, collectTV(pqBlock, pqOpts), collectTV(idxBlock, idxOpts))
+	require.Equal(t, collectTV(pqBlock, acReq, pqOpts), collectTV(idxBlock, acReq, idxOpts))
+
+	// Unconditional FetchTagValues on a skipped GUID tag itself must also fall back cleanly to Parquet.
+	guidTag := traceql.MustParseIdentifier("span.req.guid")
+	uncondReq := traceql.FetchTagValuesRequest{TagName: guidTag}
+	require.Equal(t, collectTV(pqBlock, uncondReq, pqOpts), collectTV(idxBlock, uncondReq, idxOpts))
 
 	// TraceQL Metrics filtering on skipped GUID must match Parquet identically.
 	eng := traceql.NewEngine()
@@ -1294,7 +1296,7 @@ func TestAttributeIndexSkippedGUIDQueryEquivalence(t *testing.T) {
 }
 
 func TestAttributeIndexMidRGFlushQueryEquivalence(t *testing.T) {
-	traces, dcs, blockStart, blockEnd := buildMetricsTraces(200, 10, true)
+	traces, dcs, blockStart, blockEnd := buildMetricsTraces(200, true)
 	pqBlock, idxBlock, _, idxOpts, _ := buildMultiRGTestBlock(t, traces, 50, dcs, attributeIndexWriterOptions{
 		FlushBudgetBytes:        0,
 		MaxBufferedBytes:        4096, // force many mid-RG flushes inside every RG
@@ -1323,8 +1325,8 @@ func TestAttributeIndexMidRGFlushQueryEquivalence(t *testing.T) {
 		gotF, _ := collectFetchSpans(t, idxBlock, req, idxOpts, true)
 		require.Equal(t, wantF, gotF, "mid-RG Fetch mismatch for %s", q)
 
-		wantS, _ := collectFetchSpansOnly(t, pqBlock, req, pqOpts, false)
-		gotS, _ := collectFetchSpansOnly(t, idxBlock, req, idxOpts, true)
+		wantS := collectFetchSpansOnly(t, pqBlock, req, pqOpts, false)
+		gotS := collectFetchSpansOnly(t, idxBlock, req, idxOpts, true)
 		require.Equal(t, wantS, gotS, "mid-RG FetchSpans mismatch for %s", q)
 	}
 

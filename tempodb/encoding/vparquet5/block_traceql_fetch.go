@@ -1332,7 +1332,7 @@ func createScopedAttributeIterator(makeIter makeIterFn, conditions []traceql.Con
 	}
 
 	if planner != nil {
-		iter, ok, err := planner.planAttributeIterator(
+		iter, ok := planner.planAttributeIterator(
 			attrKeys,
 			strPred, intPred, fltPred, boolPred,
 			len(attrStringPreds) > 0, len(attrIntPreds) > 0, len(attrFltPreds) > 0, len(boolPreds) > 0,
@@ -1341,9 +1341,6 @@ func createScopedAttributeIterator(makeIter makeIterFn, conditions []traceql.Con
 			keyPath, strPath, intPath, floatPath, boolPath,
 			nil, newScopedAttributeCollector(scope),
 		)
-		if err != nil {
-			return nil, err
-		}
 		if ok {
 			return iter, nil
 		}

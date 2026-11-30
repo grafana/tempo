@@ -3375,7 +3375,7 @@ func createAttributeIterator(makeIter makeIterFn, conditions []traceql.Condition
 	}
 
 	if planner != nil {
-		iter, ok, err := planner.planAttributeIterator(
+		iter, ok := planner.planAttributeIterator(
 			attrKeys,
 			strPred, intPred, fltPred, boolPred,
 			len(attrStringPreds) > 0, len(attrIntPreds) > 0, len(attrFltPreds) > 0, len(boolPreds) > 0,
@@ -3384,9 +3384,6 @@ func createAttributeIterator(makeIter makeIterFn, conditions []traceql.Condition
 			keyPath, strPath, intPath, floatPath, boolPath,
 			&attributeCollector{}, nil,
 		)
-		if err != nil {
-			return nil, err
-		}
 		if ok {
 			return iter, nil
 		}

@@ -2,6 +2,7 @@ package vparquet5
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -300,8 +301,14 @@ func (b *backendBlock) FetchTagValues(ctx context.Context, req traceql.FetchTagV
 	}
 	if iters == nil {
 		if planner != nil && req.TagName.Intrinsic == traceql.IntrinsicNone && nonTraceQLAttributes[req.TagName.Name] == "" {
-			_, err := planner.reader.searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), opts)
-			return err
+			err := planner.reader.searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), opts)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, errAttributeIndexRunSkipped) {
+				return err
+			}
+			// Fall through to Parquet for high-cardinality keys whose run payload was skipped.
 		}
 		return searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), pf, b.meta.DedicatedColumns, opts)
 	}
@@ -862,7 +869,7 @@ func createDistinctAttributeIterator(
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
 			valPath = strPath
-			valCol = "string"
+			valCol = attrIndexSelectString
 			vt = attributeIndexString
 
 		case traceql.TypeInt, traceql.TypeIntArray:
@@ -871,7 +878,7 @@ func createDistinctAttributeIterator(
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
 			valPath = intPath
-			valCol = "int"
+			valCol = attrIndexSelectInt
 			vt = attributeIndexInt
 
 		case traceql.TypeFloat, traceql.TypeFloatArray:
@@ -880,7 +887,7 @@ func createDistinctAttributeIterator(
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
 			valPath = floatPath
-			valCol = "float"
+			valCol = attrIndexSelectFloat
 			vt = attributeIndexDouble
 
 		case traceql.TypeBoolean, traceql.TypeBooleanArray:
@@ -889,7 +896,7 @@ func createDistinctAttributeIterator(
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
 			valPath = boolPath
-			valCol = "bool"
+			valCol = attrIndexSelectBool
 			vt = attributeIndexBool
 		default:
 			// Generic attributes don't support special types (e.g. duration, status, kind)
@@ -900,14 +907,11 @@ func createDistinctAttributeIterator(
 		}
 
 		if planner != nil {
-			idxIter, ok, err := planner.planDistinctCondition(
+			idxIter, ok := planner.planDistinctCondition(
 				cond.Attribute.Name, vt, pred, definitionLevel,
 				keyPath, valPath,
-				selectAs("key", cond.Attribute), selectAs(valCol, cond.Attribute),
+				selectAs(attrIndexSelectKey, cond.Attribute), selectAs(valCol, cond.Attribute),
 			)
-			if err != nil {
-				return nil, err
-			}
 			if ok {
 				iters = append(iters, idxIter)
 				continue
@@ -945,8 +949,7 @@ func createDistinctAttributeIterator(
 			var tagIter parquetquery.Iterator
 			var usedIndex bool
 			if planner != nil {
-				var err error
-				tagIter, usedIndex, err = planner.planAttributeIterator(
+				tagIter, usedIndex = planner.planAttributeIterator(
 					attrKeys,
 					strPred, intPred, fltPred, boolPred,
 					len(attrStringPreds) > 0, len(attrIntPreds) > 0, len(attrFltPreds) > 0, len(boolPreds) > 0,
@@ -955,9 +958,6 @@ func createDistinctAttributeIterator(
 					keyPath, strPath, intPath, floatPath, boolPath,
 					collector, nil,
 				)
-				if err != nil {
-					return nil, err
-				}
 			}
 			if !usedIndex {
 				var valueIters []parquetquery.Iterator
@@ -1061,11 +1061,7 @@ func createDistinctDedicatedIterator(makeIter, makeNilIter makeIterFn, tr tagReq
 	} else {
 		var usedIndex bool
 		if planner != nil {
-			var err error
-			genericIter, usedIndex, err = planner.planGenericKeyExists(cond.Attribute.Name, attrDefinitionLevel, keyPath)
-			if err != nil {
-				return nil, err
-			}
+			genericIter, usedIndex = planner.planGenericKeyExists(cond.Attribute.Name, attrDefinitionLevel, keyPath)
 		}
 		if !usedIndex {
 			genericIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), "")
