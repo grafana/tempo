@@ -93,12 +93,11 @@ func TestAttributeIndexPlannerDecisions(t *testing.T) {
 	// 3. Absent key prunes immediately to empty iterator.
 	pred, err := createStringPredicate(traceql.OpEqual, []traceql.Static{traceql.NewStaticString("x")})
 	require.NoError(t, err)
-	iter, used, err := planner.planAttributeIterator(
+	iter, used := planner.planAttributeIterator(
 		[]string{"does.not.exist"}, pred, nil, nil, nil,
 		true, false, false, false, true, DefinitionLevelResourceSpansILSSpanAttrs,
 		FieldSpanAttrKey, FieldSpanAttrVal, "", "", "", nil, nil,
 	)
-	require.NoError(t, err)
 	require.True(t, used)
 	res, err := iter.Next()
 	require.NoError(t, err)
@@ -108,12 +107,11 @@ func TestAttributeIndexPlannerDecisions(t *testing.T) {
 	// 4. Present low-cardinality key streams exact matching row.
 	vipPred, err := createStringPredicate(traceql.OpEqual, []traceql.Static{traceql.NewStaticString("vip")})
 	require.NoError(t, err)
-	iter, used, err = planner.planAttributeIterator(
+	iter, used = planner.planAttributeIterator(
 		[]string{"tier"}, vipPred, nil, nil, nil,
 		true, false, false, false, true, DefinitionLevelResourceSpansILSSpanAttrs,
 		FieldSpanAttrKey, FieldSpanAttrVal, "", "", "", nil, nil,
 	)
-	require.NoError(t, err)
 	require.True(t, used)
 	var rows []parquetquery.RowNumber
 	for {
@@ -128,16 +126,36 @@ func TestAttributeIndexPlannerDecisions(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, int32(50), rows[0][DefinitionLevelTrace])
 
-	// 5. High-cardinality skipped GUID run falls back cleanly to Parquet (returns used=false, iter=nil)
+	// 5. Distinct condition and generic key existence planning work directly.
+	distIter, used := planner.planDistinctCondition(
+		"tier", attributeIndexString, vipPred, DefinitionLevelResourceSpansILSSpanAttrs,
+		FieldSpanAttrKey, FieldSpanAttrVal, attrIndexSelectKey, attrIndexSelectString,
+	)
+	require.True(t, used)
+	wrapped := newDefinedAtLevelIterator(distIter, DefinitionLevelResourceSpansILSSpan)
+	r, err := wrapped.Next()
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	require.Equal(t, int32(50), r.RowNumber[DefinitionLevelTrace])
+	wrapped.Close()
+
+	existsIter, used := planner.planGenericKeyExists("tier", DefinitionLevelResourceSpansILSSpanAttrs, FieldSpanAttrKey)
+	require.True(t, used)
+	r, err = existsIter.Next()
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	require.Equal(t, int32(50), r.RowNumber[DefinitionLevelTrace])
+	existsIter.Close()
+
+	// 6. High-cardinality skipped GUID run falls back cleanly to Parquet (returns used=false, iter=nil)
 	// even when forceIndex=true.
 	guidPred, err := createStringPredicate(traceql.OpEqual, []traceql.Static{traceql.NewStaticString("anything")})
 	require.NoError(t, err)
-	iter, used, err = planner.planAttributeIterator(
+	iter, used = planner.planAttributeIterator(
 		[]string{"req.guid"}, guidPred, nil, nil, nil,
 		true, false, false, false, true, DefinitionLevelResourceSpansILSSpanAttrs,
 		FieldSpanAttrKey, FieldSpanAttrVal, "", "", "", nil, nil,
 	)
-	require.NoError(t, err)
 	require.False(t, used)
 	require.Nil(t, iter)
 	require.Positive(t, planner.reader.iteratorsFallbackParquet.Load())

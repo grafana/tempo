@@ -2,12 +2,19 @@ package vparquet5
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/grafana/tempo/v3/pkg/parquetquery"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/parquet-go/parquet-go"
+)
+
+const (
+	attrIndexSelectKey    = "key"
+	attrIndexSelectString = "string"
+	attrIndexSelectInt    = "int"
+	attrIndexSelectFloat  = "float"
+	attrIndexSelectBool   = "bool"
 )
 
 // attributeIndexPlanner decides per iterator whether to prune via the directory,
@@ -164,13 +171,13 @@ func (p *attributeIndexPlanner) planAttributeIterator(
 	keyPath, strPath, intPath, floatPath, boolPath string,
 	groupPred parquetquery.GroupPredicate,
 	collector parquetquery.Collector,
-) (parquetquery.Iterator, bool, error) {
+) (parquetquery.Iterator, bool) {
 	if p == nil || !p.reader.hasIterators() {
-		return nil, false, nil
+		return nil, false
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)
 	if !ok {
-		return nil, false, nil
+		return nil, false
 	}
 
 	spec := attributeIndexIteratorSpec{
@@ -178,7 +185,7 @@ func (p *attributeIndexPlanner) planAttributeIterator(
 		definitionLevel: definitionLevel,
 		keys:            attrKeys,
 		innerJoin:       innerJoin,
-		selectKey:       "key",
+		selectKey:       attrIndexSelectKey,
 		groupPred:       groupPred,
 		collector:       collector,
 	}
@@ -186,36 +193,33 @@ func (p *attributeIndexPlanner) planAttributeIterator(
 	if hasStr {
 		spec.hasPred[attributeIndexString] = true
 		spec.preds[attributeIndexString] = strPred
-		spec.selectVal[attributeIndexString] = "string"
+		spec.selectVal[attributeIndexString] = attrIndexSelectString
 		valPaths = append(valPaths, strPath)
 	}
 	if hasInt {
 		spec.hasPred[attributeIndexInt] = true
 		spec.preds[attributeIndexInt] = intPred
-		spec.selectVal[attributeIndexInt] = "int"
+		spec.selectVal[attributeIndexInt] = attrIndexSelectInt
 		valPaths = append(valPaths, intPath)
 	}
 	if hasFlt {
 		spec.hasPred[attributeIndexDouble] = true
 		spec.preds[attributeIndexDouble] = fltPred
-		spec.selectVal[attributeIndexDouble] = "float"
+		spec.selectVal[attributeIndexDouble] = attrIndexSelectFloat
 		valPaths = append(valPaths, floatPath)
 	}
 	if hasBool {
 		spec.hasPred[attributeIndexBool] = true
 		spec.preds[attributeIndexBool] = boolPred
-		spec.selectVal[attributeIndexBool] = "bool"
+		spec.selectVal[attributeIndexBool] = attrIndexSelectBool
 		valPaths = append(valPaths, boolPath)
 	}
 
-	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, valPaths, p.forceIndex)
-	if err != nil {
-		return nil, false, err
-	}
+	iter := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, valPaths, p.forceIndex)
 	if iter == nil {
-		return nil, false, nil
+		return nil, false
 	}
-	return iter, true, nil
+	return iter, true
 }
 
 func (p *attributeIndexPlanner) planDistinctCondition(
@@ -225,13 +229,13 @@ func (p *attributeIndexPlanner) planDistinctCondition(
 	definitionLevel int,
 	keyPath, valPath string,
 	selectKey, selectVal string,
-) (parquetquery.Iterator, bool, error) {
+) (parquetquery.Iterator, bool) {
 	if p == nil || !p.reader.hasIterators() {
-		return nil, false, nil
+		return nil, false
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)
 	if !ok {
-		return nil, false, nil
+		return nil, false
 	}
 
 	spec := attributeIndexIteratorSpec{
@@ -245,23 +249,20 @@ func (p *attributeIndexPlanner) planDistinctCondition(
 	spec.preds[vt] = pred
 	spec.selectVal[vt] = selectVal
 
-	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, []string{valPath}, p.forceIndex)
-	if err != nil {
-		return nil, false, err
-	}
+	iter := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, []string{valPath}, p.forceIndex)
 	if iter == nil {
-		return nil, false, nil
+		return nil, false
 	}
-	return iter, true, nil
+	return iter, true
 }
 
-func (p *attributeIndexPlanner) planGenericKeyExists(keyName string, definitionLevel int, keyPath string) (parquetquery.Iterator, bool, error) {
+func (p *attributeIndexPlanner) planGenericKeyExists(keyName string, definitionLevel int, keyPath string) (parquetquery.Iterator, bool) {
 	if p == nil || !p.reader.hasIterators() {
-		return nil, false, nil
+		return nil, false
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)
 	if !ok {
-		return nil, false, nil
+		return nil, false
 	}
 	spec := attributeIndexIteratorSpec{
 		scope:           scope,
@@ -269,67 +270,9 @@ func (p *attributeIndexPlanner) planGenericKeyExists(keyName string, definitionL
 		keys:            []string{keyName},
 		innerJoin:       false,
 	}
-	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, nil, p.forceIndex)
-	if err != nil {
-		return nil, false, err
-	}
+	iter := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, nil, p.forceIndex)
 	if iter == nil {
-		return nil, false, nil
+		return nil, false
 	}
-	return iter, true, nil
-}
-
-// buildAttributePredicates parses TraceQL conditions into per-type Parquet predicates for an attribute iterator.
-func buildAttributePredicates(conditions []traceql.Condition) (
-	attrKeys []string,
-	strPreds, intPreds, fltPreds, boolPreds []parquetquery.Predicate,
-	err error,
-) {
-	skipNils := &parquetquery.SkipNilsPredicate{}
-	for _, cond := range conditions {
-		attrKeys = append(attrKeys, cond.Attribute.Name)
-
-		switch cond.Op {
-		case traceql.OpNone:
-			strPreds = append(strPreds, nil)
-			intPreds = append(intPreds, nil)
-			fltPreds = append(fltPreds, nil)
-			boolPreds = append(boolPreds, nil)
-			continue
-		case traceql.OpExists:
-			strPreds = append(strPreds, skipNils)
-			intPreds = append(intPreds, skipNils)
-			fltPreds = append(fltPreds, skipNils)
-			boolPreds = append(boolPreds, skipNils)
-			continue
-		}
-
-		switch cond.Operands[0].Type {
-		case traceql.TypeString, traceql.TypeStringArray:
-			pred, err := createStringPredicate(cond.Op, cond.Operands)
-			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("creating attribute predicate: %w", err)
-			}
-			strPreds = append(strPreds, pred)
-		case traceql.TypeInt, traceql.TypeIntArray:
-			pred, err := createIntPredicate(cond.Op, cond.Operands)
-			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("creating attribute predicate: %w", err)
-			}
-			intPreds = append(intPreds, pred)
-		case traceql.TypeFloat, traceql.TypeFloatArray:
-			pred, err := createFloatPredicate(cond.Op, cond.Operands)
-			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("creating attribute predicate: %w", err)
-			}
-			fltPreds = append(fltPreds, pred)
-		case traceql.TypeBoolean, traceql.TypeBooleanArray:
-			pred, err := createBoolPredicate(cond.Op, cond.Operands)
-			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("creating attribute predicate: %w", err)
-			}
-			boolPreds = append(boolPreds, pred)
-		}
-	}
-	return attrKeys, strPreds, intPreds, fltPreds, boolPreds, nil
+	return iter, true
 }

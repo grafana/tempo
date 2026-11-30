@@ -20,6 +20,7 @@ func (e *attributeIndexEmptyIterator) String() string { return "attributeIndexEm
 func (e *attributeIndexEmptyIterator) Next() (*parquetquery.IteratorResult, error) {
 	return nil, nil
 }
+
 func (e *attributeIndexEmptyIterator) SeekTo(parquetquery.RowNumber, int) (*parquetquery.IteratorResult, error) {
 	return nil, nil
 }
@@ -161,14 +162,14 @@ func estimateParquetAttributeBytes(pf *parquet.File, opts commonSearchRowRange, 
 		return 0
 	}
 	colIdxs := make([]int, 0, 1+len(valPaths))
-	if idx, _, ok := parquetColumnIndex(pf, keyPath); ok {
+	if idx, ok := parquetColumnIndex(pf, keyPath); ok {
 		colIdxs = append(colIdxs, idx)
 	}
 	for _, vp := range valPaths {
 		if vp == "" {
 			continue
 		}
-		if idx, _, ok := parquetColumnIndex(pf, vp); ok {
+		if idx, ok := parquetColumnIndex(pf, vp); ok {
 			colIdxs = append(colIdxs, idx)
 		}
 	}
@@ -189,9 +190,9 @@ type commonSearchRowRange struct {
 	endRG   uint32
 }
 
-func parquetColumnIndex(pf *parquet.File, path string) (int, parquet.LeafColumn, bool) {
+func parquetColumnIndex(pf *parquet.File, path string) (int, bool) {
 	if path == "" {
-		return -1, parquet.LeafColumn{}, false
+		return -1, false
 	}
 	// Split dot-separated path into schema lookup path.
 	var parts []string
@@ -205,9 +206,9 @@ func parquetColumnIndex(pf *parquet.File, path string) (int, parquet.LeafColumn,
 	parts = append(parts, path[start:])
 	lc, ok := pf.Schema().Lookup(parts...)
 	if !ok {
-		return -1, parquet.LeafColumn{}, false
+		return -1, false
 	}
-	return lc.ColumnIndex, lc, true
+	return lc.ColumnIndex, true
 }
 
 func isSelectiveDictPredicate(pred parquetquery.Predicate) bool {
@@ -221,7 +222,7 @@ func isSelectiveDictPredicate(pred parquetquery.Predicate) bool {
 }
 
 // newAttributeIndexIterator creates a streaming attribute iterator over attribute.index.
-// Returns (nil, nil) if the planner decides Parquet is cheaper, or an empty iterator if absent.
+// Returns nil if the planner decides Parquet is cheaper, or an empty iterator if absent.
 func (i *attributeIndexReader) newAttributeIndexIterator(
 	ctx context.Context,
 	spec attributeIndexIteratorSpec,
@@ -230,18 +231,18 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 	keyPath string,
 	valPaths []string,
 	forceIndex bool,
-) (parquetquery.Iterator, error) {
+) parquetquery.Iterator {
 	if !i.hasIterators() {
-		return nil, nil
+		return nil
 	}
 	plans, totalRunBytes, hasAnyRun, hasSkipped := i.planIterator(spec, job)
 	if hasSkipped {
 		i.iteratorsFallbackParquet.Add(1)
-		return nil, nil
+		return nil
 	}
 	if !hasAnyRun {
 		i.iteratorsPrunedEmpty.Add(1)
-		return &attributeIndexEmptyIterator{}, nil
+		return &attributeIndexEmptyIterator{}
 	}
 
 	if !forceIndex && pf != nil {
@@ -270,7 +271,7 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 			}
 			if !allDictPrunable || dictOnlyBytes >= parquetBytes {
 				i.iteratorsFallbackParquet.Add(1)
-				return nil, nil
+				return nil
 			}
 		}
 	}
@@ -288,7 +289,7 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 		jobFirstTrace: jobFirstTrace,
 		plans:         plans,
 		res:           &parquetquery.IteratorResult{},
-	}, nil
+	}
 }
 
 // attributeIndexIterator streams matching generic attributes lazily, one flush at a time,
@@ -518,13 +519,14 @@ func (it *attributeIndexIterator) openRunCursor(run *attributeIndexRun, start, e
 		preloadedBuf  []byte // non-nil when dictionary + body were fetched in one readRange
 	)
 
-	if vt == attributeIndexPresence || !hasPred {
+	switch {
+	case vt == attributeIndexPresence || !hasPred:
 		// Presence runs or value types not in valueIters have no passing values.
 		if it.spec.innerJoin {
 			return nil, nil
 		}
 		allFailValues = true
-	} else if run.Dictionary {
+	case run.Dictionary:
 		const minTwoStageBodyBytes = 512
 		bodyLen := run.ValuesLength + run.OwnersLength + run.AttrIndexLength + run.ElemIndexLength
 		singleRead := !isSelectiveDictPredicate(pred) || bodyLen <= minTwoStageBodyBytes
@@ -579,7 +581,7 @@ func (it *attributeIndexIterator) openRunCursor(run *attributeIndexRun, start, e
 				passMask = nil
 			}
 		}
-	} else if pred == nil {
+	case pred == nil:
 		passAll = true
 	}
 
