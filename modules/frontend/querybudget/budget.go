@@ -100,7 +100,6 @@ type queryTenant struct {
 // Budget tracks the query budget of all tenants of a query-frontend. It is safe for concurrent use.
 type Budget struct {
 	limits Limits
-	now    func() time.Time
 
 	mtx         sync.Mutex
 	buckets     map[string]*bucket
@@ -116,7 +115,6 @@ func New(limits Limits, reg prometheus.Registerer) *Budget {
 	factory := promauto.With(reg)
 	b := &Budget{
 		limits:  limits,
-		now:     time.Now,
 		buckets: map[string]*bucket{},
 		rejected: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "tempo_query_frontend_query_budget_rejected_queries_total",
@@ -144,7 +142,7 @@ func (b *Budget) Admit(tenants []string, op jobcost.Op) Decision {
 		return Decision{}
 	}
 
-	now := b.now()
+	now := time.Now()
 	b.cleanup(now)
 
 	var (
@@ -206,7 +204,7 @@ func (b *Budget) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
-	now := b.now()
+	now := time.Now()
 	levels := map[string]float64{}
 
 	b.mtx.Lock()
@@ -346,7 +344,7 @@ func (q *Query) add(tenant string, delta float64) {
 		return
 	}
 
-	now := b.now()
+	now := time.Now()
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 

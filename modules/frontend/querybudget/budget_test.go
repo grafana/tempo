@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -116,31 +117,33 @@ func TestAdmit(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			b, _ := newTestBudget(tc.limits)
-			for tenant, units := range tc.chargedBefore {
-				q := b.Admit([]string{tenant}, jobcost.OpSearch).Query
-				q.Charge(tenant, jobcost.Cost{Kind: jobcost.KindBlock, Estimate: units})
-			}
-
-			d := b.Admit(tc.tenants, jobcost.OpSearch)
-			q := d.Query
-			d.Query = nil
-			require.Equal(t, tc.expected, d)
-
-			if tc.expectedTenants == nil {
-				require.Nil(t, q)
-				return
-			}
-			require.NotNil(t, q)
-			var tenants, dryRun []string
-			for tenant, qt := range q.tenants {
-				tenants = append(tenants, tenant)
-				if qt.dryRunRejected {
-					dryRun = append(dryRun, tenant)
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBudget(tc.limits)
+				for tenant, units := range tc.chargedBefore {
+					q := b.Admit([]string{tenant}, jobcost.OpSearch).Query
+					q.Charge(tenant, jobcost.Cost{Kind: jobcost.KindBlock, Estimate: units})
 				}
-			}
-			require.ElementsMatch(t, tc.expectedTenants, tenants)
-			require.ElementsMatch(t, tc.expectedDryRun, dryRun)
+
+				d := b.Admit(tc.tenants, jobcost.OpSearch)
+				q := d.Query
+				d.Query = nil
+				require.Equal(t, tc.expected, d)
+
+				if tc.expectedTenants == nil {
+					require.Nil(t, q)
+					return
+				}
+				require.NotNil(t, q)
+				var tenants, dryRun []string
+				for tenant, qt := range q.tenants {
+					tenants = append(tenants, tenant)
+					if qt.dryRunRejected {
+						dryRun = append(dryRun, tenant)
+					}
+				}
+				require.ElementsMatch(t, tc.expectedTenants, tenants)
+				require.ElementsMatch(t, tc.expectedDryRun, dryRun)
+			})
 		})
 	}
 }
@@ -240,203 +243,219 @@ func TestQueryChargeRefundSettle(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			b, clock := newTestBudget(map[string]testLimit{
-				"a": {mode: ModeEnabled, rate: 10, burst: 1000},
-				"b": {mode: ModeEnabled, rate: 10, burst: 1000},
-			})
-			q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
-			for i, s := range tc.steps {
-				clock.advance(s.advance)
-				if s.do != nil {
-					s.do(q)
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBudget(map[string]testLimit{
+					"a": {mode: ModeEnabled, rate: 10, burst: 1000},
+					"b": {mode: ModeEnabled, rate: 10, burst: 1000},
+				})
+				q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
+				for i, s := range tc.steps {
+					time.Sleep(s.advance)
+					if s.do != nil {
+						s.do(q)
+					}
+					require.InDelta(t, s.expected, level(t, b, "a"), 0.001, "step %d", i)
 				}
-				require.InDelta(t, s.expected, level(t, b, "a"), 0.001, "step %d", i)
-			}
+			})
 		})
 	}
 }
 
 // the debt one query was forgiven doesn't change the charges of other queries
 func TestQueriesForgiveSeparately(t *testing.T) {
-	block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 1000}
-	b, _ := newTestBudget(map[string]testLimit{"a": {mode: ModeEnabled, rate: 10, burst: 1000}})
+	synctest.Test(t, func(t *testing.T) {
+		block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 1000}
+		b := newTestBudget(map[string]testLimit{"a": {mode: ModeEnabled, rate: 10, burst: 1000}})
 
-	huge := b.Admit([]string{"a"}, jobcost.OpSearch).Query
-	other := b.Admit([]string{"a"}, jobcost.OpSearch).Query
-	other.Charge("a", block)
-	for range 5 {
-		huge.Charge("a", block)
-	}
-	require.InDelta(t, -1000, level(t, b, "a"), 0.001)
+		huge := b.Admit([]string{"a"}, jobcost.OpSearch).Query
+		other := b.Admit([]string{"a"}, jobcost.OpSearch).Query
+		other.Charge("a", block)
+		for range 5 {
+			huge.Charge("a", block)
+		}
+		require.InDelta(t, -1000, level(t, b, "a"), 0.001)
 
-	// the job of the other query read nothing. its refund isn't taken by what huge was forgiven
-	other.Settle("a", block, 0)
-	require.InDelta(t, 0, level(t, b, "a"), 0.001)
+		// the job of the other query read nothing. its refund isn't taken by what huge was forgiven
+		other.Settle("a", block, 0)
+		require.InDelta(t, 0, level(t, b, "a"), 0.001)
+	})
 }
 
 func TestLoweringBurstKeepsDebt(t *testing.T) {
-	block := func(estimate uint64) jobcost.Cost { return jobcost.Cost{Kind: jobcost.KindBlock, Estimate: estimate} }
-	limits := testLimits{"a": {mode: ModeEnabled, rate: 1, burst: 100}}
-	clock := &testClock{t: time.Unix(1000, 0)}
-	b := New(limits, prometheus.NewRegistry())
-	b.now = clock.now
+	synctest.Test(t, func(t *testing.T) {
+		block := func(estimate uint64) jobcost.Cost { return jobcost.Cost{Kind: jobcost.KindBlock, Estimate: estimate} }
+		limits := testLimits{"a": {mode: ModeEnabled, rate: 1, burst: 100}}
+		b := New(limits, prometheus.NewRegistry())
 
-	q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
-	q.Charge("a", block(250))
-	require.InDelta(t, -100, level(t, b, "a"), 0.001)
+		q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
+		q.Charge("a", block(250))
+		require.InDelta(t, -100, level(t, b, "a"), 0.001)
 
-	// the debt above the new burst is kept, but charges don't add to it
-	limits["a"] = testLimit{mode: ModeEnabled, rate: 1, burst: 50}
-	q.Charge("a", block(10))
-	require.InDelta(t, -100, level(t, b, "a"), 0.001)
+		// the debt above the new burst is kept, but charges don't add to it
+		limits["a"] = testLimit{mode: ModeEnabled, rate: 1, burst: 50}
+		q.Charge("a", block(10))
+		require.InDelta(t, -100, level(t, b, "a"), 0.001)
 
-	// refunds first take back the 60 units that were forgiven: 100 - 260 + 200
-	q.Refund("a", block(200))
-	require.InDelta(t, 40, level(t, b, "a"), 0.001)
-	// all charges are refunded, the bucket is full with the new burst
-	q.Refund("a", block(60))
-	require.InDelta(t, 50, level(t, b, "a"), 0.001)
+		// refunds first take back the 60 units that were forgiven: 100 - 260 + 200
+		q.Refund("a", block(200))
+		require.InDelta(t, 40, level(t, b, "a"), 0.001)
+		// all charges are refunded, the bucket is full with the new burst
+		q.Refund("a", block(60))
+		require.InDelta(t, 50, level(t, b, "a"), 0.001)
+	})
 }
 
 // a dry run rejection isn't counted for a query that an enabled tenant rejected
 func TestDryRunRejectionsAreNotCountedForRejectedQueries(t *testing.T) {
-	block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 200}
-	b, _ := newTestBudget(map[string]testLimit{
-		"dry":     {mode: ModeDryRun, rate: 10, burst: 100},
-		"enabled": {mode: ModeEnabled, rate: 10, burst: 100},
+	synctest.Test(t, func(t *testing.T) {
+		block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 200}
+		b := newTestBudget(map[string]testLimit{
+			"dry":     {mode: ModeDryRun, rate: 10, burst: 100},
+			"enabled": {mode: ModeEnabled, rate: 10, burst: 100},
+		})
+		q := b.Admit([]string{"dry", "enabled"}, jobcost.OpSearch).Query
+		q.Charge("dry", block)
+		q.Charge("enabled", block)
+
+		require.Equal(t, OutcomeRejected, b.Admit([]string{"dry", "enabled"}, jobcost.OpSearch).Outcome)
+		require.Equal(t, OutcomeDryRunRejected, b.Admit([]string{"dry"}, jobcost.OpSearch).Outcome)
+
+		require.InDelta(t, 1.0, testutil.ToFloat64(b.rejected.WithLabelValues("dry", "search", ModeDryRun)), 0.001)
+		require.InDelta(t, 1.0, testutil.ToFloat64(b.rejected.WithLabelValues("enabled", "search", ModeEnabled)), 0.001)
 	})
-	q := b.Admit([]string{"dry", "enabled"}, jobcost.OpSearch).Query
-	q.Charge("dry", block)
-	q.Charge("enabled", block)
-
-	require.Equal(t, OutcomeRejected, b.Admit([]string{"dry", "enabled"}, jobcost.OpSearch).Outcome)
-	require.Equal(t, OutcomeDryRunRejected, b.Admit([]string{"dry"}, jobcost.OpSearch).Outcome)
-
-	require.InDelta(t, 1.0, testutil.ToFloat64(b.rejected.WithLabelValues("dry", "search", ModeDryRun)), 0.001)
-	require.InDelta(t, 1.0, testutil.ToFloat64(b.rejected.WithLabelValues("enabled", "search", ModeEnabled)), 0.001)
 }
 
 // a running query keeps the bucket of its tenant
 func TestCleanupKeepsBucketsInUse(t *testing.T) {
-	block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 100}
-	b, clock := newTestBudget(map[string]testLimit{
-		"a":     {mode: ModeEnabled, rate: 1000, burst: 1000},
-		"other": {mode: ModeEnabled, rate: 1000, burst: 1000},
+	synctest.Test(t, func(t *testing.T) {
+		block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 100}
+		b := newTestBudget(map[string]testLimit{
+			"a":     {mode: ModeEnabled, rate: 1000, burst: 1000},
+			"other": {mode: ModeEnabled, rate: 1000, burst: 1000},
+		})
+		q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
+
+		time.Sleep(idleTimeout - time.Second)
+		q.Charge("a", block)
+		q.Settle("a", block, 0) // the bucket is full again
+		time.Sleep(time.Second)
+		b.Admit([]string{"other"}, jobcost.OpSearch)
+
+		require.ElementsMatch(t, []string{"a", "other"}, tenantsOf(b))
 	})
-	q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
-
-	clock.advance(idleTimeout - time.Second)
-	q.Charge("a", block)
-	q.Settle("a", block, 0) // the bucket is full again
-	clock.advance(time.Second)
-	b.Admit([]string{"other"}, jobcost.OpSearch)
-
-	require.ElementsMatch(t, []string{"a", "other"}, tenantsOf(b))
 }
 
 func TestDryRunRejectedTenantsDontChangeTheirBucket(t *testing.T) {
-	block := func(estimate uint64) jobcost.Cost { return jobcost.Cost{Kind: jobcost.KindBlock, Estimate: estimate} }
-	b, _ := newTestBudget(map[string]testLimit{
-		"dry":     {mode: ModeDryRun, rate: 10, burst: 1000},
-		"enabled": {mode: ModeEnabled, rate: 10, burst: 1000},
+	synctest.Test(t, func(t *testing.T) {
+		block := func(estimate uint64) jobcost.Cost { return jobcost.Cost{Kind: jobcost.KindBlock, Estimate: estimate} }
+		b := newTestBudget(map[string]testLimit{
+			"dry":     {mode: ModeDryRun, rate: 10, burst: 1000},
+			"enabled": {mode: ModeEnabled, rate: 10, burst: 1000},
+		})
+		b.Admit([]string{"dry"}, jobcost.OpSearch).Query.Charge("dry", block(1500))
+		require.InDelta(t, -500, level(t, b, "dry"), 0.001)
+
+		q := b.Admit([]string{"dry", "enabled"}, jobcost.OpSearch).Query
+		for _, tenant := range []string{"dry", "enabled"} {
+			q.Charge(tenant, block(300))
+			q.Settle(tenant, block(300), 600)
+		}
+
+		require.InDelta(t, -500, level(t, b, "dry"), 0.001)
+		require.InDelta(t, 400, level(t, b, "enabled"), 0.001)
+		require.InDelta(t, 2100.0, testutil.ToFloat64(b.charged.WithLabelValues("dry", "search")), 0.001)
 	})
-	b.Admit([]string{"dry"}, jobcost.OpSearch).Query.Charge("dry", block(1500))
-	require.InDelta(t, -500, level(t, b, "dry"), 0.001)
-
-	q := b.Admit([]string{"dry", "enabled"}, jobcost.OpSearch).Query
-	for _, tenant := range []string{"dry", "enabled"} {
-		q.Charge(tenant, block(300))
-		q.Settle(tenant, block(300), 600)
-	}
-
-	require.InDelta(t, -500, level(t, b, "dry"), 0.001)
-	require.InDelta(t, 400, level(t, b, "enabled"), 0.001)
-	require.InDelta(t, 2100.0, testutil.ToFloat64(b.charged.WithLabelValues("dry", "search")), 0.001)
 }
 
 func TestChargedAndRefundedCounters(t *testing.T) {
-	block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 100}
-	b, _ := newTestBudget(map[string]testLimit{
-		"enabled":  {mode: ModeEnabled, rate: 10, burst: 100},
-		"dry-run":  {mode: ModeDryRun},
-		"disabled": {mode: ModeDisabled, rate: 10, burst: 100},
+	synctest.Test(t, func(t *testing.T) {
+		block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 100}
+		b := newTestBudget(map[string]testLimit{
+			"enabled":  {mode: ModeEnabled, rate: 10, burst: 100},
+			"dry-run":  {mode: ModeDryRun},
+			"disabled": {mode: ModeDisabled, rate: 10, burst: 100},
+		})
+
+		q := b.Admit([]string{"enabled", "dry-run", "disabled"}, jobcost.OpSearch).Query
+		for _, tenant := range []string{"enabled", "dry-run", "disabled"} {
+			q.Charge(tenant, block)
+			q.Settle(tenant, block, 250)
+			q.Refund(tenant, block)
+		}
+
+		// a tenant in dry run without a rate still reports what it uses, a disabled tenant reports nothing
+		for _, tenant := range []string{"enabled", "dry-run"} {
+			require.InDelta(t, 250.0, testutil.ToFloat64(b.charged.WithLabelValues(tenant, "search")), 0.001, tenant)
+			require.InDelta(t, 100.0, testutil.ToFloat64(b.refunded.WithLabelValues(tenant, "search")), 0.001, tenant)
+		}
+		require.Zero(t, seriesOf(t, b.charged, "disabled"))
 	})
-
-	q := b.Admit([]string{"enabled", "dry-run", "disabled"}, jobcost.OpSearch).Query
-	for _, tenant := range []string{"enabled", "dry-run", "disabled"} {
-		q.Charge(tenant, block)
-		q.Settle(tenant, block, 250)
-		q.Refund(tenant, block)
-	}
-
-	// a tenant in dry run without a rate still reports what it uses, a disabled tenant reports nothing
-	for _, tenant := range []string{"enabled", "dry-run"} {
-		require.InDelta(t, 250.0, testutil.ToFloat64(b.charged.WithLabelValues(tenant, "search")), 0.001, tenant)
-		require.InDelta(t, 100.0, testutil.ToFloat64(b.refunded.WithLabelValues(tenant, "search")), 0.001, tenant)
-	}
-	require.Zero(t, seriesOf(t, b.charged, "disabled"))
 }
 
 func TestRejectedCounter(t *testing.T) {
-	b, _ := newTestBudget(map[string]testLimit{
-		"a": {mode: ModeEnabled, rate: 10, burst: 100},
-		"b": {mode: ModeDryRun, rate: 10, burst: 100},
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBudget(map[string]testLimit{
+			"a": {mode: ModeEnabled, rate: 10, burst: 100},
+			"b": {mode: ModeDryRun, rate: 10, burst: 100},
+		})
+		q := b.Admit([]string{"a", "b"}, jobcost.OpTraceByID).Query
+		q.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 200})
+		q.Charge("b", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 200})
+
+		b.Admit([]string{"a"}, jobcost.OpTraceByID)
+		b.Admit([]string{"b"}, jobcost.OpTraceByID)
+		b.Admit([]string{"b"}, jobcost.OpTraceByID)
+
+		require.InDelta(t, 1.0, testutil.ToFloat64(b.rejected.WithLabelValues("a", "traces", ModeEnabled)), 0.001)
+		require.InDelta(t, 2.0, testutil.ToFloat64(b.rejected.WithLabelValues("b", "traces", ModeDryRun)), 0.001)
 	})
-	q := b.Admit([]string{"a", "b"}, jobcost.OpTraceByID).Query
-	q.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 200})
-	q.Charge("b", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 200})
-
-	b.Admit([]string{"a"}, jobcost.OpTraceByID)
-	b.Admit([]string{"b"}, jobcost.OpTraceByID)
-	b.Admit([]string{"b"}, jobcost.OpTraceByID)
-
-	require.InDelta(t, 1.0, testutil.ToFloat64(b.rejected.WithLabelValues("a", "traces", ModeEnabled)), 0.001)
-	require.InDelta(t, 2.0, testutil.ToFloat64(b.rejected.WithLabelValues("b", "traces", ModeDryRun)), 0.001)
 }
 
 func TestCleanupRemovesIdleFullBuckets(t *testing.T) {
-	b, clock := newTestBudget(map[string]testLimit{
-		"full":    {mode: ModeEnabled, rate: 1, burst: 1000},
-		"debt":    {mode: ModeEnabled, rate: 1, burst: 1000},
-		"no-rate": {mode: ModeDryRun},
-		"active":  {mode: ModeEnabled, rate: 1, burst: 1000},
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBudget(map[string]testLimit{
+			"full":    {mode: ModeEnabled, rate: 1, burst: 1000},
+			"debt":    {mode: ModeEnabled, rate: 1, burst: 1000},
+			"no-rate": {mode: ModeDryRun},
+			"active":  {mode: ModeEnabled, rate: 1, burst: 1000},
+		})
+		q := b.Admit([]string{"full", "debt", "no-rate"}, jobcost.OpSearch).Query
+		q.Charge("debt", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 2000})
+		q.Charge("no-rate", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 10})
+
+		time.Sleep(idleTimeout)
+		b.Admit([]string{"active"}, jobcost.OpSearch)
+
+		require.ElementsMatch(t, []string{"debt", "active"}, tenantsOf(b))
+		require.Zero(t, seriesOf(t, b.charged, "no-rate"))
+
+		// the debt is kept, not forgiven: 1000 units of debt left minus 900 seconds of refill
+		require.InDelta(t, -100.0, level(t, b, "debt"), 0.001)
 	})
-	q := b.Admit([]string{"full", "debt", "no-rate"}, jobcost.OpSearch).Query
-	q.Charge("debt", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 2000})
-	q.Charge("no-rate", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 10})
-
-	clock.advance(idleTimeout)
-	b.Admit([]string{"active"}, jobcost.OpSearch)
-
-	require.ElementsMatch(t, []string{"debt", "active"}, tenantsOf(b))
-	require.Zero(t, seriesOf(t, b.charged, "no-rate"))
-
-	// the debt is kept, not forgiven: 1000 units of debt left minus 900 seconds of refill
-	require.InDelta(t, -100.0, level(t, b, "debt"), 0.001)
 }
 
 func TestLevelMetric(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	limits := testLimits{
-		"a":        {mode: ModeEnabled, rate: 10, burst: 100},
-		"no-rate":  {mode: ModeDryRun},
-		"disabled": {mode: ModeEnabled, rate: 10, burst: 100},
-	}
-	clock := &testClock{t: time.Unix(1000, 0)}
-	b := New(limits, reg)
-	b.now = clock.now
+	synctest.Test(t, func(t *testing.T) {
+		reg := prometheus.NewRegistry()
+		limits := testLimits{
+			"a":        {mode: ModeEnabled, rate: 10, burst: 100},
+			"no-rate":  {mode: ModeDryRun},
+			"disabled": {mode: ModeEnabled, rate: 10, burst: 100},
+		}
+		b := New(limits, reg)
 
-	b.Admit([]string{"a", "no-rate", "disabled"}, jobcost.OpSearch).Query.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 150})
-	clock.advance(2 * time.Second)
-	// a tenant that is disabled after it was admitted isn't reported anymore
-	limits["disabled"] = testLimit{mode: ModeDisabled, rate: 10, burst: 100}
+		b.Admit([]string{"a", "no-rate", "disabled"}, jobcost.OpSearch).Query.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 150})
+		time.Sleep(2 * time.Second)
+		// a tenant that is disabled after it was admitted isn't reported anymore
+		limits["disabled"] = testLimit{mode: ModeDisabled, rate: 10, burst: 100}
 
-	expected := `
+		expected := `
 # HELP tempo_query_frontend_query_budget_level Units left in the query budget bucket of a tenant. Negative values are debt that has to refill before queries are admitted again.
 # TYPE tempo_query_frontend_query_budget_level gauge
 tempo_query_frontend_query_budget_level{tenant="a"} -30
 `
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expected), "tempo_query_frontend_query_budget_level"))
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expected), "tempo_query_frontend_query_budget_level"))
+	})
 }
 
 func TestNilQueryAndLimits(t *testing.T) {
@@ -488,22 +507,14 @@ func (l testLimits) QueryBudgetMode(tenant string) string  { return l[tenant].mo
 func (l testLimits) QueryBudgetRate(tenant string) uint64  { return l[tenant].rate }
 func (l testLimits) QueryBudgetBurst(tenant string) uint64 { return l[tenant].burst }
 
-type testClock struct {
-	t time.Time
-}
-
-func (c *testClock) now() time.Time          { return c.t }
-func (c *testClock) advance(d time.Duration) { c.t = c.t.Add(d) }
-
-func newTestBudget(limits map[string]testLimit) (*Budget, *testClock) {
-	clock := &testClock{t: time.Unix(1000, 0)}
+// newTestBudget returns a Budget with limits. Tests run in a synctest bubble, so that time only passes with
+// time.Sleep.
+func newTestBudget(limits map[string]testLimit) *Budget {
 	var l Limits
 	if limits != nil {
 		l = testLimits(limits)
 	}
-	b := New(l, prometheus.NewRegistry())
-	b.now = clock.now
-	return b, clock
+	return New(l, prometheus.NewRegistry())
 }
 
 // level returns the level of the bucket of tenant at now.
@@ -516,7 +527,7 @@ func level(t *testing.T, b *Budget, tenant string) float64 {
 	require.True(t, ok, "tenant %s has no bucket", tenant)
 
 	rate, burst := b.rateAndBurst(tenant)
-	return bkt.levelAt(b.now(), rate, burst)
+	return bkt.levelAt(time.Now(), rate, burst)
 }
 
 // seriesOf returns the number of series of c with the label tenant.
