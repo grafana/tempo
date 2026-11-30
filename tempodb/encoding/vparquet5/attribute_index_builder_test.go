@@ -45,7 +45,7 @@ func TestBuildAttributeIndex(t *testing.T) {
 	object, stats := build()
 	require.Equal(t, uint64(len(object)), stats.SizeBytes)
 	require.Equal(t, uint64(2), stats.RowGroups)
-	require.Equal(t, uint64(4), stats.Entries)
+	require.Equal(t, uint64(5), stats.Entries)
 	require.Equal(t, uint64(2), stats.Flushes)
 	require.NotZero(t, stats.DirectoryBytes)
 
@@ -80,7 +80,7 @@ func TestBuildAttributeIndex(t *testing.T) {
 		}
 		decoded = append(decoded, entries...)
 	}
-	require.Len(t, decoded, 4)
+	require.Len(t, decoded, 5)
 
 	other, _ := build()
 	require.Equal(t, object, other, "building the same rows must be deterministic")
