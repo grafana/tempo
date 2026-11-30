@@ -53,6 +53,19 @@ func (b *backendBlock) SearchTags(ctx context.Context, scope traceql.AttributeSc
 		))
 	defer span.End()
 
+	if opts.AttributeIndexSize > 0 {
+		before := b.attributeIndexBytesRead()
+		index, err := b.getAttributeIndex(derivedCtx, opts)
+		if err == nil {
+			err = index.searchTags(scope, cb, opts)
+		}
+		mcb(b.attributeIndexBytesRead() - before)
+		if err != nil {
+			return fmt.Errorf("searching tags with attribute index: %w", err)
+		}
+		return nil
+	}
+
 	pf, rr, err := b.openForSearch(derivedCtx, opts)
 	if err != nil {
 		return fmt.Errorf("unexpected error opening parquet file: %w", err)
@@ -237,6 +250,19 @@ func (b *backendBlock) SearchTagValuesV2(ctx context.Context, tag traceql.Attrib
 			attribute.Int64("blockSize", int64(b.meta.Size_)),
 		))
 	defer span.End()
+
+	if opts.AttributeIndexSize > 0 && tag.Intrinsic == traceql.IntrinsicNone && nonTraceQLAttributes[tag.Name] == "" {
+		before := b.attributeIndexBytesRead()
+		index, err := b.getAttributeIndex(derivedCtx, opts)
+		if err == nil {
+			_, err = index.searchTagValues(derivedCtx, tag, cb, opts)
+		}
+		mcb(b.attributeIndexBytesRead() - before)
+		if err != nil {
+			return fmt.Errorf("searching tag values with attribute index: %w", err)
+		}
+		return nil
+	}
 
 	pf, rr, err := b.openForSearch(derivedCtx, opts)
 	if err != nil {
