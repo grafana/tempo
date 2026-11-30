@@ -253,6 +253,74 @@ func equalJobs(t *testing.T, expected, actual *work.Job) {
 	require.Equal(t, expected.JobDetail, actual.JobDetail)
 }
 
+// TestUpdateJobWaitsForWorkCache verifies that a job report arriving while a restarted scheduler
+// is still starting is answered from the reloaded work cache. gRPC serves before starting() has
+// loaded the cache, and a worker takes NotFound to mean the scheduler has no record of the job.
+func TestUpdateJobWaitsForWorkCache(t *testing.T) {
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	cfg.LocalWorkPath = t.TempDir()
+
+	var (
+		ctx, cancel   = context.WithCancel(context.Background())
+		store, rr, ww = newStore(ctx, t, cfg.LocalWorkPath)
+	)
+	defer func() {
+		cancel()
+		store.Shutdown()
+	}()
+
+	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+
+	// The scheduler before the restart assigns a job and persists it to the local work cache.
+	before, err := New(cfg, store, limits, rr, ww)
+	require.NoError(t, err)
+	j := &work.Job{
+		ID:        uuid.New().String(),
+		Type:      tempopb.JobType_JOB_TYPE_RETENTION,
+		JobDetail: tempopb.JobDetail{Tenant: "tenant-restart"},
+	}
+	j.SetWorkerID("worker-1")
+	before.work.RegisterJob(j)
+	require.NoError(t, before.work.AddJob(j))
+	before.work.StartJob(j.ID)
+	require.NoError(t, before.work.FlushToLocal(ctx, cfg.LocalWorkPath, []string{j.ID}))
+
+	// The worker reports the job to the restarted scheduler before it has finished starting.
+	after, err := New(cfg, store, limits, rr, ww)
+	require.NoError(t, err)
+	type answer struct {
+		resp *tempopb.UpdateJobStatusResponse
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		resp, err := after.UpdateJob(ctx, &tempopb.UpdateJobStatusRequest{
+			JobId:  j.ID,
+			Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+		})
+		answered <- answer{resp, err}
+	}()
+
+	select {
+	case a := <-answered:
+		t.Fatalf("UpdateJob answered before the work cache was loaded: resp=%v err=%v", a.resp, a.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	require.NoError(t, after.starting(ctx))
+
+	select {
+	case a := <-answered:
+		require.NoError(t, a.err)
+		require.True(t, a.resp.Success)
+	case <-time.After(5 * time.Second):
+		t.Fatal("UpdateJob did not answer after the work cache was loaded")
+	}
+	require.Equal(t, tempopb.JobStatus_JOB_STATUS_SUCCEEDED, after.work.GetJob(j.ID).GetStatus())
+}
+
 func newStore(ctx context.Context, t testing.TB, tmpDir string) (storage.Store, backend.RawReader, backend.RawWriter) {
 	rr, ww, _, err := local.New(&local.Config{
 		Path: tmpDir + "/traces",
