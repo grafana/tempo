@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -24,35 +23,10 @@ type attributeIndexReader struct {
 	directory     attributeIndexDirectory
 	directorySize uint64
 	bytesRead     atomic.Uint64
-
-	topologyMu    sync.Mutex
-	topologyCache map[uint32]*attributeIndexRowGroupTopologyData
-
-	// Iterator planner telemetry counters.
-	iteratorsChosen          atomic.Uint64
-	iteratorsPrunedEmpty     atomic.Uint64
-	iteratorsFallbackParquet atomic.Uint64
-	dedicatedPrunedClean     atomic.Uint64
-	runsDictPruned           atomic.Uint64
-	unscopedNarrowed         atomic.Uint64
 }
 
 func (i *attributeIndexReader) hasIterators() bool {
 	return i != nil && i.directory.FeatureFlags&attributeIndexFeatureIterators != 0
-}
-
-func (i *attributeIndexReader) hasGenericKey(scope attributeIndexScope, keyName string) bool {
-	key, _ := i.lookup(keyName)
-	return key != nil && key.GenericTypes[scope] != 0
-}
-
-func (i *attributeIndexReader) hasAnyKey(scope attributeIndexScope, keyName string) bool {
-	if scope == attributeIndexScopeResource && keyName == LabelServiceName {
-		// Required resource.service.name may be empty string, which is omitted from the index.
-		return true
-	}
-	key, _ := i.lookup(keyName)
-	return key != nil && (key.GenericTypes[scope] != 0 || key.ColumnTypes[scope] != 0)
 }
 
 func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.BlockMeta, objectSize uint64) (*attributeIndexReader, error) {
@@ -111,7 +85,6 @@ func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.Blo
 	index.directory = directory
 	index.directorySize = trailer.DirectoryLength
 	index.dataEnd = trailer.DirectoryOffset
-	index.topologyCache = make(map[uint32]*attributeIndexRowGroupTopologyData)
 	if err := index.validate(meta); err != nil {
 		return nil, fmt.Errorf("validating attribute index: %w", err)
 	}
@@ -423,8 +396,12 @@ func (i *attributeIndexReader) job(opts common.SearchOptions) (attributeIndexJob
 	if opts.TotalPages <= 0 {
 		return job, nil
 	}
-	if opts.StartPage < 0 || opts.StartPage >= int(i.directory.RowGroups) {
+	if opts.StartPage < 0 {
 		return job, fmt.Errorf("attribute index start row group %d is out of bounds", opts.StartPage)
+	}
+	if opts.StartPage >= int(i.directory.RowGroups) {
+		job.firstRowGroup = i.directory.RowGroups
+		return job, nil
 	}
 	job.firstRowGroup = uint32(opts.StartPage)
 	end := uint64(opts.StartPage) + uint64(opts.TotalPages)

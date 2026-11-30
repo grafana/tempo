@@ -318,9 +318,6 @@ func attributeIndexEntriesForColumnValue(scope attributeIndexScope, key string, 
 }
 
 func serviceNameAnyValue(serviceName string) *v1.AnyValue {
-	if serviceName == "" {
-		return nil
-	}
 	return &v1.AnyValue{Value: &v1.AnyValue_StringValue{StringValue: serviceName}}
 }
 

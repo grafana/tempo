@@ -125,6 +125,21 @@ func TestAttributeIndexTrailerRoundTrip(t *testing.T) {
 	require.Equal(t, uint64(456), trailer.DirectoryLength)
 }
 
+func TestAttributeIndexTopologyRoundTrip(t *testing.T) {
+	want := &attributeIndexRowGroupTopologyData{
+		traceFirstResource: []uint32{0, 2, 5},
+		resourceFirstScope: []uint32{0, 1, 1, 3, 4},
+		scopeFirstSpan:     []uint32{0, 3, 6, 10},
+		spanFirstEvent:     []uint32{0, 0, 2, 2, 5, 5, 7, 7, 7, 9},
+		spanFirstLink:      []uint32{0, 1, 1, 1, 2, 3, 3, 4, 4, 4},
+	}
+	var rawBuf, snappyDst []byte
+	compressed, rawLen := encodeAttributeIndexTopology(want, rawBuf, snappyDst)
+	got, err := decodeAttributeIndexTopology(compressed, rawLen)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 func requireAttributeIndexEntryValues(t *testing.T, expected, actual []attributeIndexEntry) {
 	t.Helper()
 	require.Len(t, actual, len(expected))

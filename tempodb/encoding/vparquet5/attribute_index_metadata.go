@@ -92,15 +92,15 @@ func attributeIndexTagNameColumnAllowed(scope attributeIndexScope) bool {
 	return scope == attributeIndexScopeResource || scope == attributeIndexScopeSpan
 }
 
-func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.Attribute, callback common.TagValuesCallbackV2, opts common.SearchOptions) (bool, error) {
+func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.Attribute, callback common.TagValuesCallbackV2, opts common.SearchOptions) error {
 	key, keyID := i.lookup(tag.Name)
 	if key == nil {
-		return false, nil
+		return nil
 	}
 	genericScopes, columnScopes := attributeIndexTagValueScopes(tag.Scope)
 	job, err := i.job(opts)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	// Verify no overlapping matching run was skipped due to high cardinality before emitting values.
@@ -123,7 +123,7 @@ func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.
 				continue
 			}
 			if inside || job.runHasEntries(run) {
-				return false, errAttributeIndexRunSkipped
+				return errAttributeIndexRunSkipped
 			}
 		}
 	}
@@ -164,14 +164,14 @@ func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.
 				stop, err = i.streamRun(ctx, run, start, end, emit)
 			}
 			if err != nil {
-				return false, fmt.Errorf("reading values for attribute %q: %w", tag.Name, err)
+				return fmt.Errorf("reading values for attribute %q: %w", tag.Name, err)
 			}
 			if stop {
-				return true, nil
+				return nil
 			}
 		}
 	}
-	return false, nil
+	return nil
 }
 
 func attributeIndexTagValueScopes(scope traceql.AttributeScope) (generic, column [attributeIndexScopeCount]bool) {

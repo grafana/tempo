@@ -274,3 +274,51 @@ func TestAttributeIndexSkipHighCardinalityRuns(t *testing.T) {
 		require.Equal(t, collectValues(block, parquetOpts), collectValues(indexed, indexOpts), identifier)
 	}
 }
+
+func TestAttributeIndexEmptyServiceNameAndOutOfRangeShard(t *testing.T) {
+	id := common.ID{9}
+	block := makeBackendBlockWithTraces(t, []*Trace{{
+		TraceID: id[:],
+		ResourceSpans: []ResourceSpans{{
+			Resource: Resource{ServiceName: ""},
+			ScopeSpans: []ScopeSpans{{
+				Spans: []Span{{
+					SpanID: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+					Name:   "op",
+				}},
+			}},
+		}},
+	}})
+	indexed, indexOpts := makeIndexedBackendBlock(t, block)
+	parquetOpts := common.DefaultSearchOptions()
+	ctx := context.Background()
+
+	// Empty service.name must still be emitted in SearchTags and SearchTagValuesV2 to match Parquet.
+	collectTags := func(b *backendBlock, o common.SearchOptions) map[string]struct{} {
+		out := make(map[string]struct{})
+		require.NoError(t, b.SearchTags(ctx, traceql.AttributeScopeResource, func(name string, scope traceql.AttributeScope) {
+			out[scope.String()+"."+name] = struct{}{}
+		}, func(uint64) {}, o))
+		return out
+	}
+	require.Equal(t, collectTags(block, parquetOpts), collectTags(indexed, indexOpts))
+	require.Contains(t, collectTags(indexed, indexOpts), "resource.service.name")
+
+	tag := traceql.MustParseIdentifier("resource.service.name")
+	collectVals := func(b *backendBlock, o common.SearchOptions) []string {
+		var out []string
+		require.NoError(t, b.SearchTagValuesV2(ctx, tag, func(v traceql.Static) bool {
+			out = append(out, v.EncodeToString(false))
+			return false
+		}, func(uint64) {}, o))
+		return out
+	}
+	require.Equal(t, collectVals(block, parquetOpts), collectVals(indexed, indexOpts))
+
+	// Out-of-range shard (StartPage >= RowGroups) must clamp to an empty range without error.
+	oobOpts := indexOpts
+	oobOpts.StartPage = 10
+	oobOpts.TotalPages = 5
+	require.Empty(t, collectTags(indexed, oobOpts))
+	require.Empty(t, collectVals(indexed, oobOpts))
+}

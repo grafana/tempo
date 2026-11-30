@@ -866,9 +866,7 @@ func (w *attributeIndexWriter) AddTrace(trace *Trace) error {
 		if err := w.addGenericAttrsFromTrace(attributeIndexScopeResource, owner, rs.Resource.Attrs); err != nil {
 			return err
 		}
-		if rs.Resource.ServiceName != "" {
-			w.addString(attributeIndexScopeResource, nil, LabelServiceName, true, owner, attributeIndexColumn, 0, nil, rs.Resource.ServiceName)
-		}
+		w.addString(attributeIndexScopeResource, nil, LabelServiceName, true, owner, attributeIndexColumn, 0, nil, rs.Resource.ServiceName)
 		w.addDedicatedAttrsFromTrace(attributeIndexScopeResource, owner, &rs.Resource.DedicatedAttributes)
 
 		for j := range rs.ScopeSpans {
@@ -1603,9 +1601,7 @@ func (w *attributeIndexWriter) AddRaw(row parquet.Row) error {
 		if v.DefinitionLevel() < rs.serviceNameDef {
 			continue
 		}
-		if b := v.ByteArray(); len(b) > 0 {
-			w.addString(attributeIndexScopeResource, nil, LabelServiceName, true, resOwner, attributeIndexColumn, 0, b, "")
-		}
+		w.addString(attributeIndexScopeResource, nil, LabelServiceName, true, resOwner, attributeIndexColumn, 0, v.ByteArray(), "")
 		resOwner++
 	}
 
