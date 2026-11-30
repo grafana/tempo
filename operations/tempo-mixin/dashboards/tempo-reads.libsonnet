@@ -68,9 +68,9 @@ dashboard_utils {
       .addRow(
         $.row('Livestore partitions')
         .addPanel(
-          $.timeseriesPanel('Record lag by partition') +
+          $.timeseriesPanel('Partition lag (records)') +
           $.panelDescription(
-            'Record lag by partition',
+            'Partition lag (records)',
             'Overview of the lag by partition in records.',
           ) +
           $.queryPanel(
@@ -81,9 +81,9 @@ dashboard_utils {
           { fieldConfig+: { defaults+: { unit: 'short' } } },
         )
         .addPanel(
-          $.timeseriesPanel('Time lag by partition') +
+          $.timeseriesPanel('Partition lag (seconds)') +
           $.panelDescription(
-            'Time lag by partition',
+            'Partition lag (seconds)',
             'Overview of the lag by partition in seconds.',
           ) +
           $.queryPanel(

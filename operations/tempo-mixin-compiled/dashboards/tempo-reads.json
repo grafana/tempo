@@ -919,7 +919,7 @@
    "panels": [
     {
      "datasource": "$datasource",
-     "description": "### Record lag by partition\nOverview of the lag by partition in records.\n",
+     "description": "### Partition lag (records)\nOverview of the lag by partition in records.\n",
      "fieldConfig": {
       "defaults": {
        "custom": {
@@ -971,12 +971,12 @@
        "legendLink": null
       }
      ],
-     "title": "Record lag by partition",
+     "title": "Partition lag (records)",
      "type": "timeseries"
     },
     {
      "datasource": "$datasource",
-     "description": "### Time lag by partition\nOverview of the lag by partition in seconds.\n",
+     "description": "### Partition lag (seconds)\nOverview of the lag by partition in seconds.\n",
      "fieldConfig": {
       "defaults": {
        "custom": {
@@ -1028,7 +1028,7 @@
        "legendLink": null
       }
      ],
-     "title": "Time lag by partition",
+     "title": "Partition lag (seconds)",
      "type": "timeseries"
     }
    ],
