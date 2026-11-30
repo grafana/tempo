@@ -138,6 +138,15 @@ type streamingBlock struct {
 	to    backend.Writer
 	index *index
 
+	// Optional inline streaming attribute.index writer (fail-open).
+	attrIndex             *attributeIndexWriter
+	attrIndexBW           tempo_io.BufferedWriteFlusher
+	attrIndexW            *backendWriter
+	attrIndexSize         uint64
+	attrIndexPeakBufBytes int
+	attrIndexMidRGFlushes int
+	attrIndexErr          error
+
 	withNoCompactFlag bool
 
 	currentBufferedTraces int
@@ -160,16 +169,16 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 	bloom := common.NewBloom(cfg.BloomFP, uint(cfg.BloomShardSizeBytes), uint(meta.TotalObjects))
 
 	var (
-		w                   = &backendWriter{ctx, to, DataFileName, uuid.UUID(meta.BlockID), meta.TenantID, nil}
-		bw                  = createBufferedWriter(w)
-		_, writerOptions, _ = SchemaWithDynamicChanges(TraceSchemaConfig{
+		w                        = &backendWriter{ctx, to, DataFileName, uuid.UUID(meta.BlockID), meta.TenantID, nil}
+		bw                       = createBufferedWriter(w)
+		schema, writerOptions, _ = SchemaWithDynamicChanges(TraceSchemaConfig{
 			DedicatedColumns: meta.DedicatedColumns,
 			Options:          meta.Options,
 		})
 		pw = parquet.NewGenericWriter[*Trace](bw, writerOptions...)
 	)
 
-	return &streamingBlock{
+	sb := &streamingBlock{
 		ctx:               ctx,
 		meta:              newMeta,
 		bloom:             bloom,
@@ -180,13 +189,86 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		to:                to,
 		index:             &index{},
 		withNoCompactFlag: cfg.CreateWithNoCompactFlag,
-	}, newMeta
+	}
+
+	if cfg.AttributeIndexEnabled {
+		maxBuffered := cfg.AttributeIndexMaxBufferedBytes
+		if maxBuffered == 0 {
+			maxBuffered = defaultAttributeIndexMaxBuffered
+		}
+		maxKeys := cfg.AttributeIndexMaxUniqueKeys
+		if maxKeys == 0 {
+			maxKeys = defaultAttributeIndexMaxKeys
+		}
+		aiW := &backendWriter{ctx, to, AttributeIndexFileName, uuid.UUID(meta.BlockID), meta.TenantID, nil}
+		aiBW := createBufferedWriter(aiW)
+		aiWriter, err := newAttributeIndexWriter(newMeta, schema, aiBW, attributeIndexWriterOptions{
+			FlushBudgetBytes:        0, // RG-aligned flushes with mid-RG safety cap
+			MaxBufferedBytes:        maxBuffered,
+			MaxUniqueKeys:           maxKeys,
+			MaxIndexBytes:           cfg.AttributeIndexMaxBytes,
+			SkipHighCardinalityRuns: true,
+			IncludeIterators:        true,
+		})
+		if err != nil {
+			sb.attrIndexErr = err
+			_ = aiBW.Close()
+			_ = aiW.Close()
+		} else {
+			sb.attrIndex = aiWriter
+			sb.attrIndexBW = aiBW
+			sb.attrIndexW = aiW
+		}
+	}
+
+	return sb, newMeta
+}
+
+func (b *streamingBlock) abortAttributeIndex(err error) {
+	if b.attrIndex == nil {
+		return
+	}
+	b.attrIndexErr = err
+	b.attrIndex = nil
+	// Drop BufferedWriter without flushing buffered data to backend storage.
+	b.attrIndexBW = nil
+	if b.attrIndexW != nil {
+		hadAppend := b.attrIndexW.tracker != nil
+		_ = b.attrIndexW.Close()
+		b.attrIndexW = nil
+		if hadAppend {
+			// Best-effort cleanup of any partial attribute.index object so blocks fail open cleanly.
+			_ = b.to.Delete(b.ctx, AttributeIndexFileName, backend.KeyPathForBlock(uuid.UUID(b.meta.BlockID), b.meta.TenantID))
+		}
+	}
+}
+
+func (b *streamingBlock) flushAttrIndexBufferIfLarge() {
+	if b.attrIndex == nil || b.attrIndexBW == nil {
+		return
+	}
+	limit := b.attrIndex.options.MaxBufferedBytes
+	if limit <= 0 {
+		return
+	}
+	if b.attrIndexBW.Len() >= limit {
+		if err := b.attrIndexBW.Flush(); err != nil {
+			b.abortAttributeIndex(err)
+		}
+	}
 }
 
 func (b *streamingBlock) Add(tr *Trace, start, end uint32) error {
 	_, err := b.pw.Write([]*Trace{tr})
 	if err != nil {
 		return err
+	}
+	if b.attrIndex != nil {
+		if err := b.attrIndex.AddTrace(tr); err != nil {
+			b.abortAttributeIndex(err)
+		} else {
+			b.flushAttrIndexBufferIfLarge()
+		}
 	}
 	id := tr.TraceID
 
@@ -203,6 +285,13 @@ func (b *streamingBlock) AddRaw(id []byte, row parquet.Row, start, end uint32) e
 	_, err := b.pw.WriteRows([]parquet.Row{row})
 	if err != nil {
 		return err
+	}
+	if b.attrIndex != nil {
+		if err := b.attrIndex.AddRaw(row); err != nil {
+			b.abortAttributeIndex(err)
+		} else {
+			b.flushAttrIndexBufferIfLarge()
+		}
 	}
 
 	b.index.Add(id)
@@ -235,6 +324,13 @@ func (b *streamingBlock) Flush() (int, error) {
 	err := b.pw.Flush()
 	if err != nil {
 		return 0, err
+	}
+	if b.attrIndex != nil {
+		if err := b.attrIndex.EndRowGroup(); err != nil {
+			b.abortAttributeIndex(err)
+		} else if err := b.attrIndexBW.Flush(); err != nil {
+			b.abortAttributeIndex(err)
+		}
 	}
 
 	n := b.bw.Len()
@@ -291,6 +387,26 @@ func (b *streamingBlock) Complete() (int, error) {
 		return 0, errors.New("failed to confirm magic footer while writing a new parquet block")
 	}
 	b.meta.FooterSize = binary.LittleEndian.Uint32(buf[0:4])
+
+	if b.attrIndex != nil {
+		stats, aiErr := b.attrIndex.Complete(b.meta.Size_, b.meta.FooterSize, [32]byte{})
+		if aiErr != nil {
+			b.abortAttributeIndex(aiErr)
+		} else if flushErr := b.attrIndexBW.Flush(); flushErr != nil {
+			b.abortAttributeIndex(flushErr)
+		} else if closeBWErr := b.attrIndexBW.Close(); closeBWErr != nil {
+			b.abortAttributeIndex(closeBWErr)
+		} else if closeWErr := b.attrIndexW.Close(); closeWErr != nil {
+			b.abortAttributeIndex(closeWErr)
+		} else {
+			b.attrIndexSize = stats.SizeBytes
+			b.attrIndexPeakBufBytes = b.attrIndex.peakBufferedBytes
+			b.attrIndexMidRGFlushes = b.attrIndex.midRGFlushes
+			b.attrIndex = nil
+			b.attrIndexBW = nil
+			b.attrIndexW = nil
+		}
+	}
 
 	b.meta.BloomShardCount = uint32(b.bloom.GetShardCount())
 
