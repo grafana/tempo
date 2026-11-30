@@ -56,8 +56,9 @@ type BackendScheduler struct {
 
 	// jobChans are the provider channels Next() receives from, in providers order. They are unbuffered,
 	// so each provider holds at most one generated job, blocked on send, until Next() takes it.
-	// gRPC can call Next() and UpdateJob() before starting() has finished, so both wait for
-	// providersReady, which is closed after the work cache is loaded and jobChans is set.
+	// gRPC can call Next() and UpdateJob() before starting() has finished. Next() waits for
+	// providersReady before it takes a job from a provider, and UpdateJob() before it looks up the
+	// job. starting() closes it after the work cache is loaded and jobChans is set.
 	jobChans       []<-chan *work.Job
 	providersReady chan struct{}
 
@@ -406,15 +407,14 @@ func (s *BackendScheduler) UpdateJob(ctx context.Context, req *tempopb.UpdateJob
 	defer span.End()
 
 	// gRPC can call UpdateJob() before starting() has loaded the work cache. Wait for it, so that
-	// NotFound means the scheduler has no record of the job.
+	// NotFound means the scheduler has no record of the job. The wait is bounded like Next()'s,
+	// because starting() can fail and never load the cache, and the worker retries Unavailable.
+	readyCtx, cancel := context.WithTimeout(ctx, s.cfg.JobTimeout)
+	defer cancel()
 	select {
 	case <-s.providersReady:
-	case <-ctx.Done():
-		code := codes.Canceled
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			code = codes.DeadlineExceeded
-		}
-		return &tempopb.UpdateJobStatusResponse{}, status.Error(code, ctx.Err().Error())
+	case <-readyCtx.Done():
+		return &tempopb.UpdateJobStatusResponse{}, status.Error(codes.Unavailable, errWorkCacheNotLoaded.Error())
 	}
 
 	j := s.work.GetJob(req.JobId)

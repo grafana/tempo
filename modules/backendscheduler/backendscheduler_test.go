@@ -321,6 +321,36 @@ func TestUpdateJobWaitsForWorkCache(t *testing.T) {
 	require.Equal(t, tempopb.JobStatus_JOB_STATUS_SUCCEEDED, after.work.GetJob(j.ID).GetStatus())
 }
 
+// TestUpdateJobUnavailableWhileStarting verifies that a job report waits at most JobTimeout for a
+// scheduler whose work cache never loads (starting() failed or is still running), and is then
+// answered Unavailable, which the worker retries, not NotFound, which makes it drop the job.
+func TestUpdateJobUnavailableWhileStarting(t *testing.T) {
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	cfg.LocalWorkPath = t.TempDir()
+	cfg.JobTimeout = 50 * time.Millisecond
+
+	var (
+		ctx, cancel   = context.WithCancel(context.Background())
+		store, rr, ww = newStore(ctx, t, cfg.LocalWorkPath)
+	)
+	defer func() {
+		cancel()
+		store.Shutdown()
+	}()
+
+	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+	s, err := New(cfg, store, limits, rr, ww)
+	require.NoError(t, err)
+
+	_, err = s.UpdateJob(ctx, &tempopb.UpdateJobStatusRequest{
+		JobId:  uuid.New().String(),
+		Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err), "got %v", err)
+}
+
 func newStore(ctx context.Context, t testing.TB, tmpDir string) (storage.Store, backend.RawReader, backend.RawWriter) {
 	rr, ww, _, err := local.New(&local.Config{
 		Path: tmpDir + "/traces",
