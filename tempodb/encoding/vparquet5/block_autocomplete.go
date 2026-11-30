@@ -97,8 +97,14 @@ func (b *backendBlock) FetchTagNames(ctx context.Context, req traceql.FetchTagsR
 		return err
 	}
 
+	beforeIndexBytes := b.attributeIndexBytesRead()
+	planner, err := b.openAttributeIndexPlanner(ctx, pf, opts)
+	if err != nil {
+		return fmt.Errorf("opening attribute index: %w", err)
+	}
+
 	// report metrics with defer to handle early exit
-	defer func() { mcb(rr.BytesRead()) }()
+	defer func() { mcb(rr.BytesRead() + (b.attributeIndexBytesRead() - beforeIndexBytes)) }()
 
 	// track sent tag names to avoid duplicates. this is a perf improvement
 	sentKeys := make(map[tagNameKey]struct{})
@@ -116,11 +122,16 @@ func (b *backendBlock) FetchTagNames(ctx context.Context, req traceql.FetchTagsR
 		})
 	}
 
-	iters, err := autocompleteIters(ctx, trs, pf, opts, b.meta.DedicatedColumns)
+	iters, err := autocompleteItersWithPlanner(ctx, trs, pf, opts, b.meta.DedicatedColumns, planner)
 	if err != nil {
 		return err
 	}
 	if iters == nil {
+		if planner != nil {
+			return planner.reader.searchTags(req.Scope, func(t string, scope traceql.AttributeScope) {
+				cb(t, scope)
+			}, opts)
+		}
 		return searchTags(ctx, req.Scope, func(t string, scope traceql.AttributeScope) {
 			cb(t, scope)
 		}, pf, b.meta.DedicatedColumns, opts)
@@ -256,8 +267,15 @@ func (b *backendBlock) FetchTagValues(ctx context.Context, req traceql.FetchTagV
 	if err != nil {
 		return err
 	}
+
+	beforeIndexBytes := b.attributeIndexBytesRead()
+	planner, err := b.openAttributeIndexPlanner(ctx, pf, opts)
+	if err != nil {
+		return fmt.Errorf("opening attribute index: %w", err)
+	}
+
 	// report metrics with defer to handle early exit
-	defer func() { mcb(rr.BytesRead()) }()
+	defer func() { mcb(rr.BytesRead() + (b.attributeIndexBytesRead() - beforeIndexBytes)) }()
 
 	// track sent tag values to avoid duplicates. this is a perf improvement
 	sentVals := make(map[traceql.StaticMapKey]struct{})
@@ -276,11 +294,15 @@ func (b *backendBlock) FetchTagValues(ctx context.Context, req traceql.FetchTagV
 		})
 	}
 
-	iters, err := autocompleteIters(ctx, trs, pf, opts, b.meta.DedicatedColumns)
+	iters, err := autocompleteItersWithPlanner(ctx, trs, pf, opts, b.meta.DedicatedColumns, planner)
 	if err != nil {
 		return err
 	}
 	if iters == nil {
+		if planner != nil && req.TagName.Intrinsic == traceql.IntrinsicNone && nonTraceQLAttributes[req.TagName.Name] == "" {
+			_, err := planner.reader.searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), opts)
+			return err
+		}
 		return searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), pf, b.meta.DedicatedColumns, opts)
 	}
 
@@ -313,9 +335,13 @@ func (b *backendBlock) FetchTagValues(ctx context.Context, req traceql.FetchTagV
 // autocompleteIters builds an iterator per request, or returns nil if any request has none.
 // The caller then falls back to the unfiltered search.
 func autocompleteIters(ctx context.Context, trs []tagRequest, pf *parquet.File, opts common.SearchOptions, dc backend.DedicatedColumns) ([]parquetquery.Iterator, error) {
+	return autocompleteItersWithPlanner(ctx, trs, pf, opts, dc, nil)
+}
+
+func autocompleteItersWithPlanner(ctx context.Context, trs []tagRequest, pf *parquet.File, opts common.SearchOptions, dc backend.DedicatedColumns, planner *attributeIndexPlanner) ([]parquetquery.Iterator, error) {
 	iters := make([]parquetquery.Iterator, 0, len(trs))
 	for _, tr := range trs {
-		iter, err := autocompleteIter(ctx, tr, pf, opts, dc)
+		iter, err := autocompleteIter(ctx, tr, pf, opts, dc, planner)
 		if err != nil {
 			closeIters(iters)
 			return nil, fmt.Errorf("creating fetch iter: %w", err)
@@ -339,7 +365,7 @@ func closeIters(iters []parquetquery.Iterator) {
 }
 
 // autocompleteIter creates an iterator that will collect values for a given attribute/tag.
-func autocompleteIter(ctx context.Context, tr tagRequest, pf *parquet.File, opts common.SearchOptions, dc backend.DedicatedColumns) (parquetquery.Iterator, error) {
+func autocompleteIter(ctx context.Context, tr tagRequest, pf *parquet.File, opts common.SearchOptions, dc backend.DedicatedColumns, planner *attributeIndexPlanner) (parquetquery.Iterator, error) {
 	// categorizeConditions conditions into span-level or resource-level
 	catConditions, _, err := categorizeConditions(tr.conditions)
 	if err != nil {
@@ -353,35 +379,35 @@ func autocompleteIter(ctx context.Context, tr tagRequest, pf *parquet.File, opts
 	var currentIter parquetquery.Iterator
 
 	if len(catConditions.event) > 0 || tr.keysRequested(traceql.AttributeScopeEvent) {
-		currentIter, err = createDistinctEventIterator(makeIter, makeNilIter, tr, currentIter, catConditions.event, dc)
+		currentIter, err = createDistinctEventIterator(makeIter, makeNilIter, tr, currentIter, catConditions.event, dc, planner)
 		if err != nil {
 			return nil, fmt.Errorf("creating event iterator: %w", err)
 		}
 	}
 
 	if len(catConditions.link) > 0 || tr.keysRequested(traceql.AttributeScopeLink) {
-		currentIter, err = createDistinctLinkIterator(makeIter, makeNilIter, tr, currentIter, catConditions.link)
+		currentIter, err = createDistinctLinkIterator(makeIter, makeNilIter, tr, currentIter, catConditions.link, planner)
 		if err != nil {
 			return nil, fmt.Errorf("creating link iterator: %w", err)
 		}
 	}
 
 	if len(catConditions.span) > 0 || tr.keysRequested(traceql.AttributeScopeSpan) {
-		currentIter, err = createDistinctSpanIterator(makeIter, makeNilIter, tr, currentIter, catConditions.span, dc)
+		currentIter, err = createDistinctSpanIterator(makeIter, makeNilIter, tr, currentIter, catConditions.span, dc, planner)
 		if err != nil {
 			return nil, fmt.Errorf("creating span iterator: %w", err)
 		}
 	}
 
 	if len(catConditions.instrumentation) > 0 || tr.keysRequested(traceql.AttributeScopeInstrumentation) {
-		currentIter, err = createDistinctScopeIterator(makeIter, makeNilIter, tr, currentIter, catConditions.instrumentation)
+		currentIter, err = createDistinctScopeIterator(makeIter, makeNilIter, tr, currentIter, catConditions.instrumentation, planner)
 		if err != nil {
 			return nil, fmt.Errorf("creating instrumentation iterator: %w", err)
 		}
 	}
 
 	if len(catConditions.resource) > 0 || tr.keysRequested(traceql.AttributeScopeResource) {
-		currentIter, err = createDistinctResourceIterator(makeIter, makeNilIter, tr, currentIter, catConditions.resource, dc)
+		currentIter, err = createDistinctResourceIterator(makeIter, makeNilIter, tr, currentIter, catConditions.resource, dc, planner)
 		if err != nil {
 			return nil, fmt.Errorf("creating resource iterator: %w", err)
 		}
@@ -403,6 +429,7 @@ func createDistinctEventIterator(
 	primaryIter parquetquery.Iterator,
 	conditions []traceql.Condition,
 	dedicatedColumns backend.DedicatedColumns,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		columnSelectAs    = map[string]string{}
@@ -442,7 +469,7 @@ func createDistinctEventIterator(
 		// Attributes stored in dedicated columns
 		if c, ok := columnMapping.get(cond.Attribute.Name); ok {
 			iter, err := createDistinctDedicatedIterator(makeIter, makeNilIter, tr, cond, cond.Attribute == tr.tag, c.ColumnPath,
-				DefinitionLevelResourceSpansILSSpanEvent, DefinitionLevelResourceSpansILSSpanEventAttrs, columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool)
+				DefinitionLevelResourceSpansILSSpanEvent, DefinitionLevelResourceSpansILSSpanEventAttrs, columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool, planner)
 			if err != nil {
 				return nil, fmt.Errorf("creating dedicated column iterator: %w", err)
 			}
@@ -480,7 +507,7 @@ func createDistinctEventIterator(
 	}
 
 	attrIter, err := createDistinctAttributeIterator(makeIter, tr, genericConditions, DefinitionLevelResourceSpansILSSpanEventAttrs,
-		columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool)
+		columnPathEventAttrKey, columnPathEventAttrString, columnPathEventAttrInt, columnPathEventAttrDouble, columnPathEventAttrBool, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating event attribute iterator: %w", err)
 	}
@@ -508,6 +535,7 @@ func createDistinctLinkIterator(
 	tr tagRequest,
 	primaryIter parquetquery.Iterator,
 	conditions []traceql.Condition,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		iters             []parquetquery.Iterator
@@ -544,7 +572,7 @@ func createDistinctLinkIterator(
 	}
 
 	attrIter, err := createDistinctAttributeIterator(makeIter, tr, genericConditions, DefinitionLevelResourceSpansILSSpanLinkAttrs,
-		columnPathLinkAttrKey, columnPathLinkAttrString, columnPathLinkAttrInt, columnPathLinkAttrDouble, columnPathLinkAttrBool)
+		columnPathLinkAttrKey, columnPathLinkAttrString, columnPathLinkAttrInt, columnPathLinkAttrDouble, columnPathLinkAttrBool, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating link attribute iterator: %w", err)
 	}
@@ -575,6 +603,7 @@ func createDistinctSpanIterator(
 	primaryIter parquetquery.Iterator,
 	conditions []traceql.Condition,
 	dedicatedColumns backend.DedicatedColumns,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		columnSelectAs    = map[string]string{}
@@ -706,7 +735,7 @@ func createDistinctSpanIterator(
 		// Attributes stored in dedicated columns
 		if c, ok := columnMapping.get(cond.Attribute.Name); ok {
 			iter, err := createDistinctDedicatedIterator(makeIter, makeNilIter, tr, cond, isTagAttribute(tr, cond.Attribute), c.ColumnPath,
-				DefinitionLevelResourceSpansILSSpan, DefinitionLevelResourceSpansILSSpanAttrs, columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool)
+				DefinitionLevelResourceSpansILSSpan, DefinitionLevelResourceSpansILSSpanAttrs, columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool, planner)
 			if err != nil {
 				return nil, fmt.Errorf("creating dedicated column iterator: %w", err)
 			}
@@ -744,7 +773,7 @@ func createDistinctSpanIterator(
 	}
 
 	attrIter, err := createDistinctAttributeIterator(makeIter, tr, genericConditions, DefinitionLevelResourceSpansILSSpanAttrs,
-		columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool)
+		columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating span attribute iterator: %w", err)
 	}
@@ -776,6 +805,7 @@ func createDistinctAttributeIterator(
 	conditions []traceql.Condition,
 	definitionLevel int,
 	keyPath, strPath, intPath, floatPath, boolPath string,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		attrKeys                                               []string
@@ -817,40 +847,50 @@ func createDistinctAttributeIterator(
 			continue
 		}
 
-		var keyIter, valIter parquetquery.Iterator
+		var (
+			valPath string
+			valCol  string
+			vt      attributeIndexValueType
+			pred    parquetquery.Predicate
+			err     error
+		)
 
 		switch cond.Operands[0].Type {
 		case traceql.TypeString, traceql.TypeStringArray:
-			pred, err := createStringPredicate(cond.Op, cond.Operands)
+			pred, err = createStringPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
-			keyIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), selectAs("key", cond.Attribute))
-			valIter = makeIter(strPath, pred, selectAs("string", cond.Attribute))
+			valPath = strPath
+			valCol = "string"
+			vt = attributeIndexString
 
 		case traceql.TypeInt, traceql.TypeIntArray:
-			pred, err := createIntPredicate(cond.Op, cond.Operands)
+			pred, err = createIntPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
-			keyIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), selectAs("key", cond.Attribute))
-			valIter = makeIter(intPath, pred, selectAs("int", cond.Attribute))
+			valPath = intPath
+			valCol = "int"
+			vt = attributeIndexInt
 
 		case traceql.TypeFloat, traceql.TypeFloatArray:
-			pred, err := createFloatPredicate(cond.Op, cond.Operands)
+			pred, err = createFloatPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
-			keyIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), selectAs("key", cond.Attribute))
-			valIter = makeIter(floatPath, pred, selectAs("float", cond.Attribute))
+			valPath = floatPath
+			valCol = "float"
+			vt = attributeIndexDouble
 
 		case traceql.TypeBoolean, traceql.TypeBooleanArray:
-			pred, err := createBoolPredicate(cond.Op, cond.Operands)
+			pred, err = createBoolPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, fmt.Errorf("creating attribute predicate: %w", err)
 			}
-			keyIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), selectAs("key", cond.Attribute))
-			valIter = makeIter(boolPath, pred, selectAs("bool", cond.Attribute))
+			valPath = boolPath
+			valCol = "bool"
+			vt = attributeIndexBool
 		default:
 			// Generic attributes don't support special types (e.g. duration, status, kind)
 			// If we get here, it means we're trying to search for a special type in a generic attribute
@@ -859,34 +899,90 @@ func createDistinctAttributeIterator(
 			continue
 		}
 
+		if planner != nil {
+			idxIter, ok, err := planner.planDistinctCondition(
+				cond.Attribute.Name, vt, pred, definitionLevel,
+				keyPath, valPath,
+				selectAs("key", cond.Attribute), selectAs(valCol, cond.Attribute),
+			)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				iters = append(iters, idxIter)
+				continue
+			}
+		}
+
+		keyIter := makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), selectAs("key", cond.Attribute))
+		valIter := makeIter(valPath, pred, selectAs(valCol, cond.Attribute))
 		iters = append(iters, parquetquery.NewJoinIterator(definitionLevel, []parquetquery.Iterator{keyIter, valIter}, nil))
 	}
 
-	var valueIters []parquetquery.Iterator
+	numTypes := 0
+	var strPred, intPred, fltPred, boolPred parquetquery.Predicate
 	if len(attrStringPreds) > 0 {
-		valueIters = append(valueIters, makeIter(strPath, orIfNeeded(attrStringPreds), "string"))
+		numTypes++
+		strPred = orIfNeeded(attrStringPreds)
 	}
 	if len(attrIntPreds) > 0 {
-		valueIters = append(valueIters, makeIter(intPath, orIfNeeded(attrIntPreds), "int"))
+		numTypes++
+		intPred = orIfNeeded(attrIntPreds)
 	}
 	if len(attrFltPreds) > 0 {
-		valueIters = append(valueIters, makeIter(floatPath, orIfNeeded(attrFltPreds), "float"))
+		numTypes++
+		fltPred = orIfNeeded(attrFltPreds)
 	}
 	if len(boolPreds) > 0 {
-		valueIters = append(valueIters, makeIter(boolPath, orIfNeeded(boolPreds), "bool"))
+		numTypes++
+		boolPred = orIfNeeded(boolPreds)
 	}
 
 	scope := scopeFromDefinitionLevel(definitionLevel, keyPath)
-	if len(valueIters) > 0 || len(iters) > 0 || tr.keysRequested(scope) {
-		if len(valueIters) > 0 {
-			tagIter, err := parquetquery.NewLeftJoinIterator(
-				definitionLevel,
-				[]parquetquery.Iterator{makeIter(keyPath, parquetquery.NewStringInPredicate(attrKeys), "key")},
-				valueIters,
-				newDistinctAttrCollector(scope, false, tr.existsTagName, tr.existsTagValue),
-			)
-			if err != nil {
-				return nil, fmt.Errorf("creating left join iterator: %w", err)
+	if numTypes > 0 || len(iters) > 0 || tr.keysRequested(scope) {
+		if numTypes > 0 {
+			collector := newDistinctAttrCollector(scope, false, tr.existsTagName, tr.existsTagValue)
+			var tagIter parquetquery.Iterator
+			var usedIndex bool
+			if planner != nil {
+				var err error
+				tagIter, usedIndex, err = planner.planAttributeIterator(
+					attrKeys,
+					strPred, intPred, fltPred, boolPred,
+					len(attrStringPreds) > 0, len(attrIntPreds) > 0, len(attrFltPreds) > 0, len(boolPreds) > 0,
+					false,
+					definitionLevel,
+					keyPath, strPath, intPath, floatPath, boolPath,
+					collector, nil,
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if !usedIndex {
+				var valueIters []parquetquery.Iterator
+				if len(attrStringPreds) > 0 {
+					valueIters = append(valueIters, makeIter(strPath, strPred, "string"))
+				}
+				if len(attrIntPreds) > 0 {
+					valueIters = append(valueIters, makeIter(intPath, intPred, "int"))
+				}
+				if len(attrFltPreds) > 0 {
+					valueIters = append(valueIters, makeIter(floatPath, fltPred, "float"))
+				}
+				if len(boolPreds) > 0 {
+					valueIters = append(valueIters, makeIter(boolPath, boolPred, "bool"))
+				}
+				var err error
+				tagIter, err = parquetquery.NewLeftJoinIterator(
+					definitionLevel,
+					[]parquetquery.Iterator{makeIter(keyPath, parquetquery.NewStringInPredicate(attrKeys), "key")},
+					valueIters,
+					collector,
+				)
+				if err != nil {
+					return nil, fmt.Errorf("creating left join iterator: %w", err)
+				}
 			}
 			iters = append(iters, tagIter)
 		}
@@ -913,10 +1009,27 @@ func isTagAttribute(tr tagRequest, a traceql.Attribute) bool {
 // createDistinctDedicatedIterator also reads generic attributes for select, != nil and = nil, because values of another type than the dedicated column are written there.
 func createDistinctDedicatedIterator(makeIter, makeNilIter makeIterFn, tr tagRequest, cond traceql.Condition, isTag bool, columnPath string,
 	definitionLevel, attrDefinitionLevel int, keyPath, strPath, intPath, floatPath, boolPath string,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	selectAs := ""
 	if isTag {
 		selectAs = cond.Attribute.Name
+	}
+
+	if planner != nil && planner.isCleanDedicatedKey(keyPath, cond.Attribute.Name) {
+		switch cond.Op {
+		case traceql.OpNone:
+			if !isTag {
+				return makeIter(columnPath, nil, ""), nil
+			}
+			return makeIter(columnPath, nil, selectAs), nil
+		case traceql.OpExists:
+			return makeIter(columnPath, &parquetquery.SkipNilsPredicate{}, selectAs), nil
+		case traceql.OpNotExists:
+			return newDefinedAtLevelIterator(makeIter(columnPath, parquetquery.NewNilValuePredicate(), selectAs), definitionLevel), nil
+		default:
+			return nil, nil
+		}
 	}
 
 	var dedicatedIter parquetquery.Iterator
@@ -941,12 +1054,22 @@ func createDistinctDedicatedIterator(makeIter, makeNilIter makeIterFn, tr tagReq
 	var genericIter parquetquery.Iterator
 	if isTag {
 		var err error
-		genericIter, err = createDistinctAttributeIterator(makeIter, tr, []traceql.Condition{cond}, attrDefinitionLevel, keyPath, strPath, intPath, floatPath, boolPath)
+		genericIter, err = createDistinctAttributeIterator(makeIter, tr, []traceql.Condition{cond}, attrDefinitionLevel, keyPath, strPath, intPath, floatPath, boolPath, planner)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		genericIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), "")
+		var usedIndex bool
+		if planner != nil {
+			var err error
+			genericIter, usedIndex, err = planner.planGenericKeyExists(cond.Attribute.Name, attrDefinitionLevel, keyPath)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !usedIndex {
+			genericIter = makeIter(keyPath, parquetquery.NewStringInPredicate([]string{cond.Attribute.Name}), "")
+		}
 	}
 	return parquetquery.NewUnionIterator(definitionLevel, []parquetquery.Iterator{
 		dedicatedIter,
@@ -994,6 +1117,7 @@ func createDistinctScopeIterator(
 	tr tagRequest,
 	primaryIter parquetquery.Iterator,
 	conditions []traceql.Condition,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		iters             []parquetquery.Iterator
@@ -1038,7 +1162,7 @@ func createDistinctScopeIterator(
 	}
 
 	attrIter, err := createDistinctAttributeIterator(makeIter, tr, genericConditions, DefinitionLevelInstrumentationScopeAttrs,
-		columnPathInstrumentationAttrKey, columnPathInstrumentationAttrString, columnPathInstrumentationAttrInt, columnPathInstrumentationAttrDouble, columnPathInstrumentationAttrBool)
+		columnPathInstrumentationAttrKey, columnPathInstrumentationAttrString, columnPathInstrumentationAttrInt, columnPathInstrumentationAttrDouble, columnPathInstrumentationAttrBool, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating instrumentation attribute iterator: %w", err)
 	}
@@ -1067,6 +1191,7 @@ func createDistinctResourceIterator(
 	spanIterator parquetquery.Iterator,
 	conditions []traceql.Condition,
 	dedicatedColumns backend.DedicatedColumns,
+	planner *attributeIndexPlanner,
 ) (parquetquery.Iterator, error) {
 	var (
 		columnSelectAs    = map[string]string{}
@@ -1129,7 +1254,7 @@ func createDistinctResourceIterator(
 		// Attributes stored in dedicated columns
 		if c, ok := columnMapping.get(cond.Attribute.Name); ok {
 			iter, err := createDistinctDedicatedIterator(makeIter, makeNilIter, tr, cond, isTagAttribute(tr, cond.Attribute), c.ColumnPath,
-				DefinitionLevelResourceSpans, DefinitionLevelResourceAttrs, columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool)
+				DefinitionLevelResourceSpans, DefinitionLevelResourceAttrs, columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool, planner)
 			if err != nil {
 				return nil, fmt.Errorf("creating dedicated column iterator: %w", err)
 			}
@@ -1167,7 +1292,7 @@ func createDistinctResourceIterator(
 	}
 
 	attrIter, err := createDistinctAttributeIterator(makeIter, tr, genericConditions, DefinitionLevelResourceAttrs,
-		columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool)
+		columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool, planner)
 	if err != nil {
 		return nil, fmt.Errorf("creating span attribute iterator: %w", err)
 	}
