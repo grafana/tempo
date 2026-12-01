@@ -275,7 +275,7 @@ func TestQueryChargeRefundSettle(t *testing.T) {
 	}
 }
 
-// the debt one query was forgiven doesn't change the charges of other queries
+// a tenant without a rate has no limit, so its bucket is full once it gets a rate
 func TestBucketIsFullWhenTenantGetsARate(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -306,12 +306,14 @@ func TestBucketIsFullWhenTenantGetsARate(t *testing.T) {
 				require.Equal(t, 10000.0, level(t, b, "a"))
 				d := b.Admit([]string{"a"}, jobcost.OpSearch)
 				require.Equal(t, OutcomeAdmitted, d.Outcome)
-				require.Equal(t, 10000.0, level(t, b, "a"))
+				d.Query.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 1000})
+				require.Equal(t, 9000.0, level(t, b, "a"))
 			})
 		})
 	}
 }
 
+// the debt one query was forgiven doesn't change the charges of other queries
 func TestQueriesForgiveSeparately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 1000}
