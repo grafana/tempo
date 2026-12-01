@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -36,6 +39,7 @@ const (
 	configQueryRate           = "config-query-rate.yaml"
 	configIngest              = "config-ingest.yaml"
 	configQueryScannedBytes   = "config-query-scanned-bytes.yaml"
+	configQueryBudget         = "config-query-budget.yaml"
 )
 
 func TestIngestionLimits(t *testing.T) {
@@ -327,6 +331,85 @@ func TestQueryRateLimits(t *testing.T) {
 		}
 		require.ErrorContains(t, err, "job queue full")
 		require.ErrorContains(t, err, "code = ResourceExhausted")
+	})
+}
+
+func TestQueryBudgetLimits(t *testing.T) {
+	util.RunIntegrationTests(t, util.TestHarnessConfig{
+		ConfigOverlay: configQueryBudget,
+	}, func(h *util.TempoHarness) {
+		h.WaitTracesWritable(t)
+
+		start := time.Now().Add(-1 * time.Hour).Unix()
+		end := time.Now().Add(1 * time.Hour).Unix()
+
+		// the first search is admitted and puts the tenant in debt
+		_, err := h.APIClientHTTP("").SearchTraceQLWithRange("{}", start, end)
+		require.NoError(t, err)
+
+		// 429 HTTP Search with Retry-After
+		resp, err := http.Get(fmt.Sprintf("%s/api/search?q=%s&start=%d&end=%d", h.BaseURL(), url.QueryEscape("{}"), start, end))
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+		require.Contains(t, string(body), "query budget used up")
+		retryAfter, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+		require.NoError(t, err)
+		require.Greater(t, retryAfter, 0)
+		require.LessOrEqual(t, retryAfter, 100)
+
+		// 429 GRPC Search with RetryInfo
+		grpcClient, ctx, err := h.APIClientGRPC("")
+		require.NoError(t, err)
+		stream, err := grpcClient.Search(ctx, &tempopb.SearchRequest{
+			Query: "{}",
+			Start: uint32(start),
+			End:   uint32(end),
+		})
+		require.NoError(t, err)
+		for {
+			_, err = stream.Recv()
+			if err != nil {
+				break
+			}
+		}
+		st, ok := status.FromError(err)
+		require.True(t, ok, "unexpected error: %v", err)
+		require.Equal(t, codes.ResourceExhausted, st.Code())
+		require.Contains(t, st.Message(), "query budget used up")
+		var retryDelays []time.Duration
+		for _, d := range st.Details() {
+			if ri, ok := d.(*errdetails.RetryInfo); ok {
+				retryDelays = append(retryDelays, ri.GetRetryDelay().AsDuration())
+			}
+		}
+		require.Len(t, retryDelays, 1)
+		require.Greater(t, retryDelays[0], time.Duration(0))
+		require.LessOrEqual(t, retryDelays[0], 100*time.Second)
+
+		queryFrontend := h.Services[util.ServiceQueryFrontend]
+		require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+			e2e.Equals(2),
+			[]string{"tempo_query_frontend_query_budget_rejected_queries_total"},
+			e2e.WithLabelMatchers(
+				labels.MustNewMatcher(labels.MatchEqual, "op", "search"),
+				labels.MustNewMatcher(labels.MatchEqual, "mode", "enabled"),
+			),
+			e2e.WaitMissingMetrics,
+		))
+		require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+			e2e.Greater(0),
+			[]string{"tempo_query_frontend_query_budget_charged_total"},
+			e2e.WithLabelMatchers(labels.MustNewMatcher(labels.MatchEqual, "op", "search")),
+			e2e.WaitMissingMetrics,
+		))
+		require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+			e2e.Less(0),
+			[]string{"tempo_query_frontend_query_budget_balance"},
+			e2e.WaitMissingMetrics,
+		))
 	})
 }
 
