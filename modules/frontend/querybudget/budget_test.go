@@ -38,6 +38,12 @@ func TestAdmit(t *testing.T) {
 			tenants:       []string{"a"},
 		},
 		{
+			name:          "unknown mode is disabled",
+			limits:        map[string]testLimit{"a": {mode: "enable", rate: 10, burst: 100}},
+			chargedBefore: map[string]uint64{"a": 150},
+			tenants:       []string{"a"},
+		},
+		{
 			name:            "enabled tenant without rate is only counted",
 			limits:          map[string]testLimit{"a": {mode: ModeEnabled}},
 			chargedBefore:   map[string]uint64{"a": 100},
@@ -485,13 +491,15 @@ func TestLevelMetric(t *testing.T) {
 			"a":        {mode: ModeEnabled, rate: 10, burst: 100},
 			"no-rate":  {mode: ModeDryRun},
 			"disabled": {mode: ModeEnabled, rate: 10, burst: 100},
+			"unknown":  {mode: ModeEnabled, rate: 10, burst: 100},
 		}
 		b := New(limits, reg)
 
-		b.Admit([]string{"a", "no-rate", "disabled"}, jobcost.OpSearch).Query.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 150})
+		b.Admit([]string{"a", "no-rate", "disabled", "unknown"}, jobcost.OpSearch).Query.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 150})
 		time.Sleep(2 * time.Second)
-		// a tenant that is disabled after it was admitted isn't reported anymore
+		// a tenant that is disabled or gets an unknown mode after it was admitted isn't reported anymore
 		limits["disabled"] = testLimit{mode: ModeDisabled, rate: 10, burst: 100}
+		limits["unknown"] = testLimit{mode: "enable", rate: 10, burst: 100}
 
 		expected := `
 # HELP tempo_query_frontend_query_budget_level Units left in the query budget bucket of a tenant. Negative values are debt that has to refill before queries are admitted again.

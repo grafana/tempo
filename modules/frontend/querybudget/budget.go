@@ -152,7 +152,7 @@ func (b *Budget) Admit(tenants []string, op jobcost.Op) Decision {
 	)
 	for _, tenant := range tenants {
 		mode := b.limits.QueryBudgetMode(tenant)
-		if mode == ModeDisabled {
+		if !isBudgeted(mode) {
 			continue
 		}
 
@@ -168,11 +168,12 @@ func (b *Budget) Admit(tenants []string, op jobcost.Op) Decision {
 			continue
 		}
 
-		if mode == ModeEnabled {
+		switch mode {
+		case ModeEnabled:
 			b.rejected.WithLabelValues(tenant, op.String(), mode).Inc()
 			d.Outcome = OutcomeRejected
 			d.RetryAfter = max(d.RetryAfter, retryAfter(level, rate))
-		} else {
+		case ModeDryRun:
 			qt.dryRunRejected = true
 		}
 	}
@@ -210,7 +211,7 @@ func (b *Budget) Collect(ch chan<- prometheus.Metric) {
 
 	b.mtx.Lock()
 	for tenant, bkt := range b.buckets {
-		if b.limits.QueryBudgetMode(tenant) == ModeDisabled {
+		if !isBudgeted(b.limits.QueryBudgetMode(tenant)) {
 			continue
 		}
 		if rate, burst := b.rateAndBurst(tenant); rate > 0 {
@@ -394,6 +395,17 @@ func (bkt *bucket) levelAt(now time.Time, rate, burst float64) float64 {
 		level += rate * elapsed.Seconds()
 	}
 	return min(level, burst)
+}
+
+// isBudgeted returns whether the query budget of a tenant in mode is tracked, which is the case for ModeDryRun
+// and ModeEnabled. Unknown modes, which the validation of the limits rejects, are treated like ModeDisabled.
+func isBudgeted(mode string) bool {
+	switch mode {
+	case ModeDryRun, ModeEnabled:
+		return true
+	default:
+		return false
+	}
 }
 
 // retryAfter returns the time until a bucket with a negative level and rate is out of debt again. It is capped
