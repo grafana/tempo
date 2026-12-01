@@ -111,7 +111,8 @@ type Budget struct {
 	refunded *prometheus.CounterVec
 }
 
-// New returns a Budget with the limits of each tenant. Without limits every tenant is disabled.
+// New returns a Budget with the limits of each tenant. If limits is nil, no tenant has a query budget and all
+// queries are admitted.
 func New(limits Limits, reg prometheus.Registerer) *Budget {
 	factory := promauto.With(reg)
 	b := &Budget{
@@ -136,8 +137,9 @@ func New(limits Limits, reg prometheus.Registerer) *Budget {
 	return b
 }
 
-// Admit decides whether a query of op for tenants may start. A query is rejected if the bucket of a tenant in
-// ModeEnabled is in debt. Tenants in ModeDisabled are ignored, and tenants without a rate are only counted.
+// Admit decides whether a query of op for tenants may start. A multi-tenant query is rejected if the bucket of
+// any of its tenants in ModeEnabled is in debt, even if the other tenants have units left. Tenants in
+// ModeDisabled are ignored, and tenants without a rate are only counted.
 func (b *Budget) Admit(tenants []string, op jobcost.Op) Decision {
 	if b.limits == nil {
 		return Decision{}
@@ -254,7 +256,8 @@ func (b *Budget) cleanup(now time.Time) {
 	removed := b.removeIdleBuckets(now)
 
 	// deleting series scans all series of a metric, so it happens without holding the lock. a tenant that is
-	// back already keeps its series
+	// back already keeps its series. a tenant that comes back while its series are deleted can lose the first
+	// increments of its counters, which only affects the metrics and not the bucket
 	for _, tenant := range removed {
 		b.mtx.Lock()
 		_, back := b.buckets[tenant]
