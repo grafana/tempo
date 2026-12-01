@@ -510,7 +510,7 @@ func TestBalanceMetric(t *testing.T) {
 		limits["unknown"] = testLimit{mode: "enable", rate: 10, burst: 100}
 
 		expected := `
-# HELP tempo_query_frontend_query_budget_balance Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back.
+# HELP tempo_query_frontend_query_budget_balance Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back, or only counted as rejected with mode dry_run.
 # TYPE tempo_query_frontend_query_budget_balance gauge
 tempo_query_frontend_query_budget_balance{tenant="a"} -30
 `

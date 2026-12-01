@@ -38,7 +38,7 @@ const (
 
 var balanceDesc = prometheus.NewDesc(
 	"tempo_query_frontend_query_budget_balance",
-	"Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back.",
+	"Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back, or only counted as rejected with mode dry_run.",
 	[]string{labelTenant}, nil,
 )
 
