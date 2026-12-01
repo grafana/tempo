@@ -775,23 +775,8 @@ func (c *SyncIterator) seekWithinPage(to RowNumber, definitionLevel int) {
 		// this is a nested iterator, let's count the Next()s required to get to the desired row number
 		// and decide if we should skip or not
 		replvls := c.currPage.RepetitionLevels()
-		nextsRequired := 0
-
-		for i := c.currPageN; i < len(replvls); i++ {
-			nextsRequired++
-
-			if nextsRequired > magicThreshold {
-				shouldSkip = true
-				break
-			}
-
-			if replvls[i] == 0 { // 0 rep lvl indicates a new row
-				rowSkipRelative-- // decrement the number of rows we need to skip
-				if rowSkipRelative <= 0 {
-					// if we hit here we skipped all rows and did not exceed the magic threshold, so we're leaving shouldSkip false
-					break
-				}
-			}
+		if len(replvls)-c.currPageN > magicThreshold {
+			shouldSkip = countByte(replvls[c.currPageN:c.currPageN+magicThreshold], 0) < rowSkipRelative
 		}
 	}
 
