@@ -18,6 +18,28 @@ Each indexed block keeps `meta.json` and `data.parquet` and adds `attribute.inde
 Runs (and, once search iterators land, per-row-group topology) are appended as row groups complete;
 the directory and trailer come last.
 
+```
+Block directory:  meta.json  │  data.parquet (authoritative)  │  attribute.index
+
+attribute.index layout and read order:
+┌────────┬──────────────────────────────────────────┬───────────────────────┬─────────┐
+│ Header │ Flushes (per scope, whole row groups)    │ Directory             │ Trailer │
+│  16 B  │ ┌────────────────────┬─────────────────┐ │ • Source identity     │  32 B   │
+│        │ │ Flush 0 (RG 0..k)  │ Flush 1 (...)   │ │ • Sorted Keys + masks │ offset  │
+│        │ │ ┌─────────┬──────┐ │                 │ │ • Flushes & Runs      │ length  │
+│        │ │ │ Run A   │Run B │ │  ...            │ │   (offsets, RGs,      │ magic   │
+│        │ │ │dict|vals│skip 0│ │                 │ │    Skipped flag)      │         │
+│        │ │ └────▲────┴──────┘ │                 │ │                       │         │
+│        │ └──────┼─────────────┴─────────────────┘ │                       │         │
+└────────┴────────┼─────────────────────────────────┴───────────▲───────────┴────▲────┘
+                  │                                             │                │
+                  │  ③ Read only matching key's run             │ ② Binary-      │ ① Fetch
+                  │    (dict-only if whole flush;               │   search Keys  │   trailer &
+                  │     Parquet fallback if Skipped)            │   & type masks │   directory
+                  │                                             │                │
+                  └──► ④ Slice run to job's row-group range via run.RowGroups
+```
+
 Read path order:
 
 1. Fetch the trailer and directory in a single trailing range read (cached per block).
@@ -77,6 +99,27 @@ posting and topology sections are gated behind a format feature bit and introduc
   read only after dictionary filtering confirms at least one matching value in the run.
 - Because ordinals and row numbers share stored order,
   ascending entries yield ascending `RowNumber`s without sorting.
+
+```
+Stored hierarchy in row group 0:
+
+  trace 0 ──┬── resource 0 ── scope 0 ── spans 0, 1
+            └── resource 1 ──┬── scope 1 ── span 2
+                             └── scope 2 ── spans 3, [4], 5
+  trace 1 ───── resource 2 ── scope 3 ── spans 6, 7
+
+Topology offset arrays (offsets[parent] = first child ordinal, with trailing total):
+
+  resourceOffsets = [ 0,  2,  3 ]           (trace    -> resource)
+  scopeOffsets    = [ 0,  1,  3,  4 ]       (resource -> scope)
+  spanOffsets     = [ 0,  2,  3,  6,  8 ]   (scope    -> span)
+
+Worked example — resolving span ordinal 4:
+  1. spanOffsets:     3 <= 4 < 6  ──► scope = 2,    local span     = 4 - 3 = 1
+  2. scopeOffsets:    1 <= 2 < 3  ──► resource = 1, local scope    = 2 - 1 = 1
+  3. resourceOffsets: 0 <= 1 < 2  ──► trace = 0,    local resource = 1 - 0 = 1
+  Result: RowNumber = [trace 0, resource 1, scope 1, span 1]
+```
 
 ## Queries
 
