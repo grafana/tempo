@@ -206,22 +206,26 @@ func (b *Budget) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
-	now := time.Now()
-	levels := map[string]float64{}
-
+	// the buckets are copied, so that admitting and charging queries doesn't wait for the limits of all tenants
+	type tenantBucket struct {
+		tenant string
+		bucket
+	}
 	b.mtx.Lock()
+	buckets := make([]tenantBucket, 0, len(b.buckets))
 	for tenant, bkt := range b.buckets {
-		if !isBudgeted(b.limits.QueryBudgetMode(tenant)) {
-			continue
-		}
-		if rate, burst := b.rateAndBurst(tenant); rate > 0 {
-			levels[tenant] = bkt.levelAt(now, rate, burst)
-		}
+		buckets = append(buckets, tenantBucket{tenant: tenant, bucket: *bkt})
 	}
 	b.mtx.Unlock()
 
-	for tenant, level := range levels {
-		ch <- prometheus.MustNewConstMetric(levelDesc, prometheus.GaugeValue, level, tenant)
+	now := time.Now()
+	for _, tb := range buckets {
+		if !isBudgeted(b.limits.QueryBudgetMode(tb.tenant)) {
+			continue
+		}
+		if rate, burst := b.rateAndBurst(tb.tenant); rate > 0 {
+			ch <- prometheus.MustNewConstMetric(levelDesc, prometheus.GaugeValue, tb.levelAt(now, rate, burst), tb.tenant)
+		}
 	}
 }
 
