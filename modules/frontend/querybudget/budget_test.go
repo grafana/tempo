@@ -2,6 +2,7 @@ package querybudget
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -70,6 +71,13 @@ func TestAdmit(t *testing.T) {
 			chargedBefore: map[string]uint64{"a": 1001},
 			tenants:       []string{"a"},
 			expected:      Decision{Outcome: OutcomeRejected, RetryAfter: time.Second},
+		},
+		{
+			name:          "retry after is capped at the longest duration",
+			limits:        map[string]testLimit{"a": {mode: ModeEnabled, rate: 1, burst: 1e12}},
+			chargedBefore: map[string]uint64{"a": 2e12},
+			tenants:       []string{"a"},
+			expected:      Decision{Outcome: OutcomeRejected, RetryAfter: math.MaxInt64},
 		},
 		{
 			name:            "dry run tenant in debt",

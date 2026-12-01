@@ -5,6 +5,7 @@
 package querybudget
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -388,8 +389,12 @@ func (bkt *bucket) levelAt(now time.Time, rate, burst float64) float64 {
 	return min(level, burst)
 }
 
-// retryAfter returns the time until a bucket with a negative level and rate is out of debt again.
+// retryAfter returns the time until a bucket with a negative level and rate is out of debt again. It is capped
+// at the longest time.Duration, which only extreme limits reach.
 func retryAfter(level, rate float64) time.Duration {
-	d := time.Duration(-level / rate * float64(time.Second))
-	return max(d, minRetryAfter)
+	d := -level / rate * float64(time.Second)
+	if d >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return max(time.Duration(d), minRetryAfter)
 }
