@@ -180,3 +180,58 @@ func TestAttributeIndexRejectsMismatchedBlock(t *testing.T) {
 	indexed.meta = &meta
 	require.ErrorContains(t, indexed.SearchTags(context.Background(), traceql.AttributeScopeNone, func(string, traceql.AttributeScope) {}, func(uint64) {}, opts), "source does not match")
 }
+
+func TestAttributeIndexEmptyServiceNameAndOutOfRangeShard(t *testing.T) {
+	trace := &Trace{
+		TraceID: []byte{1, 2, 3, 4},
+		ResourceSpans: []ResourceSpans{{
+			Resource: Resource{ServiceName: ""},
+			ScopeSpans: []ScopeSpans{{
+				Spans: []Span{{
+					SpanID: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+					Name:   "op",
+				}},
+			}},
+		}},
+	}
+	block := makeBackendBlockWithTraces(t, []*Trace{trace})
+	indexed, opts := makeIndexedBackendBlock(t, block)
+	ctx := context.Background()
+
+	collectTags := func(b *backendBlock, o common.SearchOptions) map[string]struct{} {
+		tags := make(map[string]struct{})
+		require.NoError(t, b.SearchTags(ctx, traceql.AttributeScopeResource, func(name string, scope traceql.AttributeScope) {
+			tags[scope.String()+"."+name] = struct{}{}
+		}, func(uint64) {}, o))
+		return tags
+	}
+	require.Equal(t, collectTags(block, common.DefaultSearchOptions()), collectTags(indexed, opts))
+	require.Contains(t, collectTags(indexed, opts), "resource.service.name")
+
+	collectValues := func(b *backendBlock, o common.SearchOptions) map[string]struct{} {
+		values := make(map[string]struct{})
+		require.NoError(t, b.SearchTagValuesV2(ctx, traceql.MustParseIdentifier("resource.service.name"), func(v traceql.Static) bool {
+			values[fmt.Sprintf("%d:%s", v.Type, v.EncodeToString(false))] = struct{}{}
+			return false
+		}, func(uint64) {}, o))
+		return values
+	}
+	require.Equal(t, collectValues(block, common.DefaultSearchOptions()), collectValues(indexed, opts))
+
+	// Boundary shard (StartPage == RowGroups) clamps to empty, matching Parquet.
+	parquetShard := common.DefaultSearchOptions()
+	parquetShard.StartPage, parquetShard.TotalPages = 1, 1
+	indexShard := opts
+	indexShard.StartPage, indexShard.TotalPages = 1, 1
+
+	require.Equal(t, collectTags(block, parquetShard), collectTags(indexed, indexShard))
+	require.Empty(t, collectTags(indexed, indexShard))
+	require.Equal(t, collectValues(block, parquetShard), collectValues(indexed, indexShard))
+	require.Empty(t, collectValues(indexed, indexShard))
+
+	// Past-the-end shard (StartPage > RowGroups) also clamps to empty without erroring.
+	pastEnd := opts
+	pastEnd.StartPage, pastEnd.TotalPages = 10, 1
+	require.Empty(t, collectTags(indexed, pastEnd))
+	require.Empty(t, collectValues(indexed, pastEnd))
+}

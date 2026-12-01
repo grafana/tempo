@@ -2,7 +2,6 @@ package vparquet5
 
 import (
 	"fmt"
-	"math"
 
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/common/v1"
 	"github.com/grafana/tempo/v3/tempodb/backend"
@@ -32,25 +31,20 @@ const (
 	attributeIndexPresence
 )
 
-const attributeIndexColumn = int32(-1)
-
 type attributeIndexEntry struct {
-	key            string
-	scope          attributeIndexScope
-	valueType      attributeIndexValueType
-	rowGroup       uint32
-	owner          uint32
-	attributeIndex int32
-	elementIndex   uint32
-	column         bool
-	stringValue    string
-	intValue       int64
-	doubleValue    float64
-	boolValue      bool
+	key         string
+	scope       attributeIndexScope
+	valueType   attributeIndexValueType
+	rowGroup    uint32
+	column      bool
+	stringValue string
+	intValue    int64
+	doubleValue float64
+	boolValue   bool
 }
 
 func (e attributeIndexEntry) estimatedSize() int {
-	size := len(e.key) + 40
+	size := len(e.key) + 32
 	if e.valueType == attributeIndexString {
 		size += len(e.stringValue)
 	}
@@ -76,7 +70,6 @@ func (b *attributeIndexBuffers) add(entry attributeIndexEntry) {
 
 type attributeIndexExtractor struct {
 	dedicated map[attributeIndexScope]dedicatedColumnMapping
-	nextOwner [attributeIndexScopeCount]uint32
 	keys      map[string]string
 }
 
@@ -98,67 +91,38 @@ func (e *attributeIndexExtractor) addEntry(buffers *attributeIndexBuffers, entry
 	buffers.add(entry)
 }
 
-func (e *attributeIndexExtractor) takeOwner(scope attributeIndexScope) (uint32, error) {
-	if e.nextOwner[scope] == math.MaxUint32 {
-		return 0, fmt.Errorf("too many %s owners to build attribute index", scope)
-	}
-	owner := e.nextOwner[scope]
-	e.nextOwner[scope]++
-	return owner, nil
-}
-
 func (e *attributeIndexExtractor) addTrace(trace *Trace, rowGroup uint32, buffers *attributeIndexBuffers) error {
 	for i := range trace.ResourceSpans {
 		rs := &trace.ResourceSpans[i]
-		owner, err := e.takeOwner(attributeIndexScopeResource)
-		if err != nil {
+		if err := e.addGenericAttributes(buffers, attributeIndexScopeResource, rowGroup, rs.Resource.Attrs); err != nil {
 			return err
 		}
-		if err := e.addGenericAttributes(buffers, attributeIndexScopeResource, rowGroup, owner, rs.Resource.Attrs); err != nil {
-			return err
-		}
-		e.addColumnValue(buffers, attributeIndexScopeResource, rowGroup, owner, LabelServiceName, serviceNameAnyValue(rs.Resource.ServiceName))
-		e.addDedicatedAttributes(buffers, attributeIndexScopeResource, rowGroup, owner, &rs.Resource.DedicatedAttributes)
+		e.addColumnValue(buffers, attributeIndexScopeResource, rowGroup, LabelServiceName, serviceNameAnyValue(rs.Resource.ServiceName))
+		e.addDedicatedAttributes(buffers, attributeIndexScopeResource, rowGroup, &rs.Resource.DedicatedAttributes)
 
 		for j := range rs.ScopeSpans {
 			ss := &rs.ScopeSpans[j]
-			scopeOwner, err := e.takeOwner(attributeIndexScopeInstrumentation)
-			if err != nil {
-				return err
-			}
-			if err := e.addGenericAttributes(buffers, attributeIndexScopeInstrumentation, rowGroup, scopeOwner, ss.Scope.Attrs); err != nil {
+			if err := e.addGenericAttributes(buffers, attributeIndexScopeInstrumentation, rowGroup, ss.Scope.Attrs); err != nil {
 				return err
 			}
 
 			for k := range ss.Spans {
 				span := &ss.Spans[k]
-				spanOwner, err := e.takeOwner(attributeIndexScopeSpan)
-				if err != nil {
+				if err := e.addGenericAttributes(buffers, attributeIndexScopeSpan, rowGroup, span.Attrs); err != nil {
 					return err
 				}
-				if err := e.addGenericAttributes(buffers, attributeIndexScopeSpan, rowGroup, spanOwner, span.Attrs); err != nil {
-					return err
-				}
-				e.addDedicatedAttributes(buffers, attributeIndexScopeSpan, rowGroup, spanOwner, &span.DedicatedAttributes)
+				e.addDedicatedAttributes(buffers, attributeIndexScopeSpan, rowGroup, &span.DedicatedAttributes)
 
 				for l := range span.Events {
 					event := &span.Events[l]
-					eventOwner, err := e.takeOwner(attributeIndexScopeEvent)
-					if err != nil {
+					if err := e.addGenericAttributes(buffers, attributeIndexScopeEvent, rowGroup, event.Attrs); err != nil {
 						return err
 					}
-					if err := e.addGenericAttributes(buffers, attributeIndexScopeEvent, rowGroup, eventOwner, event.Attrs); err != nil {
-						return err
-					}
-					e.addDedicatedAttributes(buffers, attributeIndexScopeEvent, rowGroup, eventOwner, &event.DedicatedAttributes)
+					e.addDedicatedAttributes(buffers, attributeIndexScopeEvent, rowGroup, &event.DedicatedAttributes)
 				}
 
 				for l := range span.Links {
-					linkOwner, err := e.takeOwner(attributeIndexScopeLink)
-					if err != nil {
-						return err
-					}
-					if err := e.addGenericAttributes(buffers, attributeIndexScopeLink, rowGroup, linkOwner, span.Links[l].Attrs); err != nil {
+					if err := e.addGenericAttributes(buffers, attributeIndexScopeLink, rowGroup, span.Links[l].Attrs); err != nil {
 						return err
 					}
 				}
@@ -168,22 +132,17 @@ func (e *attributeIndexExtractor) addTrace(trace *Trace, rowGroup uint32, buffer
 	return nil
 }
 
-func (e *attributeIndexExtractor) addGenericAttributes(buffers *attributeIndexBuffers, scope attributeIndexScope, rowGroup, owner uint32, attrs []Attribute) error {
+func (e *attributeIndexExtractor) addGenericAttributes(buffers *attributeIndexBuffers, scope attributeIndexScope, rowGroup uint32, attrs []Attribute) error {
 	for i := range attrs {
-		if i > math.MaxInt32 {
-			return fmt.Errorf("too many generic attributes on %s owner %d", scope, owner)
-		}
 		attr := &attrs[i]
 		base := attributeIndexEntry{
-			key:            attr.Key,
-			scope:          scope,
-			rowGroup:       rowGroup,
-			owner:          owner,
-			attributeIndex: int32(i),
+			key:      attr.Key,
+			scope:    scope,
+			rowGroup: rowGroup,
 		}
 		entries, err := attributeIndexEntriesForStoredAttribute(base, attr)
 		if err != nil {
-			return fmt.Errorf("indexing %s attribute %q on owner %d: %w", scope, attr.Key, owner, err)
+			return fmt.Errorf("indexing %s attribute %q: %w", scope, attr.Key, err)
 		}
 		for _, entry := range entries {
 			e.addEntry(buffers, entry)
@@ -212,9 +171,8 @@ func attributeIndexEntriesForStoredAttribute(base attributeIndexEntry, attr *Att
 	case len(attr.Value) > 0:
 		base.valueType = attributeIndexString
 		entries := make([]attributeIndexEntry, 0, len(attr.Value))
-		for i, value := range attr.Value {
+		for _, value := range attr.Value {
 			entry := base
-			entry.elementIndex = uint32(i)
 			entry.stringValue = value
 			entries = append(entries, entry)
 		}
@@ -222,9 +180,8 @@ func attributeIndexEntriesForStoredAttribute(base attributeIndexEntry, attr *Att
 	case len(attr.ValueInt) > 0:
 		base.valueType = attributeIndexInt
 		entries := make([]attributeIndexEntry, 0, len(attr.ValueInt))
-		for i, value := range attr.ValueInt {
+		for _, value := range attr.ValueInt {
 			entry := base
-			entry.elementIndex = uint32(i)
 			entry.intValue = value
 			entries = append(entries, entry)
 		}
@@ -232,9 +189,8 @@ func attributeIndexEntriesForStoredAttribute(base attributeIndexEntry, attr *Att
 	case len(attr.ValueDouble) > 0:
 		base.valueType = attributeIndexDouble
 		entries := make([]attributeIndexEntry, 0, len(attr.ValueDouble))
-		for i, value := range attr.ValueDouble {
+		for _, value := range attr.ValueDouble {
 			entry := base
-			entry.elementIndex = uint32(i)
 			entry.doubleValue = value
 			entries = append(entries, entry)
 		}
@@ -242,9 +198,8 @@ func attributeIndexEntriesForStoredAttribute(base attributeIndexEntry, attr *Att
 	default:
 		base.valueType = attributeIndexBool
 		entries := make([]attributeIndexEntry, 0, len(attr.ValueBool))
-		for i, value := range attr.ValueBool {
+		for _, value := range attr.ValueBool {
 			entry := base
-			entry.elementIndex = uint32(i)
 			entry.boolValue = value
 			entries = append(entries, entry)
 		}
@@ -252,31 +207,29 @@ func attributeIndexEntriesForStoredAttribute(base attributeIndexEntry, attr *Att
 	}
 }
 
-func (e *attributeIndexExtractor) addDedicatedAttributes(buffers *attributeIndexBuffers, scope attributeIndexScope, rowGroup, owner uint32, attrs *DedicatedAttributes) {
+func (e *attributeIndexExtractor) addDedicatedAttributes(buffers *attributeIndexBuffers, scope attributeIndexScope, rowGroup uint32, attrs *DedicatedAttributes) {
 	mapping := e.dedicated[scope]
 	for key, column := range mapping.items() {
-		e.addColumnValue(buffers, scope, rowGroup, owner, key, column.readValue(attrs))
+		e.addColumnValue(buffers, scope, rowGroup, key, column.readValue(attrs))
 	}
 }
 
-func (e *attributeIndexExtractor) addColumnValue(buffers *attributeIndexBuffers, scope attributeIndexScope, rowGroup, owner uint32, key string, value *v1.AnyValue) {
+func (e *attributeIndexExtractor) addColumnValue(buffers *attributeIndexBuffers, scope attributeIndexScope, rowGroup uint32, key string, value *v1.AnyValue) {
 	if value == nil {
 		return
 	}
-	entries := attributeIndexEntriesForColumnValue(scope, key, owner, value)
+	entries := attributeIndexEntriesForColumnValue(scope, key, value)
 	for i := range entries {
 		entries[i].rowGroup = rowGroup
 		e.addEntry(buffers, entries[i])
 	}
 }
 
-func attributeIndexEntriesForColumnValue(scope attributeIndexScope, key string, owner uint32, value *v1.AnyValue) []attributeIndexEntry {
+func attributeIndexEntriesForColumnValue(scope attributeIndexScope, key string, value *v1.AnyValue) []attributeIndexEntry {
 	base := attributeIndexEntry{
-		key:            key,
-		scope:          scope,
-		owner:          owner,
-		attributeIndex: attributeIndexColumn,
-		column:         true,
+		key:    key,
+		scope:  scope,
+		column: true,
 	}
 
 	switch value := value.Value.(type) {
@@ -294,9 +247,8 @@ func attributeIndexEntriesForColumnValue(scope attributeIndexScope, key string, 
 			return []attributeIndexEntry{base}
 		}
 		entries := make([]attributeIndexEntry, 0, len(value.ArrayValue.Values))
-		for i, element := range value.ArrayValue.Values {
+		for _, element := range value.ArrayValue.Values {
 			entry := base
-			entry.elementIndex = uint32(i)
 			switch element := element.Value.(type) {
 			case *v1.AnyValue_StringValue:
 				entry.valueType = attributeIndexString
@@ -318,9 +270,6 @@ func attributeIndexEntriesForColumnValue(scope attributeIndexScope, key string, 
 }
 
 func serviceNameAnyValue(serviceName string) *v1.AnyValue {
-	if serviceName == "" {
-		return nil
-	}
 	return &v1.AnyValue{Value: &v1.AnyValue_StringValue{StringValue: serviceName}}
 }
 

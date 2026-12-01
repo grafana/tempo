@@ -340,8 +340,12 @@ func (i *attributeIndexReader) job(opts common.SearchOptions) (attributeIndexJob
 	if opts.TotalPages <= 0 {
 		return job, nil
 	}
-	if opts.StartPage < 0 || opts.StartPage >= int(i.directory.RowGroups) {
+	if opts.StartPage < 0 {
 		return job, fmt.Errorf("attribute index start row group %d is out of bounds", opts.StartPage)
+	}
+	if opts.StartPage >= int(i.directory.RowGroups) {
+		job.firstRowGroup = i.directory.RowGroups
+		return job, nil
 	}
 	job.firstRowGroup = uint32(opts.StartPage)
 	end := uint64(opts.StartPage) + uint64(opts.TotalPages)

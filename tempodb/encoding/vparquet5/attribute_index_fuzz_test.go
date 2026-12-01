@@ -31,8 +31,8 @@ func FuzzAttributeIndexRunPayload(f *testing.F) {
 			valuesRawLength:     1 << 20,
 		}
 		for _, dictionary := range []bool{true, false} {
-			_, _ = decodeAttributeIndexRun(payload, attributeIndexString, dictionary, 1)
-			_, _ = decodeAttributeIndexRunDictionary(payload, attributeIndexString)
+			_, _ = streamAttributeIndexRun(payload, attributeIndexString, dictionary, 1, 0, 1, func(attributeIndexEntry) bool { return false })
+			_, _ = streamAttributeIndexDictionary(payload, attributeIndexString, func(attributeIndexEntry) bool { return false })
 		}
 	})
 }

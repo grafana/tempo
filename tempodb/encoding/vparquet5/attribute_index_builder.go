@@ -190,7 +190,7 @@ func writeAttributeIndexFlush(writer *attributeIndexCountingWriter, scope attrib
 		return errors.New("too many attribute index runs")
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := &entries[i], &entries[j]
 		if n := strings.Compare(a.key, b.key); n != 0 {
 			return n < 0
@@ -201,13 +201,7 @@ func writeAttributeIndexFlush(writer *attributeIndexCountingWriter, scope attrib
 		if a.column != b.column {
 			return !a.column
 		}
-		if a.owner != b.owner {
-			return a.owner < b.owner
-		}
-		if a.attributeIndex != b.attributeIndex {
-			return a.attributeIndex < b.attributeIndex
-		}
-		return a.elementIndex < b.elementIndex
+		return a.rowGroup < b.rowGroup
 	})
 
 	for start := 0; start < len(entries); {

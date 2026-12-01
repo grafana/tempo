@@ -62,15 +62,6 @@ func BenchmarkAttributeIndexValueDecoding(b *testing.B) {
 			payload, _, err := encodeAttributeIndexRun(entries, dictionary)
 			require.NoError(b, err)
 
-			b.Run("slice", func(b *testing.B) {
-				for b.Loop() {
-					decoded, err := decodeAttributeIndexRun(payload, attributeIndexString, dictionary, uint64(len(entries)))
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = decoded
-				}
-			})
 			b.Run("stream", func(b *testing.B) {
 				for b.Loop() {
 					_, err := streamAttributeIndexRun(payload, attributeIndexString, dictionary, uint64(len(entries)), 0, uint64(len(entries)), func(attributeIndexEntry) bool { return false })

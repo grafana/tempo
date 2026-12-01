@@ -1,7 +1,6 @@
 package vparquet5
 
 import (
-	"math"
 	"testing"
 
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/common/v1"
@@ -47,44 +46,40 @@ func TestAttributeIndexExtractStoredTrace(t *testing.T) {
 	entries := collectAttributeIndexEntries(buffers)
 	require.Len(t, entries, 16)
 
-	requireEntry := func(scope attributeIndexScope, key string, valueType attributeIndexValueType, owner uint32, attrIndex int32, element uint32, column bool) attributeIndexEntry {
+	matchingEntries := func(scope attributeIndexScope, key string, valueType attributeIndexValueType, column bool) []attributeIndexEntry {
 		t.Helper()
+		var matched []attributeIndexEntry
 		for _, entry := range entries {
-			if entry.scope == scope && entry.key == key && entry.valueType == valueType && entry.owner == owner && entry.attributeIndex == attrIndex && entry.elementIndex == element && entry.column == column {
-				return entry
+			if entry.scope == scope && entry.key == key && entry.valueType == valueType && entry.column == column {
+				matched = append(matched, entry)
 			}
 		}
-		t.Fatalf("entry not found: scope=%v key=%q type=%v owner=%d attr=%d element=%d column=%t", scope, key, valueType, owner, attrIndex, element, column)
-		return attributeIndexEntry{}
+		require.NotEmpty(t, matched, "entry not found: scope=%v key=%q type=%v column=%t", scope, key, valueType, column)
+		return matched
 	}
 
-	require.Equal(t, "checkout", requireEntry(attributeIndexScopeResource, "service.name", attributeIndexString, 0, attributeIndexColumn, 0, true).stringValue)
-	require.Equal(t, "one", requireEntry(attributeIndexScopeResource, "string", attributeIndexString, 0, 0, 0, false).stringValue)
-	require.Equal(t, int64(2), requireEntry(attributeIndexScopeResource, "array", attributeIndexInt, 0, 1, 0, false).intValue)
-	require.Equal(t, int64(3), requireEntry(attributeIndexScopeResource, "array", attributeIndexInt, 0, 1, 1, false).intValue)
-	requireEntry(attributeIndexScopeResource, "empty", attributeIndexPresence, 0, 2, 0, false)
-	requireEntry(attributeIndexScopeResource, "unsupported", attributeIndexPresence, 0, 3, 0, false)
-	require.Equal(t, "first", requireEntry(attributeIndexScopeResource, "repeated", attributeIndexString, 0, 4, 0, false).stringValue)
-	require.True(t, requireEntry(attributeIndexScopeResource, "repeated", attributeIndexBool, 0, 5, 0, false).boolValue)
-	require.Equal(t, "default", requireEntry(attributeIndexScopeResource, "deployment", attributeIndexString, 0, attributeIndexColumn, 0, true).stringValue)
-	require.Equal(t, "east", requireEntry(attributeIndexScopeResource, "deployment", attributeIndexString, 0, attributeIndexColumn, 1, true).stringValue)
-	require.Equal(t, 1.5, requireEntry(attributeIndexScopeInstrumentation, "scope", attributeIndexDouble, 0, 0, 0, false).doubleValue)
-	requireEntry(attributeIndexScopeSpan, "span", attributeIndexString, 0, 0, 0, false)
-	require.Equal(t, int64(4), requireEntry(attributeIndexScopeEvent, "event", attributeIndexInt, 0, 0, 0, false).intValue)
-	require.Equal(t, int64(5), requireEntry(attributeIndexScopeEvent, "event.code", attributeIndexInt, 0, attributeIndexColumn, 0, true).intValue)
-	require.Equal(t, int64(6), requireEntry(attributeIndexScopeEvent, "event.code", attributeIndexInt, 0, attributeIndexColumn, 1, true).intValue)
-	require.False(t, requireEntry(attributeIndexScopeLink, "link", attributeIndexBool, 0, 0, 0, false).boolValue)
-}
-
-func TestAttributeIndexExtractMultipleOwners(t *testing.T) {
-	trace := &Trace{ResourceSpans: []ResourceSpans{
-		{ScopeSpans: []ScopeSpans{{Spans: []Span{{}, {}}}}},
-		{ScopeSpans: []ScopeSpans{{}, {Spans: []Span{{}}}}},
-	}}
-	extractor := newAttributeIndexExtractor(nil)
-	buffers := newAttributeIndexBuffers()
-	require.NoError(t, extractor.addTrace(trace, 0, buffers))
-	require.Equal(t, [attributeIndexScopeCount]uint32{2, 3, 3, 0, 0}, extractor.nextOwner)
+	require.Equal(t, "checkout", matchingEntries(attributeIndexScopeResource, "service.name", attributeIndexString, true)[0].stringValue)
+	require.Equal(t, "one", matchingEntries(attributeIndexScopeResource, "string", attributeIndexString, false)[0].stringValue)
+	arrayEntries := matchingEntries(attributeIndexScopeResource, "array", attributeIndexInt, false)
+	require.Len(t, arrayEntries, 2)
+	require.Equal(t, int64(2), arrayEntries[0].intValue)
+	require.Equal(t, int64(3), arrayEntries[1].intValue)
+	matchingEntries(attributeIndexScopeResource, "empty", attributeIndexPresence, false)
+	matchingEntries(attributeIndexScopeResource, "unsupported", attributeIndexPresence, false)
+	require.Equal(t, "first", matchingEntries(attributeIndexScopeResource, "repeated", attributeIndexString, false)[0].stringValue)
+	require.True(t, matchingEntries(attributeIndexScopeResource, "repeated", attributeIndexBool, false)[0].boolValue)
+	deploymentEntries := matchingEntries(attributeIndexScopeResource, "deployment", attributeIndexString, true)
+	require.Len(t, deploymentEntries, 2)
+	require.Equal(t, "default", deploymentEntries[0].stringValue)
+	require.Equal(t, "east", deploymentEntries[1].stringValue)
+	require.Equal(t, 1.5, matchingEntries(attributeIndexScopeInstrumentation, "scope", attributeIndexDouble, false)[0].doubleValue)
+	matchingEntries(attributeIndexScopeSpan, "span", attributeIndexString, false)
+	require.Equal(t, int64(4), matchingEntries(attributeIndexScopeEvent, "event", attributeIndexInt, false)[0].intValue)
+	eventCodeEntries := matchingEntries(attributeIndexScopeEvent, "event.code", attributeIndexInt, true)
+	require.Len(t, eventCodeEntries, 2)
+	require.Equal(t, int64(5), eventCodeEntries[0].intValue)
+	require.Equal(t, int64(6), eventCodeEntries[1].intValue)
+	require.False(t, matchingEntries(attributeIndexScopeLink, "link", attributeIndexBool, false)[0].boolValue)
 }
 
 func TestAttributeIndexRejectsInvalidStoredAttribute(t *testing.T) {
@@ -92,13 +87,6 @@ func TestAttributeIndexRejectsInvalidStoredAttribute(t *testing.T) {
 	buffers := newAttributeIndexBuffers()
 	trace := &Trace{ResourceSpans: []ResourceSpans{{Resource: Resource{Attrs: []Attribute{{Key: "broken", Value: []string{"string"}, ValueInt: []int64{1}}}}}}}
 	require.ErrorContains(t, extractor.addTrace(trace, 0, buffers), "multiple typed values")
-}
-
-func TestAttributeIndexRejectsOrdinalOverflow(t *testing.T) {
-	extractor := newAttributeIndexExtractor(nil)
-	extractor.nextOwner[attributeIndexScopeResource] = math.MaxUint32
-	buffers := newAttributeIndexBuffers()
-	require.ErrorContains(t, extractor.addTrace(&Trace{ResourceSpans: []ResourceSpans{{}}}, 0, buffers), "too many resource owners")
 }
 
 func collectAttributeIndexEntries(buffers *attributeIndexBuffers) []attributeIndexEntry {
@@ -110,13 +98,12 @@ func collectAttributeIndexEntries(buffers *attributeIndexBuffers) []attributeInd
 }
 
 func TestAttributeIndexAnyValueColumnEntries(t *testing.T) {
-	entries := attributeIndexEntriesForColumnValue(attributeIndexScopeSpan, "key", 7, &v1.AnyValue{Value: &v1.AnyValue_ArrayValue{ArrayValue: &v1.ArrayValue{Values: []*v1.AnyValue{
+	entries := attributeIndexEntriesForColumnValue(attributeIndexScopeSpan, "key", &v1.AnyValue{Value: &v1.AnyValue_ArrayValue{ArrayValue: &v1.ArrayValue{Values: []*v1.AnyValue{
 		{Value: &v1.AnyValue_StringValue{StringValue: "a"}},
 		{Value: &v1.AnyValue_StringValue{StringValue: "b"}},
 	}}}})
 	require.Len(t, entries, 2)
-	require.Equal(t, uint32(7), entries[0].owner)
-	require.Equal(t, uint32(1), entries[1].elementIndex)
+	require.Equal(t, "a", entries[0].stringValue)
 	require.Equal(t, "b", entries[1].stringValue)
 	require.True(t, entries[0].column)
 }

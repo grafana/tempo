@@ -2,16 +2,29 @@ package vparquet5
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
+func collectStreamAttributeIndexRun(payload attributeIndexRunPayload, valueType attributeIndexValueType, dictionary bool, entryCount uint64) ([]attributeIndexEntry, error) {
+	var entries []attributeIndexEntry
+	_, err := streamAttributeIndexRun(payload, valueType, dictionary, entryCount, 0, entryCount, func(entry attributeIndexEntry) bool {
+		if entry.valueType == attributeIndexString {
+			entry.stringValue = strings.Clone(entry.stringValue)
+		}
+		entries = append(entries, entry)
+		return false
+	})
+	return entries, err
+}
+
 func TestAttributeIndexRunRoundTrip(t *testing.T) {
 	entries := []attributeIndexEntry{
-		{key: "key", scope: attributeIndexScopeSpan, valueType: attributeIndexString, rowGroup: 2, owner: 3, attributeIndex: 1, stringValue: "one"},
-		{key: "key", scope: attributeIndexScopeSpan, valueType: attributeIndexString, rowGroup: 2, owner: 3, attributeIndex: 1, elementIndex: 1, stringValue: "two"},
-		{key: "key", scope: attributeIndexScopeSpan, valueType: attributeIndexString, rowGroup: 3, owner: 8, attributeIndex: 0, stringValue: "one"},
+		{key: "key", scope: attributeIndexScopeSpan, valueType: attributeIndexString, rowGroup: 2, stringValue: "one"},
+		{key: "key", scope: attributeIndexScopeSpan, valueType: attributeIndexString, rowGroup: 2, stringValue: "two"},
+		{key: "key", scope: attributeIndexScopeSpan, valueType: attributeIndexString, rowGroup: 3, stringValue: "one"},
 	}
 
 	for _, dictionary := range []bool{true, false} {
@@ -20,29 +33,23 @@ func TestAttributeIndexRunRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []attributeIndexRunRowGroup{{rowGroup: 2, firstEntry: 0}, {rowGroup: 3, firstEntry: 2}}, rowGroups)
 
-			decoded, err := decodeAttributeIndexRun(payload, attributeIndexString, dictionary, uint64(len(entries)))
+			decoded, err := collectStreamAttributeIndexRun(payload, attributeIndexString, dictionary, uint64(len(entries)))
 			require.NoError(t, err)
 			requireAttributeIndexEntryValues(t, entries, decoded)
-			for _, entry := range decoded {
-				require.Zero(t, entry.owner, "metadata runs must not retain owners")
-				require.Zero(t, entry.attributeIndex, "metadata runs must not retain attribute indexes")
-				require.Zero(t, entry.elementIndex, "metadata runs must not retain element indexes")
-			}
 		})
 	}
 }
 
 func TestAttributeIndexPresenceRunHasNoPayload(t *testing.T) {
-	entries := []attributeIndexEntry{{key: "empty", scope: attributeIndexScopeResource, valueType: attributeIndexPresence, rowGroup: 0, owner: 9, attributeIndex: 4}}
+	entries := []attributeIndexEntry{{key: "empty", scope: attributeIndexScopeResource, valueType: attributeIndexPresence, rowGroup: 0}}
 	payload, rowGroups, err := encodeAttributeIndexRun(entries, true)
 	require.NoError(t, err)
 	require.Empty(t, payload.body())
 	require.Len(t, rowGroups, 1)
 
-	decoded, err := decodeAttributeIndexRun(payload, attributeIndexPresence, true, 1)
+	decoded, err := collectStreamAttributeIndexRun(payload, attributeIndexPresence, true, 1)
 	require.NoError(t, err)
-	require.Len(t, decoded, 1)
-	require.Equal(t, attributeIndexPresence, decoded[0].valueType)
+	require.Empty(t, decoded)
 }
 
 func TestAttributeIndexRunRejectsTruncatedSections(t *testing.T) {
@@ -52,13 +59,13 @@ func TestAttributeIndexRunRejectsTruncatedSections(t *testing.T) {
 	for i := range len(payload.dictionaryData) {
 		truncated := payload
 		truncated.dictionaryData = payload.dictionaryData[:i]
-		_, err = decodeAttributeIndexRun(truncated, attributeIndexInt, true, 1)
+		_, err = collectStreamAttributeIndexRun(truncated, attributeIndexInt, true, 1)
 		require.Error(t, err, "dictionary length %d", i)
 	}
 	for i := range len(payload.valuesData) {
 		truncated := payload
 		truncated.valuesData = payload.valuesData[:i]
-		_, err = decodeAttributeIndexRun(truncated, attributeIndexInt, true, 1)
+		_, err = collectStreamAttributeIndexRun(truncated, attributeIndexInt, true, 1)
 		require.Error(t, err, "values length %d", i)
 	}
 }
@@ -73,11 +80,13 @@ func TestAttributeIndexDictionaryRoundTripWithoutValues(t *testing.T) {
 	payload.valuesData = nil
 	payload.valuesRawLength = 0
 
-	entries, err := decodeAttributeIndexRunDictionary(payload, attributeIndexString)
+	var values []string
+	_, err = streamAttributeIndexDictionary(payload, attributeIndexString, func(entry attributeIndexEntry) bool {
+		values = append(values, strings.Clone(entry.stringValue))
+		return false
+	})
 	require.NoError(t, err)
-	require.Len(t, entries, 2)
-	require.Equal(t, "one", entries[0].stringValue)
-	require.Equal(t, "two", entries[1].stringValue)
+	require.Equal(t, []string{"one", "two"}, values)
 }
 
 func TestAttributeIndexDirectoryRoundTrip(t *testing.T) {

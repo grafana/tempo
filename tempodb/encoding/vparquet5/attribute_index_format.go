@@ -744,91 +744,6 @@ func encodeAttributeIndexRawValues(output *attributeIndexEncoder, entries []attr
 	return nil
 }
 
-func decodeAttributeIndexRun(payload attributeIndexRunPayload, valueType attributeIndexValueType, dictionary bool, entryCount uint64) ([]attributeIndexEntry, error) {
-	if entryCount == 0 || entryCount > attributeIndexMaxEntries {
-		return nil, errors.New("invalid attribute index run entry count")
-	}
-	dictionaryData, err := decodeAttributeIndexSection(payload.dictionaryData, payload.dictionaryRawLength)
-	if err != nil {
-		return nil, fmt.Errorf("decoding attribute index dictionary: %w", err)
-	}
-	valuesData, err := decodeAttributeIndexSection(payload.valuesData, payload.valuesRawLength)
-	if err != nil {
-		return nil, fmt.Errorf("decoding attribute index values: %w", err)
-	}
-
-	entries := make([]attributeIndexEntry, int(entryCount))
-	if valueType == attributeIndexPresence {
-		if len(dictionaryData) != 0 || len(valuesData) != 0 {
-			return nil, errors.New("presence run contains a value payload")
-		}
-		for i := range entries {
-			entries[i].valueType = attributeIndexPresence
-		}
-		return entries, nil
-	}
-
-	var dictionaryEntries []attributeIndexEntry
-	if dictionary {
-		dictionaryEntries, err = decodeAttributeIndexDictionaryData(dictionaryData, valueType, entryCount)
-		if err != nil {
-			return nil, err
-		}
-	} else if len(dictionaryData) != 0 {
-		return nil, errors.New("raw attribute index run contains a dictionary")
-	}
-
-	values := attributeIndexDecoder{data: valuesData}
-	for i := range entries {
-		entries[i].valueType = valueType
-		if dictionary {
-			code, err := values.uvarint()
-			if err != nil {
-				return nil, err
-			}
-			if code >= uint64(len(dictionaryEntries)) {
-				return nil, errors.New("attribute index dictionary code out of bounds")
-			}
-			copyAttributeIndexValue(&entries[i], dictionaryEntries[code])
-		} else if err := decodeAttributeIndexValue(&values, &entries[i], valueType); err != nil {
-			return nil, err
-		}
-	}
-	if values.remaining() != 0 {
-		return nil, errors.New("trailing data in attribute index values section")
-	}
-	return entries, nil
-}
-
-func decodeAttributeIndexRunDictionary(payload attributeIndexRunPayload, valueType attributeIndexValueType) ([]attributeIndexEntry, error) {
-	data, err := decodeAttributeIndexSection(payload.dictionaryData, payload.dictionaryRawLength)
-	if err != nil {
-		return nil, fmt.Errorf("decoding attribute index dictionary: %w", err)
-	}
-	return decodeAttributeIndexDictionaryData(data, valueType, attributeIndexMaxEntries)
-}
-
-func decodeAttributeIndexDictionaryData(data []byte, valueType attributeIndexValueType, maxEntries uint64) ([]attributeIndexEntry, error) {
-	dictionary := attributeIndexDecoder{data: data}
-	count, err := dictionary.uvarint()
-	if err != nil {
-		return nil, err
-	}
-	if count == 0 || count > maxEntries || count > attributeIndexMaxEntries || count > uint64(dictionary.remaining()+1) {
-		return nil, errors.New("invalid attribute index dictionary count")
-	}
-	entries := make([]attributeIndexEntry, int(count))
-	for position := range entries {
-		if err := decodeAttributeIndexValue(&dictionary, &entries[position], valueType); err != nil {
-			return nil, err
-		}
-	}
-	if dictionary.remaining() != 0 {
-		return nil, errors.New("trailing data in attribute index dictionary")
-	}
-	return entries, nil
-}
-
 func decodeAttributeIndexSection(data []byte, rawLength uint64) ([]byte, error) {
 	if rawLength == 0 {
 		if len(data) != 0 {
@@ -886,13 +801,6 @@ func decodeAttributeIndexValue(d *attributeIndexDecoder, entry *attributeIndexEn
 	default:
 		return fmt.Errorf("unknown attribute index value type %d", valueType)
 	}
-}
-
-func copyAttributeIndexValue(destination *attributeIndexEntry, source attributeIndexEntry) {
-	destination.stringValue = source.stringValue
-	destination.intValue = source.intValue
-	destination.doubleValue = source.doubleValue
-	destination.boolValue = source.boolValue
 }
 
 func attributeIndexChecksum(data []byte) uint32 {
