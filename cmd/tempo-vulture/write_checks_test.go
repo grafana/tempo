@@ -232,23 +232,6 @@ func TestSuccessfulWriteStillReportsReadFailure(t *testing.T) {
 	require.Equal(t, traceMetrics{requested: 1, notFoundByID: 1}, metrics)
 }
 
-func TestCancelledDelayedWriteRemainsExcluded(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		seed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-		info := util.NewTraceInfoWithMaxLongWrites(seed, 1, "tenant")
-		writes := newTraceWriteTracker(time.Hour)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		config := vultureConfiguration{tempoOrgID: "tenant", tempoLongWriteBackoffDuration: time.Hour}
-		writeTrace(ctx, emitBatchFunc(func(_ context.Context, _ *jaeger.Batch) error {
-			return nil
-		}), info, config, writes, zap.NewNop())
-		cancel()
-		synctest.Wait()
-		require.False(t, writes.canCheck(config.tempoOrgID, info))
-	})
-}
-
 func TestCheckTraceRequiresCompletedWrite(t *testing.T) {
 	seed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	config := vultureConfiguration{

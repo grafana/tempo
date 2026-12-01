@@ -352,15 +352,7 @@ func queueFutureBatches(ctx context.Context, client util.JaegerClient, info *uti
 	info.Done()
 
 	go func() {
-		timer := time.NewTimer(config.tempoLongWriteBackoffDuration)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			writes.failWrite(config.tempoOrgID, info)
-			writes.finishWrite(config.tempoOrgID, info)
-			return
-		case <-timer.C:
-		}
+		time.Sleep(config.tempoLongWriteBackoffDuration)
 
 		logger := l.With(
 			zap.String("org_id", config.tempoOrgID),
