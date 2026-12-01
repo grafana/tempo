@@ -850,8 +850,8 @@ func (o *runtimeConfigOverridesManager) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Global.MaxBytesPerTrace), MetricMaxBytesPerTrace, tenant)
 		ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Compaction.BlockRetention), MetricBlockRetention, tenant)
 		ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.MetricsGenerator.MaxActiveSeries), MetricMetricsGeneratorMaxActiveSeries, tenant)
-		// only tenants with a query budget, so that the experimental feature doesn't add series for every tenant
-		if limits.Read.QueryBudget.Rate > 0 {
+		// only tenants with a query budget mode, so that the experimental feature doesn't add series for every tenant.
+		if limits.Read.QueryBudget.Mode != "" {
 			ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Read.QueryBudget.Rate), MetricQueryBudgetRate, tenant)
 			ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Read.QueryBudget.Burst), MetricQueryBudgetBurst, tenant)
 		}
