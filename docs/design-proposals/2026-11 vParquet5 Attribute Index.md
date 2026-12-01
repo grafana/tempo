@@ -6,17 +6,88 @@ Last updated: 2026-12-01
 
 # vParquet5 Attribute Index
 
-`attribute.index` is an optional, key-major companion to a vParquet5 block's `data.parquet`.
-It groups each attribute key's values together,
-so tag names, tag values, and attribute conditions read only the keys they need.
-Results match the Parquet path,
-which stays authoritative and serves as the fallback whenever the index is missing, invalid, or less efficient than Parquet.
+## Summary
 
-## Architecture
+A vParquet5 block stores traces in `data.parquet`, organized trace by trace.
+Attributes such as `http.method` or `customer.id` are spread across every span, resource, event, and link,
+and the generic attribute columns hold every key mixed together.
+Answering "what values does `http.method` have?" means scanning those shared columns.
+
+This proposal adds an optional companion file, `attribute.index`,
+that stores the same attribute data **grouped by key**.
+All of `http.method`'s values sit in one place,
+so tag names, tag values, and attribute conditions read only the keys they need.
+
+`data.parquet` stays authoritative.
+If the index is missing, invalid, or more expensive than Parquet for a given query,
+Tempo reads Parquet exactly as it does today.
+Results are always identical.
+
+## Key-major vs. row-major
+
+Picture the block as a spreadsheet:
+
+- **Row-major (`data.parquet`):**
+  read one row at a time,
+  meaning one span with all its attributes.
+  This works well for "give me this trace."
+- **Key-major (`attribute.index`):**
+  read one attribute key at a time,
+  meaning every value of `http.method`, then every value of `service.version`, and so on.
+  This works well for "what values does this key have?" and "does this key exist at all?"
+
+"Key-major" means the data is organized by attribute key first.
+
+## Building blocks
+
+The file is built from a few simple pieces.
+
+- **Row group:**
+  Parquet already splits a block into chunks called row groups,
+  and block jobs address row groups.
+  The index uses the same boundaries,
+  and row numbers count from the job's first row group,
+  so the index lines up with how Tempo already shards queries.
+- **Flush (the I/O unit):**
+  while the block is written,
+  the index buffers entries for one scope (span, resource, and so on)
+  until a byte budget is reached, then writes them out.
+  A flush always covers one or more whole row groups.
+  Reading a key costs roughly one range read per flush,
+  so fewer, larger flushes mean fewer object-store requests.
+- **Run (the core concept):**
+  all the values of **one key and one value type within one flush**,
+  for example "every string value of `span.http.method` in row groups 0–3."
+  A run is usually dictionary-encoded:
+  a small list of the distinct values (`GET`, `POST`, `PUT`)
+  followed by compact codes recording where each value appears.
+  A key's runs within a flush are contiguous,
+  so one read covers all its value types
+  without touching any other key.
+- **Skipped run:**
+  some keys have nearly unique values,
+  such as request IDs, session tokens, or UUIDs.
+  They gain nothing from dictionary compression
+  and would bloat index storage and writer memory.
+  When a run exceeds the distinctness threshold,
+  the writer drops its values and marks it `Skipped` (`0` payload bytes).
+  The key, scope, value type, and row-group coverage are still recorded,
+  so existence checks stay exact,
+  while value lookups on that key fall back to `data.parquet`.
+- **Directory (the table of contents):**
+  a sorted list of every key,
+  with per-scope type masks recording which scopes and value types each key appears in,
+  plus the location of every flush and run.
+  A missing key or a clear mask bit proves absence without reading any run.
+- **Trailer:**
+  a fixed 32-byte footer that records where the directory starts,
+  so a reader can begin from the end of the file.
+
+## File layout
 
 Each indexed block keeps `meta.json` and `data.parquet` and adds `attribute.index`.
-Runs (and, once search iterators land, per-row-group topology) are appended as row groups complete;
-the directory and trailer come last.
+Flushes are appended as row groups complete;
+the directory and trailer are written last.
 
 ```
 Block directory:  meta.json  │  data.parquet (authoritative)  │  attribute.index
@@ -40,12 +111,14 @@ attribute.index layout and read order:
                   └──► ④ Slice run to job's row-group range via run.RowGroups
 ```
 
-Read path order:
+A lookup works in four steps:
 
-1. Fetch the trailer and directory in a single trailing range read (cached per block).
-2. Binary-search the sorted key table for the requested attribute name.
-3. Read only the matching key's runs (or stop immediately when the directory answers the query).
-4. Slice those runs to the job's row-group range.
+1. Fetch the trailer and directory in a single trailing range read.
+   This is cached per block.
+2. Binary-search the directory for the requested attribute name.
+3. Read only that key's runs,
+   or stop here if the directory already answers the query.
+4. Trim those runs to the job's row-group range.
 
 Intrinsics, trace payloads, and fallback column scans stay on `data.parquet`.
 
@@ -53,52 +126,91 @@ Intrinsics, trace payloads, and fallback column scans stay on `data.parquet`.
 
 - **All five scopes:**
   resource, instrumentation scope, span, event, and link attributes.
-- **What `data.parquet` stores, not the input trace:**
-  values held by a dedicated column or `ServiceName` (including empty string `""`, since `ServiceName` is a required Parquet column) are indexed under their logical key;
-  everything else is indexed as stored.
+- **What `data.parquet` stores, not the original trace:**
+  values held in a dedicated column or in `ServiceName` are indexed under their logical key.
+  This includes the empty string `""`, because `ServiceName` is a required Parquet column.
+  Everything else is indexed as stored.
   No value is stored twice, and intrinsics are not indexed.
 - **One entry per value:**
-  a scalar produces one entry and an array produces one per element;
-  empty arrays and unsupported values produce a presence-only entry.
+  a scalar produces one entry and an array produces one entry per element.
+  Empty arrays and unsupported values produce a presence-only entry.
 - **No comparison logic of its own:**
   predicates, rendering, and deduplication stay in vParquet5 and Tempo.
-- **High-cardinality (GUID) protection:**
-  attributes whose values are nearly unique (such as request IDs, session tokens, or UUIDs) do not benefit from dictionary compression and would bloat index storage and writer memory.
-  When a run exceeds the distinctness threshold, the writer drops its value payload and marks the run as `Skipped` (`0` payload bytes).
-  The directory still records the key, scope, value type, and row-group coverage,
-  so key-existence checks, `SearchTags`, scope narrowing, and dedicated-column checks remain exact,
-  while value queries on that key fall back cleanly to `data.parquet`.
+  The index only finds where the data is.
 
-## Layout: row groups, flushes, runs
+## Queries
 
-- **Segment = row group.**
-  Block jobs address row groups, and row numbers count from the job's first row group,
-  so the index follows the same boundaries.
-- **Flush = the I/O unit.**
-  One scope's entries over one or more whole row groups, buffered to a byte budget.
-  A key costs roughly one range read per flush, so fewer, larger flushes mean fewer object-store requests.
-- **Run = one key and value type within a flush,**
-  optionally dictionary-encoded (dictionary section followed by value codes) or marked `Skipped` for high-cardinality keys.
-  A key's runs within a flush are contiguous, so one read covers all its value types.
-- **Directory.**
-  A sorted key dictionary with per-key generic and column type masks per scope,
-  plus flush and run records.
-  A missing key or a clear mask bit proves absence without reading any run.
+The index is a drop-in source of identical results, not a separate query engine.
+A job still selects row groups,
+and time filters and trace assembly stay in the Parquet iterators.
+
+### Tag names and tag values (autocomplete)
+
+- **Unfiltered tag names (`SearchTags`):**
+  listed straight from the directory when the job covers whole flushes,
+  or by checking each run's row-group coverage when the job is sharded.
+- **Unfiltered tag values (`SearchTagValues`):**
+  streamed from run dictionaries (or sliced run values when sharded)
+  through the existing callback,
+  so Tempo still renders, deduplicates, and applies limits.
+  A skipped run falls back to `data.parquet`.
+
+### TraceQL pruning from the directory alone
+
+These use only the directory and read no runs.
+
+- **Absent-key pruning:**
+  if a key is not in the directory, or not in the requested scope,
+  the condition cannot match,
+  so the block is pruned with zero Parquet reads.
+- **Scope narrowing for unscoped filters:**
+  filters such as `.k = v` or `.k != nil` could match in any scope.
+  If the directory shows `k` exists in only one scope,
+  the query narrows to that scope and avoids an ambiguous cross-scope join.
+- **Dedicated-column pruning:**
+  for dedicated columns (`span.http.method != nil`, `select(...)`, `by (...)`),
+  if the directory proves no values for that key spilled into the generic attribute columns in that scope,
+  the engine skips scanning those generic columns entirely.
+
+### Search, TraceQL Metrics, and filtered autocomplete (Milestone 3)
+
+- **Index-backed iterators:**
+  an index-backed `parquetquery.Iterator` replaces the Parquet attribute iterator,
+  using the same predicates, join modes, and `RowNumber`s.
+  Everything above it runs unchanged,
+  and one query tree can mix index and Parquet iterators.
+  Each iterator reads the run dictionary first
+  and skips the rest of the run when no dictionary entry matches.
+- **Cost-based choice:**
+  for each iterator, the planner uses the index only when the matching runs (plus topology)
+  are smaller than the corresponding Parquet column chunks across the overlapping row groups.
+  It falls back to Parquet immediately if any overlapping run is `Skipped`.
+
+`OpNotExists`, intrinsics, the second pass, and `keyNameIterator` stay on Parquet.
 
 ## Row numbers and postings (Milestone 3)
 
-When the index is extended to serve TraceQL search, metrics, and filtered autocomplete iterators,
-the engine needs exact `parquetquery.RowNumber` coordinates (one index per nesting level, local to its parent).
-To keep the metadata-only format lean until search iterators land,
-posting and topology sections are gated behind a format feature bit and introduced in Milestone 3:
+Tag names and values only need to know *which values exist*.
+Search and metrics also need to know *where each value is*:
+the exact span, resource, or scope it belongs to,
+expressed as a `parquetquery.RowNumber`
+(one position per nesting level, each counted within its parent).
 
-- Owners are numbered block-wide in stored order per scope.
-- Compact per-row-group topology offset arrays map each parent ordinal to its first child ordinal,
-  so any owner ordinal resolves to its exact `RowNumber` without decoding `data.parquet`.
-- Each non-skipped run appends independently compressed posting sections (owner deltas, attribute indices, and element indices),
-  read only after dictionary filtering confirms at least one matching value in the run.
-- Because ordinals and row numbers share stored order,
-  ascending entries yield ascending `RowNumber`s without sorting.
+Milestone 3 adds this as two new sections,
+gated behind a format feature bit so earlier milestones stay lean:
+
+- **Postings:**
+  each non-skipped run gains lists of the owners that hold each value
+  (owner deltas, attribute indices, and element indices),
+  each compressed independently.
+  They are read only after the dictionary confirms at least one matching value.
+- **Topology:**
+  owners are numbered block-wide, in stored order, per scope.
+  Small per-row-group offset arrays map each parent to its first child,
+  so any owner number converts to an exact `RowNumber` without decoding `data.parquet`.
+
+Because owner numbers and row numbers follow the same stored order,
+entries read in ascending order produce ascending `RowNumber`s with no sorting.
 
 ```
 Stored hierarchy in row group 0:
@@ -121,76 +233,74 @@ Worked example — resolving span ordinal 4:
   Result: RowNumber = [trace 0, resource 1, scope 1, span 1]
 ```
 
-## Queries
-
-The index is a drop-in source of identical results, never a separate query engine.
-A job selects row groups; time filters and trace assembly stay in Parquet iterators.
-
-- **Unfiltered tag names (`SearchTags`):**
-  answered from the directory alone when the job covers whole flushes,
-  or by checking per-run row-group coverage when sharded.
-- **Unfiltered tag values (`SearchTagValues`):**
-  streamed from run dictionaries (or sliced run values when sharded) through the existing callback,
-  so Tempo still renders, deduplicates, and applies limits.
-  A skipped high-cardinality run falls back to `data.parquet`.
-- **Directory-only TraceQL pruning (no run reads):**
-  - *Absent-key pruning:*
-    a key absent from the directory (or absent in the requested scope) prunes immediately with zero Parquet reads.
-  - *Unscoped positive scope narrowing:*
-    unscoped filters (`.k = v`, `.k != nil`) inspect the directory masks and narrow directly to the single scope where `k` exists, avoiding ambiguous cross-scope joins.
-  - *Clean dedicated-column pruning:*
-    for dedicated columns (`span.http.method != nil`, `select(...)`, `by (...)`),
-    if the directory proves zero spilled generic entries exist for that key in that scope,
-    the engine skips scanning Parquet's generic attribute columns entirely.
-- **Selective generic attribute iterators (Search, TraceQL Metrics, and filtered autocomplete):**
-  an index-backed `parquetquery.Iterator` replaces the Parquet attribute iterator with the same predicates, join modes, and `RowNumber`s.
-  Everything above it runs unchanged, and one query tree can mix index and Parquet iterators.
-  Each iterator reads only the run dictionary first and skips postings when no dictionary entry matches.
-- **Cost-based choice:**
-  per iterator, the planner selects the index only when the matching runs (plus topology) are smaller than the corresponding Parquet column chunks across overlapping row groups,
-  and immediately falls back to Parquet if any overlapping run is marked `Skipped`.
-
-`OpNotExists`, intrinsics, the second pass, and `keyNameIterator` stay on Parquet.
-
 ## Writing and publishing (Milestone 4)
 
-- **Built inline with the block:**
-  vParquet5's `streamingBlock` writes `attribute.index` alongside `data.parquet` during ingester flush and compaction.
-  Compaction indexes directly from raw Parquet rows (`AddRaw`) without decoding full `Trace` structs.
+- **Built alongside the block:**
+  vParquet5's `streamingBlock` writes `attribute.index` next to `data.parquet`
+  during ingester flush and compaction.
+  Compaction indexes raw Parquet rows directly (`AddRaw`)
+  without decoding full `Trace` structs.
 - **Bounded memory and S3-safe buffering:**
-  per-scope incremental run builders flush once buffered bytes hit the configured budget,
-  while backend writes stay buffered until at least 5 MiB (or `Complete`) so S3 multipart uploads never receive undersized parts.
+  each scope's run builder flushes once its buffer reaches the configured budget.
+  Backend writes stay buffered until at least 5 MiB (or `Complete`),
+  so S3 multipart uploads never receive undersized parts.
 - **Fail-open guardrails:**
-  if unique key count or index size exceeds configured limits, or if any I/O error occurs,
-  the writer logs a warning, aborts index generation, deletes any partial `attribute.index` object, and lets `data.parquet` complete unaffected.
+  if the unique key count or index size exceeds configured limits,
+  or any I/O error occurs,
+  the writer logs a warning, stops building the index,
+  deletes any partial `attribute.index` object,
+  and lets `data.parquet` complete unaffected.
 - **Discovered through `BlockMeta`:**
-  a dedicated per-block `attribute_index_size` field on `BlockMeta` (and `TenantIndexV2`'s `BlockEntry`, right next to `footer_size`) carries the index size and propagates through block job requests behind an opt-in configuration flag.
-  Storing it as a per-block field rather than in `BlockMeta.Options` preserves `TenantIndexV2` schema deduplication and avoids splitting compaction groups between indexed and unindexed blocks.
-  Because the poller does not reread `meta.json` for known blocks, blocks pick up an index when written and older blocks age out naturally.
+  the index descriptor is carried in `BlockMeta`
+  (and propagated through block job requests)
+  behind an opt-in configuration flag.
+  The poller does not reread `meta.json` for known blocks,
+  so new blocks pick up an index when written
+  and older blocks without one age out naturally.
 
 ## Safety and fallback
 
-- **Pruning only selects runs:**
-  every result is computed with vParquet5's existing predicates;
-  absence is proven only from complete, validated directory metadata.
+- **The index only decides what to read:**
+  every result is computed with vParquet5's existing predicates.
+  Absence is proven only from complete, validated directory metadata.
 - **Identity is checked on open:**
-  the directory records tenant, block ID, Parquet size, footer size, and dedicated-column hash;
-  any mismatch falls back to `data.parquet`.
-- **Any error or unknown version falls back to Parquet:**
-  a missing, corrupt, oversized, or skipped index is never treated as an empty result.
+  the directory records the tenant, block ID, Parquet size, footer size, footer hash,
+  dedicated-column hash, and writer version.
+  Any mismatch falls back to `data.parquet`.
+- **Any problem falls back to Parquet:**
+  a missing, corrupt, oversized, skipped, or unknown-version index
+  is never treated as an empty result.
 
 ## Delivery plan
 
-To keep each PR focused on a single user-observable behavior with its own benchmarks and verification,
-implementation is split into four milestones delivered one PR at a time.
-Because the index is not wired into live cluster paths until Milestone 4,
-the on-disk format version may evolve cleanly between milestones without carrying forward-looking dead code.
+The work is split into four milestones, delivered one PR at a time,
+so each PR covers a single user-visible behavior with its own benchmarks and verification.
+The index is not wired into live cluster paths until Milestone 4,
+so the on-disk format can change freely between milestones
+without carrying forward-looking dead code.
 
-1. **Milestone 1 — Safe metadata index + CLI & benchmarks:**
-   unfiltered `SearchTags` / `SearchTagValues`, high-cardinality (GUID) run skipping, offline generation (`tempo-cli gen-key-major-attrindex`), inspection (`view-attribute-index`), side-by-side `data.parquet` / `attribute.index` heatmap (`view-heatmap --attribute-index`), and `pkg/benchmark` integration.
-2. **Milestone 2 — Directory-only TraceQL query pruning:**
-   unscoped positive scope narrowing, clean dedicated-column pruning (skipping generic attribute scans when no spilled entries exist), and absent-key zero-read pruning — all using only the Milestone 1 directory with no format changes.
-3. **Milestone 3 — Selective generic attribute lookups (Search, TraceQL Metrics & filtered autocomplete):**
-   adds per-row-group topology and posting sections, dictionary-first streaming `parquetquery.Iterator`, cost-based and skipped-run Parquet fallback, equivalence tests, and search/metrics benchmarks.
-4. **Milestone 4 — Live write path & opt-in cluster rollout:**
-   inline streaming generation in `streamingBlock` (flush and compaction), S3-safe buffering, fail-open guardrails, `BlockMeta` discovery, opt-in configuration flag, and write-path CPU/RAM benchmarks.
+1. **Milestone 1 — Metadata index, CLI, and benchmarks:**
+   unfiltered `SearchTags` / `SearchTagValues`,
+   skipping high-cardinality runs,
+   offline generation (`tempo-cli gen-key-major-attrindex`),
+   inspection (`view-attribute-index`),
+   a side-by-side `data.parquet` / `attribute.index` heatmap (`view-heatmap --attribute-index`),
+   and `pkg/benchmark` integration.
+2. **Milestone 2 — TraceQL pruning from the directory:**
+   scope narrowing for unscoped filters,
+   dedicated-column pruning,
+   and absent-key pruning,
+   all using the Milestone 1 directory with no format changes.
+3. **Milestone 3 — Search, TraceQL Metrics, and filtered autocomplete:**
+   per-row-group topology and posting sections,
+   a dictionary-first streaming `parquetquery.Iterator`,
+   cost-based and skipped-run Parquet fallback,
+   equivalence tests,
+   and search and metrics benchmarks.
+4. **Milestone 4 — Live write path and opt-in rollout:**
+   inline generation in `streamingBlock` (flush and compaction),
+   S3-safe buffering,
+   fail-open guardrails,
+   `BlockMeta` discovery,
+   an opt-in configuration flag,
+   and write-path CPU and RAM benchmarks.
