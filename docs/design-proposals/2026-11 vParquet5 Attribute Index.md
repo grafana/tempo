@@ -164,7 +164,8 @@ A job selects row groups; time filters and trace assembly stay in Parquet iterat
   if unique key count or index size exceeds configured limits, or if any I/O error occurs,
   the writer logs a warning, aborts index generation, deletes any partial `attribute.index` object, and lets `data.parquet` complete unaffected.
 - **Discovered through `BlockMeta`:**
-  the index descriptor is carried in `BlockMeta` (and propagated through block job requests) behind an opt-in configuration flag.
+  a dedicated per-block `attribute_index_size` field on `BlockMeta` (and `TenantIndexV2`'s `BlockEntry`, right next to `footer_size`) carries the index size and propagates through block job requests behind an opt-in configuration flag.
+  Storing it as a per-block field rather than in `BlockMeta.Options` preserves `TenantIndexV2` schema deduplication and avoids splitting compaction groups between indexed and unindexed blocks.
   Because the poller does not reread `meta.json` for known blocks, blocks pick up an index when written and older blocks age out naturally.
 
 ## Safety and fallback
@@ -173,7 +174,7 @@ A job selects row groups; time filters and trace assembly stay in Parquet iterat
   every result is computed with vParquet5's existing predicates;
   absence is proven only from complete, validated directory metadata.
 - **Identity is checked on open:**
-  the directory records tenant, block ID, Parquet size, footer size, footer hash, dedicated-column hash, and writer version;
+  the directory records tenant, block ID, Parquet size, footer size, and dedicated-column hash;
   any mismatch falls back to `data.parquet`.
 - **Any error or unknown version falls back to Parquet:**
   a missing, corrupt, oversized, or skipped index is never treated as an empty result.

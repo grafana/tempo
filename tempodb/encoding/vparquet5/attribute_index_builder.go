@@ -19,8 +19,6 @@ const defaultAttributeIndexFlushBudgetBytes = 256 * 1024 * 1024
 type AttributeIndexBuildOptions struct {
 	// FlushBudgetBytes bounds buffered entries per scope. Zero uses 256 MiB.
 	FlushBudgetBytes int
-	// FooterHash is the SHA-256 hash of data.parquet's serialized footer.
-	FooterHash [32]byte
 }
 
 // AttributeIndexBuildStats describes one generated index.
@@ -67,9 +65,7 @@ func BuildAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io.Wr
 			BlockID:              uuid.UUID(meta.BlockID),
 			DataSize:             meta.Size_,
 			FooterSize:           uint64(meta.FooterSize),
-			FooterHash:           options.FooterHash,
 			DedicatedColumnsHash: meta.DedicatedColumnsHash(),
-			WriterVersion:        attributeIndexFormatVersion,
 			Scopes:               1<<attributeIndexScopeCount - 1,
 		},
 		RowGroups: uint32(len(pf.RowGroups())),

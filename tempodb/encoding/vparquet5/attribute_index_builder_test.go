@@ -37,7 +37,7 @@ func TestBuildAttributeIndex(t *testing.T) {
 
 	build := func() ([]byte, AttributeIndexBuildStats) {
 		var output bytes.Buffer
-		stats, err := BuildAttributeIndex(pf, meta, &output, AttributeIndexBuildOptions{FlushBudgetBytes: 1, FooterHash: [32]byte{9}})
+		stats, err := BuildAttributeIndex(pf, meta, &output, AttributeIndexBuildOptions{FlushBudgetBytes: 1})
 		require.NoError(t, err)
 		return output.Bytes(), stats
 	}
@@ -54,7 +54,6 @@ func TestBuildAttributeIndex(t *testing.T) {
 	directory, err := unmarshalAttributeIndexDirectory(object[trailer.DirectoryOffset : trailer.DirectoryOffset+trailer.DirectoryLength])
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), directory.RowGroups)
-	require.Equal(t, [32]byte{9}, directory.Source.FooterHash)
 	require.Len(t, directory.Keys, 3)
 	require.Equal(t, "second", directory.Keys[0].Key)
 	require.Equal(t, "service.name", directory.Keys[1].Key)

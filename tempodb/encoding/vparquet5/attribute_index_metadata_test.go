@@ -343,7 +343,7 @@ func TestAttributeIndexRejectsInvalidSkippedRun(t *testing.T) {
 					TenantID: meta.TenantID, BlockID: uuid.UUID(meta.BlockID),
 					DataSize: meta.Size_, FooterSize: uint64(meta.FooterSize),
 					DedicatedColumnsHash: meta.DedicatedColumnsHash(),
-					WriterVersion:        1, Scopes: 1<<attributeIndexScopeCount - 1,
+					Scopes:               1<<attributeIndexScopeCount - 1,
 				},
 				RowGroups: 1,
 				Keys: []attributeIndexKey{{

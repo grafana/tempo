@@ -93,7 +93,7 @@ func TestAttributeIndexDirectoryRoundTrip(t *testing.T) {
 	directory := attributeIndexDirectory{
 		Source: attributeIndexSource{
 			TenantID: "tenant", BlockID: [16]byte{1, 2, 3}, DataSize: 100, FooterSize: 20,
-			FooterHash: [32]byte{4, 5}, DedicatedColumnsHash: 6, WriterVersion: 1, Scopes: 0x1f,
+			DedicatedColumnsHash: 6, Scopes: 0x1f,
 		},
 		RowGroups: 2,
 		Keys: []attributeIndexKey{{

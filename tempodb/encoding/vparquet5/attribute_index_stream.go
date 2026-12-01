@@ -37,9 +37,9 @@ func streamAttributeIndexRun(payload attributeIndexRunPayload, valueType attribu
 		var entry attributeIndexEntry
 		entry.valueType = valueType
 		if dictionary {
-			code, err := values.uvarint()
-			if err != nil {
-				return false, err
+			code := values.uvarint()
+			if values.err != nil {
+				return false, values.err
 			}
 			if err := dictionaryValues.value(code, &entry); err != nil {
 				return false, err
@@ -70,9 +70,9 @@ func streamAttributeIndexDictionary(payload attributeIndexRunPayload, valueType 
 		return false, fmt.Errorf("decoding attribute index dictionary: %w", err)
 	}
 	dictionary := attributeIndexDecoder{data: data}
-	count, err := dictionary.uvarint()
-	if err != nil {
-		return false, err
+	count := dictionary.uvarint()
+	if dictionary.err != nil {
+		return false, dictionary.err
 	}
 	if count == 0 || count > attributeIndexMaxEntries || count > uint64(dictionary.remaining()+1) {
 		return false, errors.New("invalid attribute index dictionary count")
@@ -96,9 +96,9 @@ func decodeAttributeIndexStreamValue(decoder *attributeIndexDecoder, entry *attr
 	if valueType != attributeIndexString {
 		return decodeAttributeIndexValue(decoder, entry, valueType)
 	}
-	data, err := decoder.bytes()
-	if err != nil {
-		return err
+	data := decoder.bytes()
+	if decoder.err != nil {
+		return decoder.err
 	}
 	entry.valueType = attributeIndexString
 	entry.stringValue = unsafeToString(data)
@@ -114,9 +114,9 @@ type attributeIndexTypedDictionary struct {
 
 func decodeAttributeIndexTypedDictionary(data []byte, valueType attributeIndexValueType, maxEntries uint64) (*attributeIndexTypedDictionary, error) {
 	decoder := attributeIndexDecoder{data: data}
-	count, err := decoder.uvarint()
-	if err != nil {
-		return nil, err
+	count := decoder.uvarint()
+	if decoder.err != nil {
+		return nil, decoder.err
 	}
 	if count == 0 || count > maxEntries || count > attributeIndexMaxEntries || count > uint64(decoder.remaining()+1) {
 		return nil, errors.New("invalid attribute index dictionary count")

@@ -14,8 +14,6 @@ import (
 
 const (
 	attributeIndexFormatVersion    = 1
-	attributeIndexDirectoryVersion = 1
-	attributeIndexRunVersion       = 1
 	attributeIndexHeaderSize       = 16
 	attributeIndexTrailerSize      = 32
 	attributeIndexMaxDirectorySize = 1 << 30
@@ -38,9 +36,7 @@ type attributeIndexSource struct {
 	BlockID              [16]byte
 	DataSize             uint64
 	FooterSize           uint64
-	FooterHash           [32]byte
 	DedicatedColumnsHash uint64
-	WriterVersion        uint16
 	Scopes               uint8
 }
 
@@ -108,8 +104,6 @@ func writeAttributeIndexHeader(w io.Writer) error {
 	header := make([]byte, attributeIndexHeaderSize)
 	copy(header, attributeIndexMagic[:])
 	binary.LittleEndian.PutUint16(header[8:], attributeIndexFormatVersion)
-	binary.LittleEndian.PutUint16(header[10:], attributeIndexDirectoryVersion)
-	binary.LittleEndian.PutUint16(header[12:], attributeIndexRunVersion)
 	_, err := w.Write(header)
 	return err
 }
@@ -119,8 +113,6 @@ func writeAttributeIndexTrailer(w io.Writer, directoryOffset, directoryLength ui
 	binary.LittleEndian.PutUint64(trailer, directoryOffset)
 	binary.LittleEndian.PutUint64(trailer[8:], directoryLength)
 	binary.LittleEndian.PutUint16(trailer[16:], attributeIndexFormatVersion)
-	binary.LittleEndian.PutUint16(trailer[18:], attributeIndexDirectoryVersion)
-	binary.LittleEndian.PutUint16(trailer[20:], attributeIndexRunVersion)
 	copy(trailer[24:], attributeIndexTrailerMagic[:])
 	_, err := w.Write(trailer)
 	return err
@@ -141,12 +133,10 @@ func parseAttributeIndexTrailer(data []byte) (attributeIndexTrailer, error) {
 	if !bytes.Equal(data[24:], attributeIndexTrailerMagic[:]) {
 		return trailer, errors.New("invalid attribute index trailer magic")
 	}
-	if binary.LittleEndian.Uint16(data[16:]) != attributeIndexFormatVersion ||
-		binary.LittleEndian.Uint16(data[18:]) != attributeIndexDirectoryVersion ||
-		binary.LittleEndian.Uint16(data[20:]) != attributeIndexRunVersion {
+	if binary.LittleEndian.Uint16(data[16:]) != attributeIndexFormatVersion {
 		return trailer, errors.New("unsupported attribute index version")
 	}
-	if binary.LittleEndian.Uint16(data[22:]) != 0 {
+	if binary.LittleEndian.Uint16(data[18:]) != 0 || binary.LittleEndian.Uint32(data[20:]) != 0 {
 		return trailer, errors.New("unsupported attribute index feature flags")
 	}
 	trailer.DirectoryOffset = binary.LittleEndian.Uint64(data)
@@ -203,122 +193,147 @@ func (e *attributeIndexEncoder) string(value string) {
 type attributeIndexDecoder struct {
 	data   []byte
 	offset int
+	err    error
 }
 
 func (d *attributeIndexDecoder) remaining() int {
 	return len(d.data) - d.offset
 }
 
-func (d *attributeIndexDecoder) take(length int) ([]byte, error) {
+func (d *attributeIndexDecoder) fail(err error) {
+	if d.err == nil {
+		d.err = err
+	}
+}
+
+func (d *attributeIndexDecoder) take(length int) []byte {
+	if d.err != nil {
+		return nil
+	}
 	if length < 0 || length > d.remaining() {
-		return nil, io.ErrUnexpectedEOF
+		d.fail(io.ErrUnexpectedEOF)
+		return nil
 	}
 	value := d.data[d.offset : d.offset+length]
 	d.offset += length
-	return value, nil
+	return value
 }
 
-func (d *attributeIndexDecoder) uint8() (uint8, error) {
-	data, err := d.take(1)
-	if err != nil {
-		return 0, err
+func (d *attributeIndexDecoder) uint8() uint8 {
+	data := d.take(1)
+	if data == nil {
+		return 0
 	}
-	return data[0], nil
+	return data[0]
 }
 
-func (d *attributeIndexDecoder) uint16() (uint16, error) {
-	data, err := d.take(2)
-	if err != nil {
-		return 0, err
+func (d *attributeIndexDecoder) uint16() uint16 {
+	data := d.take(2)
+	if data == nil {
+		return 0
 	}
-	return binary.LittleEndian.Uint16(data), nil
+	return binary.LittleEndian.Uint16(data)
 }
 
-func (d *attributeIndexDecoder) uint32() (uint32, error) {
-	data, err := d.take(4)
-	if err != nil {
-		return 0, err
+func (d *attributeIndexDecoder) uint32() uint32 {
+	data := d.take(4)
+	if data == nil {
+		return 0
 	}
-	return binary.LittleEndian.Uint32(data), nil
+	return binary.LittleEndian.Uint32(data)
 }
 
-func (d *attributeIndexDecoder) uint64() (uint64, error) {
-	data, err := d.take(8)
-	if err != nil {
-		return 0, err
+func (d *attributeIndexDecoder) uint64() uint64 {
+	data := d.take(8)
+	if data == nil {
+		return 0
 	}
-	return binary.LittleEndian.Uint64(data), nil
+	return binary.LittleEndian.Uint64(data)
 }
 
-func (d *attributeIndexDecoder) uvarint() (uint64, error) {
+func (d *attributeIndexDecoder) uvarint() uint64 {
+	if d.err != nil {
+		return 0
+	}
 	value, n := binary.Uvarint(d.data[d.offset:])
 	if n == 0 {
-		return 0, io.ErrUnexpectedEOF
+		d.fail(io.ErrUnexpectedEOF)
+		return 0
 	}
 	if n < 0 {
-		return 0, errors.New("attribute index varint overflows uint64")
+		d.fail(errors.New("attribute index varint overflows uint64"))
+		return 0
 	}
 	d.offset += n
-	return value, nil
+	return value
 }
 
-func (d *attributeIndexDecoder) varint() (int64, error) {
+func (d *attributeIndexDecoder) varint() int64 {
+	if d.err != nil {
+		return 0
+	}
 	value, n := binary.Varint(d.data[d.offset:])
 	if n == 0 {
-		return 0, io.ErrUnexpectedEOF
+		d.fail(io.ErrUnexpectedEOF)
+		return 0
 	}
 	if n < 0 {
-		return 0, errors.New("attribute index varint overflows int64")
+		d.fail(errors.New("attribute index varint overflows int64"))
+		return 0
 	}
 	d.offset += n
-	return value, nil
+	return value
 }
 
-func (d *attributeIndexDecoder) bytes() ([]byte, error) {
-	length, err := d.uvarint()
-	if err != nil {
-		return nil, err
+func (d *attributeIndexDecoder) bytes() []byte {
+	length := d.uvarint()
+	if d.err != nil {
+		return nil
 	}
 	if length > uint64(d.remaining()) {
-		return nil, io.ErrUnexpectedEOF
+		d.fail(io.ErrUnexpectedEOF)
+		return nil
 	}
 	return d.take(int(length))
 }
 
-func (d *attributeIndexDecoder) string() (string, error) {
-	length, err := d.uvarint()
-	if err != nil {
-		return "", err
+func (d *attributeIndexDecoder) string() string {
+	length := d.uvarint()
+	if d.err != nil {
+		return ""
 	}
 	if length > attributeIndexMaxStringSize {
-		return "", errors.New("attribute index string exceeds size limit")
+		d.fail(errors.New("attribute index string exceeds size limit"))
+		return ""
 	}
-	data, err := d.take(int(length))
-	return string(data), err
+	data := d.take(int(length))
+	if data == nil {
+		return ""
+	}
+	return string(data)
 }
 
-func (d *attributeIndexDecoder) count(limit uint64) (int, error) {
-	count, err := d.uvarint()
-	if err != nil {
-		return 0, err
+func (d *attributeIndexDecoder) count(limit uint64) int {
+	count := d.uvarint()
+	if d.err != nil {
+		return 0
 	}
 	if count > limit || count > uint64(d.remaining()+1) {
-		return 0, errors.New("invalid attribute index count")
+		d.fail(errors.New("invalid attribute index count"))
+		return 0
 	}
-	return int(count), nil
+	return int(count)
 }
 
 func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 	var e attributeIndexEncoder
-	e.uint16(attributeIndexDirectoryVersion)
+	e.uint16(attributeIndexFormatVersion)
 	e.uint16(0)
 	e.string(directory.Source.TenantID)
 	_, _ = e.Write(directory.Source.BlockID[:])
 	e.uint64(directory.Source.DataSize)
 	e.uint64(directory.Source.FooterSize)
-	_, _ = e.Write(directory.Source.FooterHash[:])
 	e.uint64(directory.Source.DedicatedColumnsHash)
-	e.uint16(directory.Source.WriterVersion)
 	e.uint8(directory.Source.Scopes)
 	e.uint8(0)
 	e.uvarint(uint64(directory.RowGroups))
@@ -387,111 +402,70 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		return directory, errors.New("attribute index directory exceeds size limit")
 	}
 	d := attributeIndexDecoder{data: data}
-	version, err := d.uint16()
-	if err != nil {
-		return directory, err
+	version := d.uint16()
+	flags := d.uint16()
+	if d.err != nil {
+		return directory, d.err
 	}
-	if version != attributeIndexDirectoryVersion {
+	if version != attributeIndexFormatVersion {
 		return directory, fmt.Errorf("unsupported attribute index directory version %d", version)
-	}
-	flags, err := d.uint16()
-	if err != nil {
-		return directory, err
 	}
 	if flags != 0 {
 		return directory, errors.New("unsupported attribute index directory flags")
 	}
-	if directory.Source.TenantID, err = d.string(); err != nil {
-		return directory, err
-	}
-	blockID, err := d.take(16)
-	if err != nil {
-		return directory, err
-	}
-	copy(directory.Source.BlockID[:], blockID)
-	if directory.Source.DataSize, err = d.uint64(); err != nil {
-		return directory, err
-	}
-	if directory.Source.FooterSize, err = d.uint64(); err != nil {
-		return directory, err
-	}
-	footerHash, err := d.take(32)
-	if err != nil {
-		return directory, err
-	}
-	copy(directory.Source.FooterHash[:], footerHash)
-	if directory.Source.DedicatedColumnsHash, err = d.uint64(); err != nil {
-		return directory, err
-	}
-	if directory.Source.WriterVersion, err = d.uint16(); err != nil {
-		return directory, err
-	}
-	if directory.Source.Scopes, err = d.uint8(); err != nil {
-		return directory, err
-	}
-	reserved, err := d.uint8()
-	if err != nil {
-		return directory, err
+
+	directory.Source.TenantID = d.string()
+	copy(directory.Source.BlockID[:], d.take(16))
+	directory.Source.DataSize = d.uint64()
+	directory.Source.FooterSize = d.uint64()
+	directory.Source.DedicatedColumnsHash = d.uint64()
+	directory.Source.Scopes = d.uint8()
+	reserved := d.uint8()
+	rowGroups := d.uvarint()
+	if d.err != nil {
+		return directory, d.err
 	}
 	if reserved != 0 {
 		return directory, errors.New("invalid attribute index directory reserved bits")
-	}
-	rowGroups, err := d.uvarint()
-	if err != nil {
-		return directory, err
 	}
 	if rowGroups > math.MaxUint32 {
 		return directory, errors.New("too many attribute index row groups")
 	}
 	directory.RowGroups = uint32(rowGroups)
 
-	keyCount, err := d.count(attributeIndexMaxEntries)
-	if err != nil {
-		return directory, err
+	keyCount := d.count(attributeIndexMaxEntries)
+	if d.err != nil {
+		return directory, d.err
 	}
 	directory.Keys = make([]attributeIndexKey, keyCount)
 	for i := range directory.Keys {
 		key := &directory.Keys[i]
-		if key.Key, err = d.string(); err != nil {
-			return directory, err
-		}
+		key.Key = d.string()
 		for scope := range attributeIndexScopeCount {
-			if key.GenericTypes[scope], err = d.uint8(); err != nil {
-				return directory, err
-			}
-			if key.ColumnTypes[scope], err = d.uint8(); err != nil {
-				return directory, err
-			}
+			key.GenericTypes[scope] = d.uint8()
+			key.ColumnTypes[scope] = d.uint8()
+		}
+		if d.err != nil {
+			return directory, d.err
 		}
 	}
 
-	flushCount, err := d.count(attributeIndexMaxEntries)
-	if err != nil {
-		return directory, err
+	flushCount := d.count(attributeIndexMaxEntries)
+	if d.err != nil {
+		return directory, d.err
 	}
 	directory.Flushes = make([]attributeIndexFlush, flushCount)
 	for i := range directory.Flushes {
 		flush := &directory.Flushes[i]
-		scope, err := d.uint8()
-		if err != nil {
-			return directory, err
-		}
-		flush.Scope = attributeIndexScope(scope)
-		firstRowGroup, err := d.uvarint()
-		if err != nil {
-			return directory, err
-		}
-		lastRowGroup, err := d.uvarint()
-		if err != nil {
-			return directory, err
-		}
-		firstRun, err := d.uvarint()
-		if err != nil {
-			return directory, err
-		}
-		runCount, err := d.uvarint()
-		if err != nil {
-			return directory, err
+		flush.Scope = attributeIndexScope(d.uint8())
+		firstRowGroup := d.uvarint()
+		lastRowGroup := d.uvarint()
+		firstRun := d.uvarint()
+		runCount := d.uvarint()
+		flush.Offset = d.uint64()
+		flush.Length = d.uint64()
+		if d.err != nil {
+			return directory, d.err
 		}
 		if firstRowGroup > math.MaxUint32 || lastRowGroup > math.MaxUint32 || firstRun > math.MaxUint32 || runCount > math.MaxUint32 {
 			return directory, errors.New("attribute index flush count overflows uint32")
@@ -500,103 +474,63 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		flush.LastRowGroup = uint32(lastRowGroup)
 		flush.FirstRun = uint32(firstRun)
 		flush.RunCount = uint32(runCount)
-		if flush.Offset, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if flush.Length, err = d.uint64(); err != nil {
-			return directory, err
-		}
 	}
 
-	runCount, err := d.count(attributeIndexMaxEntries)
-	if err != nil {
-		return directory, err
+	runCount := d.count(attributeIndexMaxEntries)
+	if d.err != nil {
+		return directory, d.err
 	}
 	directory.Runs = make([]attributeIndexRun, runCount)
 	for i := range directory.Runs {
 		run := &directory.Runs[i]
-		keyID, err := d.uvarint()
-		if err != nil {
-			return directory, err
+		keyID := d.uvarint()
+		run.Scope = attributeIndexScope(d.uint8())
+		run.ValueType = attributeIndexValueType(d.uint8())
+		runFlags := d.uint8()
+		run.EntryCount = d.uvarint()
+		run.Offset = d.uint64()
+		run.Length = d.uint64()
+		run.DictionaryLength = d.uint64()
+		run.DictionaryRawLength = d.uint64()
+		run.DictionaryChecksum = d.uint32()
+		run.ValuesLength = d.uint64()
+		run.ValuesRawLength = d.uint64()
+		run.ValuesChecksum = d.uint32()
+		rowGroupCount := d.count(uint64(directory.RowGroups))
+		if d.err != nil {
+			return directory, d.err
 		}
 		if keyID > math.MaxUint32 {
 			return directory, errors.New("attribute index key ID overflows uint32")
 		}
-		run.KeyID = uint32(keyID)
-		scope, err := d.uint8()
-		if err != nil {
-			return directory, err
-		}
-		run.Scope = attributeIndexScope(scope)
-		valueType, err := d.uint8()
-		if err != nil {
-			return directory, err
-		}
-		run.ValueType = attributeIndexValueType(valueType)
-		flags, err := d.uint8()
-		if err != nil {
-			return directory, err
-		}
-		if flags&^attributeIndexRunFlagsMask != 0 {
+		if runFlags&^attributeIndexRunFlagsMask != 0 {
 			return directory, errors.New("unsupported attribute index run flags")
-		}
-		run.Dictionary = flags&attributeIndexRunFlagDictionary != 0
-		run.Column = flags&attributeIndexRunFlagColumn != 0
-		run.Skipped = flags&attributeIndexRunFlagSkipped != 0
-		if run.EntryCount, err = d.uvarint(); err != nil {
-			return directory, err
 		}
 		if run.EntryCount > attributeIndexMaxEntries {
 			return directory, errors.New("attribute index run exceeds entry limit")
 		}
-		if run.Offset, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if run.Length, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if run.DictionaryLength, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if run.DictionaryRawLength, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if run.DictionaryChecksum, err = d.uint32(); err != nil {
-			return directory, err
-		}
-		if run.ValuesLength, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if run.ValuesRawLength, err = d.uint64(); err != nil {
-			return directory, err
-		}
-		if run.ValuesChecksum, err = d.uint32(); err != nil {
-			return directory, err
-		}
-		rowGroupCount, err := d.count(uint64(directory.RowGroups))
-		if err != nil {
-			return directory, err
-		}
+		run.KeyID = uint32(keyID)
+		run.Dictionary = runFlags&attributeIndexRunFlagDictionary != 0
+		run.Column = runFlags&attributeIndexRunFlagColumn != 0
+		run.Skipped = runFlags&attributeIndexRunFlagSkipped != 0
 		run.RowGroups = make([]attributeIndexRunRowGroup, rowGroupCount)
 		for j := range run.RowGroups {
-			rowGroup, err := d.uvarint()
-			if err != nil {
-				return directory, err
+			rowGroup := d.uvarint()
+			run.RowGroups[j].firstEntry = d.uvarint()
+			if d.err != nil {
+				return directory, d.err
 			}
 			if rowGroup > math.MaxUint32 {
 				return directory, errors.New("attribute index row group overflows uint32")
 			}
 			run.RowGroups[j].rowGroup = uint32(rowGroup)
-			if run.RowGroups[j].firstEntry, err = d.uvarint(); err != nil {
-				return directory, err
-			}
 		}
 	}
-	if directory.Stats.Entries, err = d.uint64(); err != nil {
-		return directory, err
-	}
-	if directory.Stats.RunBytes, err = d.uint64(); err != nil {
-		return directory, err
+
+	directory.Stats.Entries = d.uint64()
+	directory.Stats.RunBytes = d.uint64()
+	if d.err != nil {
+		return directory, d.err
 	}
 	if d.remaining() != 0 {
 		return directory, errors.New("trailing data in attribute index directory")
@@ -794,21 +728,18 @@ func decodeAttributeIndexValue(d *attributeIndexDecoder, entry *attributeIndexEn
 	entry.valueType = valueType
 	switch valueType {
 	case attributeIndexString:
-		value, err := d.string()
-		entry.stringValue = value
-		return err
+		entry.stringValue = d.string()
+		return d.err
 	case attributeIndexInt:
-		value, err := d.varint()
-		entry.intValue = value
-		return err
+		entry.intValue = d.varint()
+		return d.err
 	case attributeIndexDouble:
-		value, err := d.uint64()
-		entry.doubleValue = math.Float64frombits(value)
-		return err
+		entry.doubleValue = math.Float64frombits(d.uint64())
+		return d.err
 	case attributeIndexBool:
-		value, err := d.uint8()
-		if err != nil {
-			return err
+		value := d.uint8()
+		if d.err != nil {
+			return d.err
 		}
 		if value > 1 {
 			return errors.New("invalid attribute index boolean")

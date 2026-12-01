@@ -1,10 +1,8 @@
 package main
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -44,11 +42,6 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 	}
 	defer input.Close()
 
-	footerHash, err := hashParquetFooter(input, meta.Size_, meta.FooterSize)
-	if err != nil {
-		return fmt.Errorf("hashing parquet footer: %w", err)
-	}
-
 	outputPath := cmd.Out
 	if outputPath == "" {
 		outputPath = filepath.Join(cmd.In, vparquet5.AttributeIndexFileName)
@@ -74,7 +67,6 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 	fmt.Printf("Generating key-major attribute index from %s\n", filepath.Join(cmd.In, vparquet5.DataFileName))
 	stats, err := vparquet5.BuildAttributeIndex(pf, meta, output, vparquet5.AttributeIndexBuildOptions{
 		FlushBudgetBytes: int(flushBudget),
-		FooterHash:       footerHash,
 	})
 	if err != nil {
 		return fmt.Errorf("building attribute index: %w", err)
@@ -93,18 +85,4 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 	fmt.Printf("Index size: %s; directory: %s; entries: %d; runs: %d (skipped: %d); flushes: %d; row groups: %d\n",
 		humanize.Bytes(stats.SizeBytes), humanize.Bytes(stats.DirectoryBytes), stats.Entries, stats.Runs, stats.SkippedRuns, stats.Flushes, stats.RowGroups)
 	return nil
-}
-
-func hashParquetFooter(reader io.ReaderAt, dataSize uint64, footerSize uint32) ([32]byte, error) {
-	var hash [32]byte
-	if dataSize < uint64(footerSize)+8 {
-		return hash, errors.New("parquet footer exceeds file size")
-	}
-	footerOffset := int64(dataSize - uint64(footerSize) - 8)
-	hashBuilder := sha256.New()
-	if _, err := io.Copy(hashBuilder, io.NewSectionReader(reader, footerOffset, int64(footerSize))); err != nil {
-		return hash, err
-	}
-	copy(hash[:], hashBuilder.Sum(nil))
-	return hash, nil
 }

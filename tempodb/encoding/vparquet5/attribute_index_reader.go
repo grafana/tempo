@@ -1,9 +1,7 @@
 package vparquet5
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -13,6 +11,8 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
+
+const attributeIndexInitialTailReadBytes = 64 * 1024
 
 type attributeIndexReader struct {
 	reader        backend.Reader
@@ -39,23 +39,13 @@ func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.Blo
 		objectSize: objectSize,
 	}
 
-	header, err := index.readRange(ctx, 0, attributeIndexHeaderSize)
-	if err != nil {
-		return nil, fmt.Errorf("reading attribute index header: %w", err)
-	}
-	if !bytes.Equal(header[:8], attributeIndexMagic[:]) ||
-		binary.LittleEndian.Uint16(header[8:]) != attributeIndexFormatVersion ||
-		binary.LittleEndian.Uint16(header[10:]) != attributeIndexDirectoryVersion ||
-		binary.LittleEndian.Uint16(header[12:]) != attributeIndexRunVersion ||
-		binary.LittleEndian.Uint16(header[14:]) != 0 {
-		return nil, errors.New("unsupported attribute index header")
-	}
-
-	trailerData, err := index.readRange(ctx, objectSize-attributeIndexTrailerSize, attributeIndexTrailerSize)
+	tailLength := min(objectSize, uint64(attributeIndexInitialTailReadBytes))
+	tailOffset := objectSize - tailLength
+	tail, err := index.readRange(ctx, tailOffset, tailLength)
 	if err != nil {
 		return nil, fmt.Errorf("reading attribute index trailer: %w", err)
 	}
-	trailer, err := parseAttributeIndexTrailer(trailerData)
+	trailer, err := parseAttributeIndexTrailer(tail[len(tail)-attributeIndexTrailerSize:])
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +53,15 @@ func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.Blo
 		trailer.DirectoryLength != objectSize-attributeIndexTrailerSize-trailer.DirectoryOffset {
 		return nil, errors.New("attribute index directory is outside object bounds")
 	}
-	directoryData, err := index.readRange(ctx, trailer.DirectoryOffset, trailer.DirectoryLength)
-	if err != nil {
-		return nil, fmt.Errorf("reading attribute index directory: %w", err)
+	var directoryData []byte
+	if trailer.DirectoryOffset >= tailOffset {
+		start := trailer.DirectoryOffset - tailOffset
+		directoryData = tail[start : start+trailer.DirectoryLength]
+	} else {
+		directoryData, err = index.readRange(ctx, trailer.DirectoryOffset, trailer.DirectoryLength)
+		if err != nil {
+			return nil, fmt.Errorf("reading attribute index directory: %w", err)
+		}
 	}
 	directory, err := unmarshalAttributeIndexDirectory(directoryData)
 	if err != nil {
@@ -222,7 +218,7 @@ type AttributeIndexInspection struct {
 	Keys               uint64                              `json:"keys"`
 	TenantID           string                              `json:"tenantID"`
 	BlockID            string                              `json:"blockID"`
-	WriterVersion      uint16                              `json:"writerVersion"`
+	FormatVersion      uint16                              `json:"formatVersion"`
 	Scopes             map[string]AttributeIndexScopeStats `json:"scopes"`
 }
 
@@ -255,7 +251,7 @@ func InspectAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.
 		Keys:               uint64(len(index.directory.Keys)),
 		TenantID:           index.directory.Source.TenantID,
 		BlockID:            uuid.UUID(index.directory.Source.BlockID).String(),
-		WriterVersion:      index.directory.Source.WriterVersion,
+		FormatVersion:      attributeIndexFormatVersion,
 		Scopes:             make(map[string]AttributeIndexScopeStats),
 	}
 	for _, run := range index.directory.Runs {
