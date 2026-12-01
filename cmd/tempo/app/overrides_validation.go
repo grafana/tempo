@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/grafana/tempo/v3/modules/frontend/querybudget"
 	"github.com/grafana/tempo/v3/modules/generator/validation"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/modules/overrides/userconfigurable/api"
@@ -82,7 +83,7 @@ func (r *runtimeConfigValidator) Validate(config *overrides.Overrides) (warnings
 	}
 
 	qb := config.Read.QueryBudget
-	if err := validation.ValidateQueryBudget(qb.Mode, qb.Rate, qb.Burst); err != nil {
+	if err := querybudget.ValidateLimits(qb.Mode, qb.Rate, qb.Burst); err != nil {
 		return warnings, err
 	}
 

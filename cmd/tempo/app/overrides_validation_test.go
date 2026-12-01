@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -86,6 +87,20 @@ func Test_runtimeOverridesValidator(t *testing.T) {
 			cfg:  Config{},
 			overrides: overrides.Overrides{Read: overrides.ReadOverrides{
 				QueryBudget: overrides.QueryBudgetOverrides{Mode: "enabled", Rate: 100, Burst: 1000},
+			}},
+		},
+		{
+			name: "read.query_budget without rate and burst",
+			cfg:  Config{},
+			overrides: overrides.Overrides{Read: overrides.ReadOverrides{
+				QueryBudget: overrides.QueryBudgetOverrides{Mode: "dry_run"},
+			}},
+		},
+		{
+			name: "read.query_budget with max rate and burst",
+			cfg:  Config{},
+			overrides: overrides.Overrides{Read: overrides.ReadOverrides{
+				QueryBudget: overrides.QueryBudgetOverrides{Mode: "enabled", Rate: math.MaxUint64, Burst: math.MaxUint64},
 			}},
 		},
 		{
