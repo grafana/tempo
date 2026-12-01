@@ -27,4 +27,10 @@
   // rowPanels returns the panels of a library row as classic panels, ready for
   // a grafana-builder row's addPanel().
   rowPanels(row):: [self.panel(p) for p in row.panels],
+
+  // row returns a library row as a classic row, with the row's own title.
+  // newRow(title) builds the empty row (e.g. grafana-builder's `row`, or a
+  // mixin's override of it), so the library doesn't depend on grafana-builder.
+  row(row, newRow)::
+    std.foldl(function(r, p) r.addPanel(p), self.rowPanels(row), newRow(row.spec.title)),
 }

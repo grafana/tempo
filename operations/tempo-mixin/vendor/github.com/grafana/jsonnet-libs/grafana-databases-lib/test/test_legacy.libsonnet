@@ -23,6 +23,14 @@ local mixedRow =
   .addPanel(dblib.legacy.panel(databases.autoscaling.panels.querier.replicas))
   .addPanel(builder.panel('Own panel'));
 
+// A minimal fake of grafana-builder's row, to check what legacy.row passes it.
+local fakeRow(title) = {
+  title: title,
+  panels: [],
+  addPanel(panel):: self { panels+: [panel] },
+};
+local convertedRow = dblib.legacy.row(databases.autoscaling.rows.querier, fakeRow);
+
 local classic = dblib.legacy.panel(databases.autoscaling.panels.querier.failures);
 
 test.new(std.thisFile)
@@ -69,5 +77,22 @@ test.new(std.thisFile)
   test=test.expect.eq(
     actual=[[p.title, p.span] for p in mixedRow.panels],
     expected=[['Replicas', 6], ['Own panel', 6]],
+  ),
+)
++ test.case.new(
+  name='legacy.row uses the library row title and its panels in order',
+  test=test.expect.eq(
+    actual={ title: convertedRow.title, panels: convertedRow.panels },
+    expected={
+      title: databases.autoscaling.rows.querier.spec.title,
+      panels: dblib.legacy.rowPanels(databases.autoscaling.rows.querier),
+    },
+  ),
+)
++ test.case.new(
+  name='legacy.row works with grafana-builder rows',
+  test=test.expect.eq(
+    actual=dblib.legacy.row(databases.autoscaling.rows.querier, builder.row),
+    expected=wholeRow,
   ),
 )
