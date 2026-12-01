@@ -114,6 +114,15 @@ std.foldl(function(row, p) row.addPanel(p),
           grafana.row('Querier - autoscaling'))
 ```
 
+`dblib.legacy.row` does the same fold and takes the title from the library row
+(`Querier - autoscaling`), so every dashboard shows the same title. It takes the
+function that builds the empty row, such as grafana-builder's `row` or a mixin's
+override of it:
+
+```jsonnet
+dblib.legacy.row(databases.autoscaling.rows.querier, grafana.row)
+```
+
 ## Test
 
 ```sh

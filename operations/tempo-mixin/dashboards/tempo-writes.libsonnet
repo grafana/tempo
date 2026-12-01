@@ -267,8 +267,8 @@ dashboard_utils {
         )
       )
       // Autoscaling rows are grouped at the bottom so they don't interleave with the request-path rows.
-      .addRowIf($._config.autoscaling.gateway.enabled, $.autoscalingRow('Gateway', 'gateway'))
-      .addRowIf($._config.autoscaling.distributor.enabled, $.autoscalingRow('Distributor', 'distributor'))
-      .addRowIf($._config.autoscaling.metrics_generator.enabled, $.autoscalingRow('Metrics-generator', 'metrics_generator')),
+      .addRowIf($._config.autoscaling.gateway.enabled, $.autoscalingRow('gateway'))
+      .addRowIf($._config.autoscaling.distributor.enabled, $.autoscalingRow('distributor'))
+      .addRowIf($._config.autoscaling.metrics_generator.enabled, $.autoscalingRow('metrics_generator')),
   },
 }

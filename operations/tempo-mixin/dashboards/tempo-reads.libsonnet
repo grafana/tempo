@@ -128,7 +128,7 @@ dashboard_utils {
         )
       )
       // Autoscaling rows are grouped at the bottom so they don't interleave with the request-path rows.
-      .addRowIf($._config.autoscaling.query_frontend.enabled, $.autoscalingRow('Query Frontend', 'query_frontend'))
-      .addRowIf($._config.autoscaling.querier.enabled, $.autoscalingRow('Querier', 'querier')),
+      .addRowIf($._config.autoscaling.query_frontend.enabled, $.autoscalingRow('query_frontend'))
+      .addRowIf($._config.autoscaling.querier.enabled, $.autoscalingRow('querier')),
   },
 }

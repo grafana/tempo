@@ -142,16 +142,12 @@ grafana +
   // HPA/KEDA autoscaling rows for the Writes and Reads dashboards.
   //
 
-  // autoscalingRow builds the "<title> - autoscaling" row for one of the
-  // components defined in $._config.autoscaling, from the shared
-  // grafana-databases-lib instance in databases.libsonnet.
-  autoscalingRow(title, component)::
+  // autoscalingRow builds the autoscaling row for one of the components defined
+  // in $._config.autoscaling, from the shared grafana-databases-lib instance in
+  // databases.libsonnet. The library titles it "<title> - autoscaling".
+  autoscalingRow(component)::
     local legacy = (import 'grafana-databases-lib/main.libsonnet').legacy;
-    std.foldl(
-      function(row, panel) row.addPanel(panel),
-      legacy.rowPanels($._databases.autoscaling.rows[component]),
-      grafana.row('%s - autoscaling' % title),
-    ),
+    legacy.row($._databases.autoscaling.rows[component], grafana.row),
 
   namespaceMatcher()::
     $._config.per_cluster_label + '=~"$cluster", namespace=~"$namespace"',
