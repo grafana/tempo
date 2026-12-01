@@ -5,7 +5,6 @@
 package querybudget
 
 import (
-	"math"
 	"sync"
 	"time"
 
@@ -30,8 +29,9 @@ const (
 	cleanupInterval = time.Minute
 	idleTimeout     = 15 * time.Minute
 
-	// minRetryAfter is the shortest retry delay returned for a rejected query.
+	// minRetryAfter and maxRetryAfter bound the retry delay returned for a rejected query.
 	minRetryAfter = time.Second
+	maxRetryAfter = time.Hour
 
 	labelTenant = "tenant"
 )
@@ -415,12 +415,12 @@ func isBudgeted(mode string) bool {
 	}
 }
 
-// retryAfter returns the time until a bucket with a negative level and rate is out of debt again. It is capped
-// at the longest time.Duration, which only extreme limits reach.
+// retryAfter returns the time until a bucket with a negative level and rate is out of debt again, at least
+// minRetryAfter and at most maxRetryAfter.
 func retryAfter(level, rate float64) time.Duration {
 	d := -level / rate * float64(time.Second)
-	if d >= math.MaxInt64 {
-		return math.MaxInt64
+	if d >= float64(maxRetryAfter) {
+		return maxRetryAfter
 	}
 	return max(time.Duration(d), minRetryAfter)
 }
