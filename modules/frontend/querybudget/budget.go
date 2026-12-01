@@ -36,9 +36,9 @@ const (
 	labelTenant = "tenant"
 )
 
-var levelDesc = prometheus.NewDesc(
-	"tempo_query_frontend_query_budget_level",
-	"Units left in the query budget bucket of a tenant. Negative values are debt that has to refill before queries are admitted again.",
+var balanceDesc = prometheus.NewDesc(
+	"tempo_query_frontend_query_budget_balance",
+	"Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back.",
 	[]string{labelTenant}, nil,
 )
 
@@ -199,10 +199,10 @@ func (b *Budget) Admit(tenants []string, op jobcost.Op) Decision {
 
 // Describe implements prometheus.Collector.
 func (b *Budget) Describe(ch chan<- *prometheus.Desc) {
-	ch <- levelDesc
+	ch <- balanceDesc
 }
 
-// Collect implements prometheus.Collector. It reports the level of every bucket with a rate.
+// Collect implements prometheus.Collector. It reports the balance of every bucket with a rate.
 func (b *Budget) Collect(ch chan<- prometheus.Metric) {
 	if b.limits == nil {
 		return
@@ -226,7 +226,7 @@ func (b *Budget) Collect(ch chan<- prometheus.Metric) {
 			continue
 		}
 		if rate, burst := b.rateAndBurst(tb.tenant); rate > 0 {
-			ch <- prometheus.MustNewConstMetric(levelDesc, prometheus.GaugeValue, tb.levelAt(now, rate, burst), tb.tenant)
+			ch <- prometheus.MustNewConstMetric(balanceDesc, prometheus.GaugeValue, tb.levelAt(now, rate, burst), tb.tenant)
 		}
 	}
 }

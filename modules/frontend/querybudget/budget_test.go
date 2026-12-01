@@ -492,7 +492,7 @@ func TestCleanupRemovesIdleFullBuckets(t *testing.T) {
 	})
 }
 
-func TestLevelMetric(t *testing.T) {
+func TestBalanceMetric(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := prometheus.NewRegistry()
 		limits := testLimits{
@@ -510,11 +510,11 @@ func TestLevelMetric(t *testing.T) {
 		limits["unknown"] = testLimit{mode: "enable", rate: 10, burst: 100}
 
 		expected := `
-# HELP tempo_query_frontend_query_budget_level Units left in the query budget bucket of a tenant. Negative values are debt that has to refill before queries are admitted again.
-# TYPE tempo_query_frontend_query_budget_level gauge
-tempo_query_frontend_query_budget_level{tenant="a"} -30
+# HELP tempo_query_frontend_query_budget_balance Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back.
+# TYPE tempo_query_frontend_query_budget_balance gauge
+tempo_query_frontend_query_budget_balance{tenant="a"} -30
 `
-		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expected), "tempo_query_frontend_query_budget_level"))
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expected), "tempo_query_frontend_query_budget_balance"))
 	})
 }
 
