@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"net/http"
 	"strconv"
@@ -345,6 +346,8 @@ func resourceExhaustedError(msg, retryAfter string) error {
 		return status.Error(codes.ResourceExhausted, msg)
 	}
 
+	// capped at the longest time.Duration, so that huge values don't overflow
+	secs = min(secs, int(math.MaxInt64/time.Second))
 	st, err := grpcstatus.New(codes.ResourceExhausted, msg).WithDetails(&errdetails.RetryInfo{
 		RetryDelay: durationpb.New(time.Duration(secs) * time.Second),
 	})

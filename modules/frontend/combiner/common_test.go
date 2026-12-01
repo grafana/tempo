@@ -3,6 +3,7 @@ package combiner
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -113,6 +114,8 @@ func TestGenericCombinerRetryAfter(t *testing.T) {
 	}{
 		{name: "429 with seconds", statusCode: http.StatusTooManyRequests, retryAfter: "7", expectedHeader: "7", expectedCode: codes.ResourceExhausted, expectedDelay: 7 * time.Second},
 		{name: "429 without header", statusCode: http.StatusTooManyRequests, expectedCode: codes.ResourceExhausted},
+		{name: "429 with seconds beyond the longest duration", statusCode: http.StatusTooManyRequests, retryAfter: "9223372037", expectedHeader: "9223372037", expectedCode: codes.ResourceExhausted, expectedDelay: math.MaxInt64 / time.Second * time.Second},
+		{name: "429 with seconds beyond int", statusCode: http.StatusTooManyRequests, retryAfter: "99999999999999999999", expectedHeader: "99999999999999999999", expectedCode: codes.ResourceExhausted},
 		{name: "429 with http date", statusCode: http.StatusTooManyRequests, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT", expectedHeader: "Wed, 21 Oct 2026 07:28:00 GMT", expectedCode: codes.ResourceExhausted},
 		{name: "503 keeps header", statusCode: http.StatusServiceUnavailable, retryAfter: "3", expectedHeader: "3", expectedCode: codes.Internal},
 	}
