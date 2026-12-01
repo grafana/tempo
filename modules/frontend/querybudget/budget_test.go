@@ -270,6 +270,42 @@ func TestQueryChargeRefundSettle(t *testing.T) {
 }
 
 // the debt one query was forgiven doesn't change the charges of other queries
+func TestBucketIsFullWhenTenantGetsARate(t *testing.T) {
+	tests := []struct {
+		name   string
+		limits []testLimit // the limits of the queries before the tenant gets its rate, each charges 5000
+	}{
+		{
+			name:   "tenant counted without rate and burst",
+			limits: []testLimit{{mode: ModeDryRun}},
+		},
+		{
+			name:   "rate removed from a tenant in debt",
+			limits: []testLimit{{mode: ModeEnabled, rate: 1000, burst: 1000}, {mode: ModeEnabled}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				limits := map[string]testLimit{}
+				b := newTestBudget(limits)
+				for _, l := range tc.limits {
+					limits["a"] = l
+					q := b.Admit([]string{"a"}, jobcost.OpSearch).Query
+					q.Charge("a", jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 5000})
+				}
+
+				limits["a"] = testLimit{mode: ModeEnabled, rate: 1000, burst: 10000}
+				require.Equal(t, 10000.0, level(t, b, "a"))
+				d := b.Admit([]string{"a"}, jobcost.OpSearch)
+				require.Equal(t, OutcomeAdmitted, d.Outcome)
+				require.Equal(t, 10000.0, level(t, b, "a"))
+			})
+		})
+	}
+}
+
 func TestQueriesForgiveSeparately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		block := jobcost.Cost{Kind: jobcost.KindBlock, Estimate: 1000}

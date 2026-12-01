@@ -372,16 +372,23 @@ type bucket struct {
 	level float64
 	// last is when the bucket was last used and refilled.
 	last time.Time
+	// unlimited is set if the tenant had no rate when the bucket was last used. The tenant had no limit then, so
+	// the bucket is full once the tenant gets a rate.
+	unlimited bool
 }
 
-// refill adds the units the bucket gained since it was last used, and marks it as used now.
+// refill adds the units the bucket gained since it was last used, and marks it as used now with rate.
 func (bkt *bucket) refill(now time.Time, rate, burst float64) {
 	bkt.level = bkt.levelAt(now, rate, burst)
 	bkt.last = now
+	bkt.unlimited = rate == 0
 }
 
 // levelAt returns the level the bucket has at now. It never exceeds burst.
 func (bkt *bucket) levelAt(now time.Time, rate, burst float64) float64 {
+	if bkt.unlimited {
+		return burst
+	}
 	level := bkt.level
 	if elapsed := now.Sub(bkt.last); elapsed > 0 {
 		level += rate * elapsed.Seconds()
