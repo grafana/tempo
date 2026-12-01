@@ -339,6 +339,9 @@ func TestQueryBudgetLimits(t *testing.T) {
 		ConfigOverlay: configQueryBudget,
 	}, func(h *util.TempoHarness) {
 		h.WaitTracesWritable(t)
+		// the first search must succeed, it can't be retried because it puts the tenant in debt
+		require.NoError(t, h.WriteTraceInfo(tempoUtil.NewTraceInfo(time.Now(), ""), ""))
+		h.WaitTracesQueryable(t, 1)
 
 		start := time.Now().Add(-1 * time.Hour).Unix()
 		end := time.Now().Add(1 * time.Hour).Unix()
