@@ -100,15 +100,22 @@ func TestAttributeIndexDirectoryRoundTrip(t *testing.T) {
 			Key: "key", GenericTypes: [attributeIndexScopeCount]uint8{1 << attributeIndexString},
 			ColumnTypes: [attributeIndexScopeCount]uint8{0, 0, 1 << attributeIndexInt},
 		}},
-		Flushes: []attributeIndexFlush{{Scope: attributeIndexScopeSpan, FirstRowGroup: 0, LastRowGroup: 1, FirstRun: 0, RunCount: 1, Offset: 16, Length: 50}},
-		Runs: []attributeIndexRun{{
-			KeyID: 0, Scope: attributeIndexScopeSpan, ValueType: attributeIndexString, EntryCount: 2,
-			Offset: 16, Length: 50, Dictionary: true,
-			DictionaryLength: 20, DictionaryRawLength: 30, DictionaryChecksum: 1,
-			ValuesLength: 30, ValuesRawLength: 40, ValuesChecksum: 2,
-			RowGroups: []attributeIndexRunRowGroup{{rowGroup: 0, firstEntry: 0}, {rowGroup: 1, firstEntry: 1}},
-		}},
-		Stats: attributeIndexStats{Entries: 2, RunBytes: 50},
+		Flushes: []attributeIndexFlush{{Scope: attributeIndexScopeSpan, FirstRowGroup: 0, LastRowGroup: 1, FirstRun: 0, RunCount: 2, Offset: 16, Length: 50}},
+		Runs: []attributeIndexRun{
+			{
+				KeyID: 0, Scope: attributeIndexScopeSpan, ValueType: attributeIndexString, EntryCount: 2,
+				Offset: 16, Length: 50, Dictionary: true,
+				DictionaryLength: 20, DictionaryRawLength: 30, DictionaryChecksum: 1,
+				ValuesLength: 30, ValuesRawLength: 40, ValuesChecksum: 2,
+				RowGroups: []attributeIndexRunRowGroup{{rowGroup: 0, firstEntry: 0}, {rowGroup: 1, firstEntry: 1}},
+			},
+			{
+				KeyID: 0, Scope: attributeIndexScopeSpan, ValueType: attributeIndexString, EntryCount: 100,
+				Offset: 66, Length: 0, Skipped: true,
+				RowGroups: []attributeIndexRunRowGroup{{rowGroup: 0, firstEntry: 0}, {rowGroup: 1, firstEntry: 50}},
+			},
+		},
+		Stats: attributeIndexStats{Entries: 102, RunBytes: 50},
 	}
 
 	encoded := marshalAttributeIndexDirectory(&directory)

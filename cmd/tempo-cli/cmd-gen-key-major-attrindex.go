@@ -90,8 +90,8 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 	}
 
 	fmt.Printf("Successfully generated %s\n", outputPath)
-	fmt.Printf("Index size: %s; directory: %s; entries: %d; runs: %d; flushes: %d; row groups: %d\n",
-		humanize.Bytes(stats.SizeBytes), humanize.Bytes(stats.DirectoryBytes), stats.Entries, stats.Runs, stats.Flushes, stats.RowGroups)
+	fmt.Printf("Index size: %s; directory: %s; entries: %d; runs: %d (skipped: %d); flushes: %d; row groups: %d\n",
+		humanize.Bytes(stats.SizeBytes), humanize.Bytes(stats.DirectoryBytes), stats.Entries, stats.Runs, stats.SkippedRuns, stats.Flushes, stats.RowGroups)
 	return nil
 }
 

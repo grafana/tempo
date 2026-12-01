@@ -235,3 +235,140 @@ func TestAttributeIndexEmptyServiceNameAndOutOfRangeShard(t *testing.T) {
 	require.Empty(t, collectTags(indexed, pastEnd))
 	require.Empty(t, collectValues(indexed, pastEnd))
 }
+
+func TestAttributeIndexHighCardinalityGUIDSkip(t *testing.T) {
+	makeTrace := func(idByte byte, start int) *Trace {
+		spans := make([]Span, 100)
+		for i := range spans {
+			spans[i] = Span{
+				SpanID: []byte{idByte, byte(i), 1, 2, 3, 4, 5, 6},
+				Name:   "op",
+				Attrs: []Attribute{
+					{Key: "request.id", Value: []string{fmt.Sprintf("guid-%04d-%08x", start+i, (start+i)*2654435761)}},
+					{Key: "env", Value: []string{"prod"}},
+				},
+			}
+		}
+		return &Trace{
+			TraceID: []byte{idByte, 1, 2, 3},
+			ResourceSpans: []ResourceSpans{{
+				Resource:   Resource{ServiceName: "api"},
+				ScopeSpans: []ScopeSpans{{Spans: spans}},
+			}},
+		}
+	}
+
+	block := makeBackendBlockWithTraces(t, []*Trace{makeTrace(1, 0), makeTrace(2, 100)})
+	ctx := context.Background()
+	pf, _, err := block.openForSearch(ctx, common.DefaultSearchOptions())
+	require.NoError(t, err)
+
+	var object bytes.Buffer
+	stats, err := BuildAttributeIndex(pf, block.meta, &object, AttributeIndexBuildOptions{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), stats.SkippedRuns)
+
+	indexed := newBackendBlock(block.meta, &attributeIndexBackendReader{Reader: block.r, object: object.Bytes()})
+	opts := common.DefaultSearchOptions()
+	opts.AttributeIndexSize = uint64(object.Len())
+
+	inspection, err := InspectAttributeIndex(ctx, indexed.r, block.meta, opts.AttributeIndexSize)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), inspection.SkippedRuns)
+	require.Equal(t, uint64(1), inspection.Scopes["span"].SkippedRuns)
+
+	reader, err := indexed.getAttributeIndex(ctx, opts)
+	require.NoError(t, err)
+	var sawSkipped bool
+	for i := range reader.directory.Runs {
+		run := &reader.directory.Runs[i]
+		if run.key == "request.id" {
+			sawSkipped = true
+			require.True(t, run.Skipped)
+			require.Zero(t, run.Length)
+			require.Equal(t, uint64(200), run.EntryCount)
+		}
+	}
+	require.True(t, sawSkipped)
+
+	// SearchTags still reports the skipped key from the directory alone.
+	collectTags := func(b *backendBlock, o common.SearchOptions) map[string]struct{} {
+		tags := make(map[string]struct{})
+		require.NoError(t, b.SearchTags(ctx, traceql.AttributeScopeNone, func(name string, scope traceql.AttributeScope) {
+			tags[scope.String()+"."+name] = struct{}{}
+		}, func(uint64) {}, o))
+		return tags
+	}
+	require.Equal(t, collectTags(block, common.DefaultSearchOptions()), collectTags(indexed, opts))
+	require.Contains(t, collectTags(indexed, opts), "span.request.id")
+
+	// SearchTagValuesV2 falls back cleanly to Parquet for skipped GUID keys, and stays indexed for low-cardinality keys.
+	collectValues := func(b *backendBlock, identifier string, o common.SearchOptions) map[string]struct{} {
+		values := make(map[string]struct{})
+		require.NoError(t, b.SearchTagValuesV2(ctx, traceql.MustParseIdentifier(identifier), func(v traceql.Static) bool {
+			values[fmt.Sprintf("%d:%s", v.Type, v.EncodeToString(false))] = struct{}{}
+			return false
+		}, func(uint64) {}, o))
+		return values
+	}
+	for _, identifier := range []string{"span.request.id", ".request.id", "span.env"} {
+		want := collectValues(block, identifier, common.DefaultSearchOptions())
+		got := collectValues(indexed, identifier, opts)
+		require.Equal(t, want, got, identifier)
+		if identifier != "span.env" {
+			require.Len(t, got, 200, identifier)
+		}
+	}
+
+	// Sharded SearchTagValuesV2 on a skipped key also falls back cleanly to Parquet.
+	for _, shard := range []int{0, 1} {
+		parquetShard := common.DefaultSearchOptions()
+		parquetShard.StartPage, parquetShard.TotalPages = shard, 1
+		indexShard := opts
+		indexShard.StartPage, indexShard.TotalPages = shard, 1
+		require.Equal(t, collectValues(block, "span.request.id", parquetShard), collectValues(indexed, "span.request.id", indexShard))
+	}
+}
+
+func TestAttributeIndexRejectsInvalidSkippedRun(t *testing.T) {
+	meta := backend.NewBlockMeta("tenant", uuid.MustParse("00000000-0000-0000-0000-000000000001"), VersionString)
+	meta.Size_ = 100
+	meta.FooterSize = 20
+
+	baseDir := func(run attributeIndexRun) attributeIndexReader {
+		return attributeIndexReader{
+			dataEnd: 200,
+			directory: attributeIndexDirectory{
+				Source: attributeIndexSource{
+					TenantID: meta.TenantID, BlockID: uuid.UUID(meta.BlockID),
+					DataSize: meta.Size_, FooterSize: uint64(meta.FooterSize),
+					DedicatedColumnsHash: meta.DedicatedColumnsHash(),
+					WriterVersion:        1, Scopes: 1<<attributeIndexScopeCount - 1,
+				},
+				RowGroups: 1,
+				Keys: []attributeIndexKey{{
+					Key:          "request.id",
+					GenericTypes: [attributeIndexScopeCount]uint8{0, 0, 1 << attributeIndexString},
+				}},
+				Flushes: []attributeIndexFlush{{
+					Scope: attributeIndexScopeSpan, FirstRowGroup: 0, LastRowGroup: 0, FirstRun: 0, RunCount: 1, Offset: attributeIndexHeaderSize, Length: run.Length,
+				}},
+				Runs: []attributeIndexRun{run},
+			},
+		}
+	}
+
+	withPayload := baseDir(attributeIndexRun{
+		KeyID: 0, Scope: attributeIndexScopeSpan, ValueType: attributeIndexString, EntryCount: 100,
+		Offset: attributeIndexHeaderSize, Length: 10, Skipped: true, ValuesLength: 10, ValuesRawLength: 10,
+		RowGroups: []attributeIndexRunRowGroup{{rowGroup: 0, firstEntry: 0}},
+	})
+	require.ErrorContains(t, withPayload.validate(meta), "skipped run has a value payload")
+
+	withDictFlag := baseDir(attributeIndexRun{
+		KeyID: 0, Scope: attributeIndexScopeSpan, ValueType: attributeIndexString, EntryCount: 100,
+		Offset: attributeIndexHeaderSize, Length: 0, Dictionary: true, Skipped: true,
+		RowGroups: []attributeIndexRunRowGroup{{rowGroup: 0, firstEntry: 0}},
+	})
+	require.ErrorContains(t, withDictFlag.validate(meta), "skipped run has a value payload")
+}

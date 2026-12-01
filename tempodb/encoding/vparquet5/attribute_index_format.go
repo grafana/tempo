@@ -21,6 +21,11 @@ const (
 	attributeIndexMaxDirectorySize = 1 << 30
 	attributeIndexMaxEntries       = 1 << 30
 	attributeIndexMaxStringSize    = 1 << 30
+
+	attributeIndexRunFlagDictionary uint8 = 1 << 0
+	attributeIndexRunFlagColumn     uint8 = 1 << 1
+	attributeIndexRunFlagSkipped    uint8 = 1 << 2
+	attributeIndexRunFlagsMask      uint8 = attributeIndexRunFlagDictionary | attributeIndexRunFlagColumn | attributeIndexRunFlagSkipped
 )
 
 var (
@@ -70,6 +75,7 @@ type attributeIndexRun struct {
 	Length              uint64
 	Dictionary          bool
 	Column              bool
+	Skipped             bool
 	DictionaryLength    uint64
 	DictionaryRawLength uint64
 	DictionaryChecksum  uint32
@@ -346,10 +352,13 @@ func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 		e.uint8(uint8(run.ValueType))
 		var flags uint8
 		if run.Dictionary {
-			flags |= 1
+			flags |= attributeIndexRunFlagDictionary
 		}
 		if run.Column {
-			flags |= 2
+			flags |= attributeIndexRunFlagColumn
+		}
+		if run.Skipped {
+			flags |= attributeIndexRunFlagSkipped
 		}
 		e.uint8(flags)
 		e.uvarint(run.EntryCount)
@@ -528,11 +537,12 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		if err != nil {
 			return directory, err
 		}
-		if flags&^3 != 0 {
+		if flags&^attributeIndexRunFlagsMask != 0 {
 			return directory, errors.New("unsupported attribute index run flags")
 		}
-		run.Dictionary = flags&1 != 0
-		run.Column = flags&2 != 0
+		run.Dictionary = flags&attributeIndexRunFlagDictionary != 0
+		run.Column = flags&attributeIndexRunFlagColumn != 0
+		run.Skipped = flags&attributeIndexRunFlagSkipped != 0
 		if run.EntryCount, err = d.uvarint(); err != nil {
 			return directory, err
 		}
@@ -608,9 +618,9 @@ func (p attributeIndexRunPayload) body() []byte {
 	return body
 }
 
-func encodeAttributeIndexRun(entries []attributeIndexEntry, dictionary bool) (attributeIndexRunPayload, []attributeIndexRunRowGroup, error) {
+func attributeIndexRunRowGroups(entries []attributeIndexEntry) ([]attributeIndexRunRowGroup, error) {
 	if len(entries) == 0 {
-		return attributeIndexRunPayload{}, nil, errors.New("cannot encode empty attribute index run")
+		return nil, errors.New("cannot encode empty attribute index run")
 	}
 	valueType := entries[0].valueType
 	rowGroups := make([]attributeIndexRunRowGroup, 0, 1)
@@ -618,16 +628,25 @@ func encodeAttributeIndexRun(entries []attributeIndexEntry, dictionary bool) (at
 	for i := range entries {
 		entry := &entries[i]
 		if entry.valueType != valueType {
-			return attributeIndexRunPayload{}, nil, errors.New("attribute index run contains multiple value types")
+			return nil, errors.New("attribute index run contains multiple value types")
 		}
 		if entry.rowGroup < previousRowGroup {
-			return attributeIndexRunPayload{}, nil, errors.New("attribute index run row groups are not sorted")
+			return nil, errors.New("attribute index run row groups are not sorted")
 		}
 		previousRowGroup = entry.rowGroup
 		if len(rowGroups) == 0 || rowGroups[len(rowGroups)-1].rowGroup != entry.rowGroup {
 			rowGroups = append(rowGroups, attributeIndexRunRowGroup{rowGroup: entry.rowGroup, firstEntry: uint64(i)})
 		}
 	}
+	return rowGroups, nil
+}
+
+func encodeAttributeIndexRun(entries []attributeIndexEntry, dictionary bool) (attributeIndexRunPayload, []attributeIndexRunRowGroup, error) {
+	rowGroups, err := attributeIndexRunRowGroups(entries)
+	if err != nil {
+		return attributeIndexRunPayload{}, nil, err
+	}
+	valueType := entries[0].valueType
 
 	var payload attributeIndexRunPayload
 	if valueType != attributeIndexPresence {

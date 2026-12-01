@@ -29,6 +29,7 @@ type AttributeIndexBuildStats struct {
 	DirectoryBytes uint64
 	Entries        uint64
 	Runs           uint64
+	SkippedRuns    uint64
 	Flushes        uint64
 	RowGroups      uint64
 }
@@ -108,11 +109,18 @@ func BuildAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io.Wr
 		return stats, fmt.Errorf("writing attribute index trailer: %w", err)
 	}
 
+	var skippedRuns uint64
+	for i := range directory.Runs {
+		if directory.Runs[i].Skipped {
+			skippedRuns++
+		}
+	}
 	stats = AttributeIndexBuildStats{
 		SizeBytes:      writer.offset,
 		DirectoryBytes: uint64(len(encodedDirectory)),
 		Entries:        directory.Stats.Entries,
 		Runs:           uint64(len(directory.Runs)),
+		SkippedRuns:    skippedRuns,
 		Flushes:        uint64(len(directory.Flushes)),
 		RowGroups:      uint64(directory.RowGroups),
 	}
@@ -210,31 +218,49 @@ func writeAttributeIndexFlush(writer *attributeIndexCountingWriter, scope attrib
 			end++
 		}
 		runEntries := entries[start:end]
-		dictionary := attributeIndexUseDictionary(runEntries)
-		payload, rowGroups, err := encodeAttributeIndexRun(runEntries, dictionary)
-		if err != nil {
-			return err
-		}
-		body := payload.body()
-		run := attributeIndexRun{
-			key:                 runEntries[0].key,
-			Scope:               scope,
-			ValueType:           runEntries[0].valueType,
-			EntryCount:          uint64(len(runEntries)),
-			Offset:              writer.offset,
-			Length:              uint64(len(body)),
-			Dictionary:          dictionary,
-			Column:              runEntries[0].column,
-			DictionaryLength:    uint64(len(payload.dictionaryData)),
-			DictionaryRawLength: payload.dictionaryRawLength,
-			DictionaryChecksum:  attributeIndexChecksum(payload.dictionaryData),
-			ValuesLength:        uint64(len(payload.valuesData)),
-			ValuesRawLength:     payload.valuesRawLength,
-			ValuesChecksum:      attributeIndexChecksum(payload.valuesData),
-			RowGroups:           rowGroups,
-		}
-		if err := writeAttributeIndexBytes(writer, body); err != nil {
-			return err
+		dictionary, skip := attributeIndexAnalyzeRun(runEntries)
+		var run attributeIndexRun
+		if skip {
+			rowGroups, err := attributeIndexRunRowGroups(runEntries)
+			if err != nil {
+				return err
+			}
+			run = attributeIndexRun{
+				key:        runEntries[0].key,
+				Scope:      scope,
+				ValueType:  runEntries[0].valueType,
+				EntryCount: uint64(len(runEntries)),
+				Offset:     writer.offset,
+				Column:     runEntries[0].column,
+				Skipped:    true,
+				RowGroups:  rowGroups,
+			}
+		} else {
+			payload, rowGroups, err := encodeAttributeIndexRun(runEntries, dictionary)
+			if err != nil {
+				return err
+			}
+			body := payload.body()
+			run = attributeIndexRun{
+				key:                 runEntries[0].key,
+				Scope:               scope,
+				ValueType:           runEntries[0].valueType,
+				EntryCount:          uint64(len(runEntries)),
+				Offset:              writer.offset,
+				Length:              uint64(len(body)),
+				Dictionary:          dictionary,
+				Column:              runEntries[0].column,
+				DictionaryLength:    uint64(len(payload.dictionaryData)),
+				DictionaryRawLength: payload.dictionaryRawLength,
+				DictionaryChecksum:  attributeIndexChecksum(payload.dictionaryData),
+				ValuesLength:        uint64(len(payload.valuesData)),
+				ValuesRawLength:     payload.valuesRawLength,
+				ValuesChecksum:      attributeIndexChecksum(payload.valuesData),
+				RowGroups:           rowGroups,
+			}
+			if err := writeAttributeIndexBytes(writer, body); err != nil {
+				return err
+			}
 		}
 		directory.Runs = append(directory.Runs, run)
 		flush.RunCount++
@@ -257,9 +283,18 @@ type attributeIndexValueIdentity struct {
 	boolValue   bool
 }
 
-func attributeIndexUseDictionary(entries []attributeIndexEntry) bool {
-	if len(entries) <= 16 || entries[0].valueType == attributeIndexPresence {
-		return true
+const (
+	attributeIndexSkipMinEntries       = 64
+	attributeIndexSkipLargeMinEntries  = 4096
+	attributeIndexSkipRatioNumerator   = 19 // >= 95% distinct at >= 64 entries
+	attributeIndexSkipRatioDenominator = 20
+	attributeIndexSkipLargeNumerator   = 9 // >= 90% distinct at >= 4096 entries
+	attributeIndexSkipLargeDenominator = 10
+)
+
+func attributeIndexAnalyzeRun(entries []attributeIndexEntry) (useDictionary, skip bool) {
+	if len(entries) <= 16 || entries[0].valueType == attributeIndexPresence || entries[0].valueType == attributeIndexBool {
+		return true, false
 	}
 	values := make(map[attributeIndexValueIdentity]struct{}, len(entries))
 	for i := range entries {
@@ -267,7 +302,13 @@ func attributeIndexUseDictionary(entries []attributeIndexEntry) bool {
 		identity := attributeIndexValueIdentity{stringValue: entry.stringValue, intValue: entry.intValue, doubleBits: math.Float64bits(entry.doubleValue), boolValue: entry.boolValue}
 		values[identity] = struct{}{}
 	}
-	return len(values) < len(entries)
+	n := len(entries)
+	distinct := len(values)
+	if (n >= attributeIndexSkipLargeMinEntries && distinct*attributeIndexSkipLargeDenominator >= n*attributeIndexSkipLargeNumerator) ||
+		(n >= attributeIndexSkipMinEntries && distinct*attributeIndexSkipRatioDenominator >= n*attributeIndexSkipRatioNumerator) {
+		return false, true
+	}
+	return distinct < n, false
 }
 
 func finalizeAttributeIndexKeys(directory *attributeIndexDirectory) {

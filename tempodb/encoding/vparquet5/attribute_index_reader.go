@@ -165,11 +165,16 @@ func (i *attributeIndexReader) validate(meta *backend.BlockMeta) error {
 		if remainingLength != 0 {
 			return errors.New("attribute index run sections do not cover its body")
 		}
-		if run.ValueType == attributeIndexPresence {
+		switch {
+		case run.Skipped:
+			if run.Dictionary || run.Length != 0 || run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {
+				return errors.New("attribute index skipped run has a value payload")
+			}
+		case run.ValueType == attributeIndexPresence:
 			if run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {
 				return errors.New("attribute index presence run has a value payload")
 			}
-		} else {
+		default:
 			if run.ValuesLength == 0 || run.ValuesRawLength == 0 {
 				return errors.New("attribute index typed run has no values")
 			}
@@ -211,6 +216,7 @@ type AttributeIndexInspection struct {
 	Entries            uint64                              `json:"entries"`
 	RunBytes           uint64                              `json:"runBytes"`
 	Runs               uint64                              `json:"runs"`
+	SkippedRuns        uint64                              `json:"skippedRuns"`
 	Flushes            uint64                              `json:"flushes"`
 	RowGroups          uint64                              `json:"rowGroups"`
 	Keys               uint64                              `json:"keys"`
@@ -224,6 +230,7 @@ type AttributeIndexInspection struct {
 type AttributeIndexScopeStats struct {
 	Entries         uint64 `json:"entries"`
 	Runs            uint64 `json:"runs"`
+	SkippedRuns     uint64 `json:"skippedRuns"`
 	RunBytes        uint64 `json:"runBytes"`
 	DictionaryBytes uint64 `json:"dictionaryBytes"`
 	ValuesBytes     uint64 `json:"valuesBytes"`
@@ -255,6 +262,10 @@ func InspectAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.
 		stats := inspection.Scopes[run.Scope.String()]
 		stats.Entries += run.EntryCount
 		stats.Runs++
+		if run.Skipped {
+			inspection.SkippedRuns++
+			stats.SkippedRuns++
+		}
 		stats.RunBytes += run.Length
 		stats.DictionaryBytes += run.DictionaryLength
 		stats.ValuesBytes += run.ValuesLength

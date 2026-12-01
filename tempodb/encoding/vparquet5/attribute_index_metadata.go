@@ -2,11 +2,14 @@ package vparquet5
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
+
+var errAttributeIndexRunSkipped = errors.New("attribute index run skipped due to high cardinality")
 
 func (b *backendBlock) getAttributeIndex(ctx context.Context, opts common.SearchOptions) (*attributeIndexReader, error) {
 	b.attributeIndexMu.Lock()
@@ -100,6 +103,14 @@ func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.
 		return false, err
 	}
 
+	type matchedRun struct {
+		run    *attributeIndexRun
+		inside bool
+		start  uint64
+		end    uint64
+	}
+	var matched []matchedRun
+
 	for position := range i.directory.Flushes {
 		flush := &i.directory.Flushes[position]
 		if !job.overlaps(flush) {
@@ -126,21 +137,28 @@ func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.
 			if start == end {
 				continue
 			}
-			emit := func(entry attributeIndexEntry) bool {
-				return callback(attributeIndexStatic(entry))
+			if run.Skipped {
+				return false, errAttributeIndexRunSkipped
 			}
-			var stop bool
-			if inside && run.Dictionary {
-				stop, err = i.streamRunDictionary(ctx, run, emit)
-			} else {
-				stop, err = i.streamRun(ctx, run, start, end, emit)
-			}
-			if err != nil {
-				return false, fmt.Errorf("reading values for attribute %q: %w", tag.Name, err)
-			}
-			if stop {
-				return true, nil
-			}
+			matched = append(matched, matchedRun{run: run, inside: inside, start: start, end: end})
+		}
+	}
+
+	emit := func(entry attributeIndexEntry) bool {
+		return callback(attributeIndexStatic(entry))
+	}
+	for _, m := range matched {
+		var stop bool
+		if m.inside && m.run.Dictionary {
+			stop, err = i.streamRunDictionary(ctx, m.run, emit)
+		} else {
+			stop, err = i.streamRun(ctx, m.run, m.start, m.end, emit)
+		}
+		if err != nil {
+			return false, fmt.Errorf("reading values for attribute %q: %w", tag.Name, err)
+		}
+		if stop {
+			return true, nil
 		}
 	}
 	return false, nil
