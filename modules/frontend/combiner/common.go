@@ -337,9 +337,8 @@ func retryAfterHeader(retryAfter string) http.Header {
 	return h
 }
 
-// resourceExhaustedError returns the gRPC error of a 429 response. If retryAfter is a number of seconds, the
-// error carries it as RetryInfo, so gRPC clients learn when to retry. That error is built with the grpc status
-// package, because the details of gogo status are gogo messages. gogo status reads it nonetheless.
+// resourceExhaustedError returns the gRPC error of a 429 response. If retryAfter represents a number, it is
+// added as a RetryInfo detail, so gRPC clients know when to retry.
 func resourceExhaustedError(msg, retryAfter string) error {
 	secs, err := strconv.Atoi(retryAfter)
 	if err != nil || secs < 0 {
