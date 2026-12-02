@@ -22,13 +22,23 @@ Some of the operator features are:
 - **Jaeger UI** - Traces can be visualized in Jaeger UI and exposed via Ingress or OpenShift Route
 - **Observability** - The operator and `TempoStack` operands expose telemetry (metrics, traces) and integrate with Prometheus `ServiceMonitor` and `PrometheusRule`
 
-The source of the Tempo Operator can be found at [grafana/tempo-operator](https://github.com/grafana/tempo-operator).
+The source of the Tempo Operator can be found at [grafana-community/tempo-operator](https://github.com/grafana-community/tempo-operator).
+
+The Tempo Operator is community maintained and is not an officially supported Grafana Labs product.
+
+{{< admonition type="note" >}}
+The Tempo Operator moved from `grafana/tempo-operator` to `grafana-community/tempo-operator` on December 1, 2026.
+GitHub redirects the old repository URL, so existing links and install commands keep working.
+If you use the old image path `ghcr.io/grafana/tempo-operator`, it stops receiving new releases, check the [repository](https://github.com/grafana-community/tempo-operator) for the new image path.
+
+For more details about move, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
+{{< /admonition >}}
 
 ## Installation
 
 The operator can be installed from:
 
-- [Kubernetes manifest](https://github.com/grafana/tempo-operator/releases/latest/download/tempo-operator.yaml) file on a Kubernetes cluster
+- [Kubernetes manifest](https://github.com/grafana-community/tempo-operator/releases/latest/download/tempo-operator.yaml) file on a Kubernetes cluster
 - [operatorhub.io](https://operatorhub.io/operator/tempo-operator) on a Kubernetes cluster
 - OperatorHub on an OpenShift cluster
 
@@ -36,11 +46,11 @@ The operator can be installed from:
 
 ### Tempo
 
-The supported Tempo version by the operator can be found in the [changelog](https://github.com/grafana/tempo-operator/blob/main/CHANGELOG.md) or on the [release page](https://github.com/grafana/tempo-operator/releases).
+The supported Tempo version by the operator can be found in the [changelog](https://github.com/grafana-community/tempo-operator/blob/main/CHANGELOG.md) or on the [release page](https://github.com/grafana-community/tempo-operator/releases).
 
 ### Kubernetes
 
-The supported Kubernetes versions can be found in the [changelog](https://github.com/grafana/tempo-operator/blob/main/CHANGELOG.md) or on the [release page](https://github.com/grafana/tempo-operator/releases).
+The supported Kubernetes versions can be found in the [changelog](https://github.com/grafana-community/tempo-operator/blob/main/CHANGELOG.md) or on the [release page](https://github.com/grafana-community/tempo-operator/releases).
 
 ### cert-manager
 
