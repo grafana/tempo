@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -276,155 +277,176 @@ func TestDictPushdownLongSeek(t *testing.T) {
 
 func strPtr(s string) *string { return &s }
 
-type benchNestedTrace struct {
-	Spans []benchNestedSpan
+func TestFindNthByte(t *testing.T) {
+	naive := func(data []byte, val byte, nth int) int {
+		if nth < 0 {
+			return len(data)
+		}
+		for i, b := range data {
+			if b == val {
+				if nth == 0 {
+					return i
+				}
+				nth--
+			}
+		}
+		return len(data)
+	}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	for _, n := range []int{0, 1, 15, 32, 255, 256, 257, 1000} {
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(rng.IntN(6))
+		}
+		for val := range byte(6) {
+			c := countByte(data, val)
+			for _, nth := range []int{-1, 0, 1, 7, 8, 9, c / 2, c - 1, c, c + 10} {
+				require.Equal(t, naive(data, val, nth), findNthByte(data, val, nth),
+					"len=%d val=%d nth=%d", n, val, nth)
+			}
+		}
+	}
 }
 
-type benchNestedSpan struct {
-	Attrs []benchNestedAttr
+func TestAdvanceRowNumberBulkMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 99))
+	for maxRep := 1; maxRep <= 4; maxRep++ {
+		for maxDef := maxRep; maxDef <= maxRep+1; maxDef++ {
+			t.Run(fmt.Sprintf("maxRep=%d/maxDef=%d", maxRep, maxDef), func(t *testing.T) {
+				const totalSlots = 400
+				rep := make([]byte, totalSlots)
+				def := make([]byte, totalSlots)
+				for i := range totalSlots {
+					r := 0
+					if i > 0 {
+						r = rng.IntN(maxRep + 1)
+					}
+					rep[i] = byte(r)
+					def[i] = byte(r + rng.IntN(maxDef-r+1))
+				}
+
+				scalarRN, bulkRN := EmptyRowNumber(), EmptyRowNumber()
+				for pos := 0; pos < totalSlots; {
+					end := min(pos+1+rng.IntN(65), totalSlots)
+					for i := pos; i < end; i++ {
+						scalarRN.Next(int(rep[i]), int(def[i]), maxDef)
+					}
+					advanceRowNumberBulk(&bulkRN, rep[pos:end], def[pos:end], maxDef, maxDef)
+					require.Equal(t, scalarRN, bulkRN, "pos=%d end=%d", pos, end)
+					pos = end
+				}
+			})
+		}
+	}
 }
 
-type benchNestedAttr struct {
-	Key string `parquet:",dict"`
+func writeBenchFile[T any](b *testing.B, rows []T) *parquet.File {
+	b.Helper()
+	buf := new(bytes.Buffer)
+	w := parquet.NewGenericWriter[T](buf, parquet.PageBufferSize(1<<20))
+	_, err := w.Write(rows)
+	require.NoError(b, err)
+	require.NoError(b, w.Close())
+	f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	require.NoError(b, err)
+	return f
 }
 
 func BenchmarkDictPushdown(b *testing.B) {
-	const numRows = 100_000
-
-	// Build flat file: 100 distinct values for Req (1% each) and 20% nulls for Opt;
-	// plus a skewed column with 99% "common" and 1% "rare" for != testing.
-	type flatBenchRow struct {
-		Req100  string  `parquet:",dict"`
-		Req1000 string  `parquet:",dict"`
-		Skewed  string  `parquet:",dict"`
-		Opt100  *string `parquet:",dict,optional"`
-	}
-	vals100 := make([]string, 100)
-	for i := range vals100 {
-		vals100[i] = fmt.Sprintf("val-%03d", i)
-	}
-	vals1000 := make([]string, 1000)
-	for i := range vals1000 {
-		vals1000[i] = fmt.Sprintf("val-%04d", i)
+	vals := make([]string, 100)
+	for i := range vals {
+		vals[i] = fmt.Sprintf("val-%03d", i)
 	}
 
-	flatRows := make([]flatBenchRow, numRows)
+	type flatRow struct {
+		Req string  `parquet:",dict"`
+		Opt *string `parquet:",dict,optional"`
+	}
+	flatRows := make([]flatRow, 100_000)
 	for i := range flatRows {
-		skewed := "common"
-		if i%100 == 42 {
-			skewed = "rare"
-		}
-		var opt *string
+		flatRows[i].Req = vals[i%100]
 		if i%5 != 0 {
-			opt = &vals100[i%100]
-		}
-		flatRows[i] = flatBenchRow{
-			Req100:  vals100[i%100],
-			Req1000: vals1000[i%1000],
-			Skewed:  skewed,
-			Opt100:  opt,
+			flatRows[i].Opt = &vals[i%100]
 		}
 	}
-	flatBuf := new(bytes.Buffer)
-	fw := parquet.NewGenericWriter[flatBenchRow](flatBuf, parquet.PageBufferSize(1<<20))
-	_, err := fw.Write(flatRows)
-	require.NoError(b, err)
-	require.NoError(b, fw.Close())
-	flatFile, err := parquet.OpenFile(bytes.NewReader(flatBuf.Bytes()), int64(flatBuf.Len()))
-	require.NoError(b, err)
+	flatFile := writeBenchFile(b, flatRows)
 
-	// Build nested repeated file resembling vParquet5 rs.ss.Spans.Attrs.Key:
-	// 5,000 traces * 4 spans * 5 attrs = ~100k slots, with empty lists (nulls at intermediate levels).
-	nestedRows := make([]benchNestedTrace, 5_000)
+	type nestedAttr struct {
+		Key string `parquet:",dict"`
+	}
+	type nestedSpan struct {
+		Attrs []nestedAttr
+	}
+	type nestedTrace struct {
+		Spans []nestedSpan
+	}
+	nestedRows := make([]nestedTrace, 5_000)
 	seq := 0
 	for t := range nestedRows {
 		if t%10 == 0 {
-			continue // empty spans list
+			continue
 		}
-		spans := make([]benchNestedSpan, 4)
+		spans := make([]nestedSpan, 4)
 		for s := range spans {
 			if (t+s)%7 == 0 {
-				continue // empty attrs list
+				continue
 			}
-			attrs := make([]benchNestedAttr, 5)
+			attrs := make([]nestedAttr, 5)
 			for a := range attrs {
-				attrs[a] = benchNestedAttr{Key: vals100[seq%100]}
+				attrs[a] = nestedAttr{Key: vals[seq%100]}
 				seq++
 			}
-			spans[s] = benchNestedSpan{Attrs: attrs}
+			spans[s] = nestedSpan{Attrs: attrs}
 		}
-		nestedRows[t] = benchNestedTrace{Spans: spans}
+		nestedRows[t] = nestedTrace{Spans: spans}
 	}
-	nestedBuf := new(bytes.Buffer)
-	nw := parquet.NewGenericWriter[benchNestedTrace](nestedBuf, parquet.PageBufferSize(1<<20))
-	_, err = nw.Write(nestedRows)
-	require.NoError(b, err)
-	require.NoError(b, nw.Close())
-	nestedFile, err := parquet.OpenFile(bytes.NewReader(nestedBuf.Bytes()), int64(nestedBuf.Len()))
-	require.NoError(b, err)
+	nestedFile := writeBenchFile(b, nestedRows)
 
-	runScan := func(b *testing.B, f *parquet.File, col, maxDef int, pred Predicate) {
+	runScan := func(b *testing.B, f *parquet.File, col, maxDef int, pred Predicate, seekStride int32) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
 			it := NewSyncIterator(context.Background(), f.RowGroups(), col,
 				SyncIteratorOptMaxDefinitionLevel(maxDef),
 				SyncIteratorOptPredicate(pred))
+			to := EmptyRowNumber()
+			to[0] = 0
 			for {
-				res, err := it.Next()
+				var (
+					res *IteratorResult
+					err error
+				)
+				if seekStride > 0 {
+					res, err = it.SeekTo(to, 0)
+				} else {
+					res, err = it.Next()
+				}
 				if err != nil {
 					b.Fatal(err)
 				}
 				if res == nil {
 					break
 				}
+				to[0] = res.RowNumber[0] + seekStride
 			}
 			it.Close()
 		}
 	}
 
 	b.Run("flat_req/eq_1pct", func(b *testing.B) {
-		runScan(b, flatFile, 0, 0, NewStringEqualPredicate("val-042"))
-	})
-	b.Run("flat_req/eq_0.1pct", func(b *testing.B) {
-		runScan(b, flatFile, 1, 0, NewStringEqualPredicate("val-0042"))
-	})
-	b.Run("flat_req/in3_3pct", func(b *testing.B) {
-		runScan(b, flatFile, 0, 0, NewStringInPredicate([]string{"val-010", "val-042", "val-099"}))
-	})
-	b.Run("flat_req/neq_1pct", func(b *testing.B) {
-		runScan(b, flatFile, 2, 0, NewStringNotEqualPredicate("common"))
+		runScan(b, flatFile, 0, 0, NewStringEqualPredicate("val-042"), 0)
 	})
 	b.Run("opt_nulls/eq_1pct", func(b *testing.B) {
-		runScan(b, flatFile, 3, 1, NewStringEqualPredicate("val-042"))
+		runScan(b, flatFile, 1, 1, NewStringEqualPredicate("val-042"), 0)
 	})
 	b.Run("nested/eq_1pct", func(b *testing.B) {
-		runScan(b, nestedFile, 0, 2, NewStringEqualPredicate("val-042"))
+		runScan(b, nestedFile, 0, 2, NewStringEqualPredicate("val-042"), 0)
 	})
 	b.Run("nested/in3_3pct", func(b *testing.B) {
-		runScan(b, nestedFile, 0, 2, NewStringInPredicate([]string{"val-010", "val-042", "val-099"}))
+		runScan(b, nestedFile, 0, 2, NewStringInPredicate([]string{"val-010", "val-042", "val-099"}), 0)
 	})
 	b.Run("nested/seek_stride50", func(b *testing.B) {
-		pred := NewStringEqualPredicate("val-042")
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			it := NewSyncIterator(context.Background(), nestedFile.RowGroups(), 0,
-				SyncIteratorOptMaxDefinitionLevel(2),
-				SyncIteratorOptPredicate(pred))
-			to := EmptyRowNumber()
-			to[0] = 0
-			for {
-				res, err := it.SeekTo(to, 0)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if res == nil {
-					break
-				}
-				to[0] = res.RowNumber[0] + 50
-			}
-			it.Close()
-		}
+		runScan(b, nestedFile, 0, 2, NewStringEqualPredicate("val-042"), 50)
 	})
 }
