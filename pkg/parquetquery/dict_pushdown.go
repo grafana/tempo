@@ -427,7 +427,7 @@ func advanceRowNumberBulk(curr *RowNumber, repLevels, defLevels []byte, colMaxDe
 		}
 		if p >= 0 {
 			base := int32(0)
-			if defLevels != nil && l > int(defLevels[p]) {
+			if p < len(defLevels) && l > int(defLevels[p]) {
 				base = -1
 			}
 			curr[l] = base + int32(countByte(repLevels[p+1:], byte(l)))
