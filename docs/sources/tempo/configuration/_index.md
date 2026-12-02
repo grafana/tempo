@@ -2642,6 +2642,23 @@ overrides:
       # is used.
       [span_pruning_enabled: <bool>]
 
+      # EXPERIMENTAL
+      # Per-tenant query budget: limits how many bytes the queries of a tenant may read, per
+      # query-frontend. Queries spend the budget with the bytes they are estimated to read, corrected
+      # with the bytes they actually read. While a tenant has overspent its budget, its queries are
+      # rejected with HTTP 429 and a Retry-After header.
+      query_budget:
+        # "" (disabled), "dry_run" or "enabled". dry_run tracks the budget and counts the queries that
+        # would be rejected, but rejects none.
+        [mode: <string> | default = ""]
+
+        # Bytes per second added to the budget, per query-frontend. 0 means no limit, but with dry_run
+        # or enabled the bytes are still counted.
+        [rate: <int> | default = 0]
+
+        # Maximum budget a tenant can save up, per query-frontend. Must be at least rate.
+        [burst: <int> | default = 0]
+
     # Compaction related overrides
     compaction:
       # Per-user block retention. If this value is set to 0 (default),

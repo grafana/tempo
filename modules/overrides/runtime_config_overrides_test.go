@@ -961,6 +961,89 @@ func TestScannedBytesLimitOverrides(t *testing.T) {
 	}
 }
 
+func TestQueryBudgetLimitMetrics(t *testing.T) {
+	budget := func(mode string, rate, burst uint64) *Overrides {
+		return &Overrides{Read: ReadOverrides{QueryBudget: QueryBudgetOverrides{Mode: mode, Rate: rate, Burst: burst}}}
+	}
+
+	tests := []struct {
+		name     string
+		defaults *Overrides
+		tenants  map[string]*Overrides
+
+		expectedDefaults  map[string]float64 // by limit_name
+		expectedOverrides map[string]float64 // by user and limit_name
+	}{
+		{
+			name:     "no mode",
+			defaults: budget("", 10, 20),
+			tenants:  map[string]*Overrides{"user1": budget("", 10, 20)},
+		},
+		{
+			name:              "rate 0 is reported",
+			defaults:          budget("dry_run", 0, 0),
+			tenants:           map[string]*Overrides{"user1": budget("dry_run", 0, 0)},
+			expectedDefaults:  map[string]float64{MetricQueryBudgetRate: 0, MetricQueryBudgetBurst: 0},
+			expectedOverrides: map[string]float64{"user1/" + MetricQueryBudgetRate: 0, "user1/" + MetricQueryBudgetBurst: 0},
+		},
+		{
+			name:     "only tenants with a mode",
+			defaults: budget("enabled", 10, 20),
+			tenants: map[string]*Overrides{
+				"user1": budget("enabled", 100, 200),
+				"user2": budget("", 100, 200),
+			},
+			expectedDefaults:  map[string]float64{MetricQueryBudgetRate: 10, MetricQueryBudgetBurst: 20},
+			expectedOverrides: map[string]float64{"user1/" + MetricQueryBudgetRate: 100, "user1/" + MetricQueryBudgetBurst: 200},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Defaults: *tt.defaults}
+			require.Equal(t, tt.expectedDefaults, queryBudgetLimits(t, &cfg))
+
+			overrides, cleanup := createAndInitializeRuntimeOverridesManager(t, *tt.defaults, toYamlBytes(t, &perTenantOverrides{TenantLimits: tt.tenants}))
+			defer cleanup()
+			require.Equal(t, tt.expectedOverrides, queryBudgetLimits(t, overrides))
+		})
+	}
+}
+
+// queryBudgetLimits returns the query budget limits c reports, by limit_name, prefixed with the user and a slash if
+// the limit is per user.
+func queryBudgetLimits(t *testing.T, c prometheus.Collector) map[string]float64 {
+	t.Helper()
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(c))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	var limits map[string]float64
+	for _, family := range families {
+		for _, m := range family.GetMetric() {
+			var name, user string
+			for _, l := range m.GetLabel() {
+				switch l.GetName() {
+				case "limit_name":
+					name = l.GetValue()
+				case "user":
+					user = l.GetValue() + "/"
+				}
+			}
+			if name != MetricQueryBudgetRate && name != MetricQueryBudgetBurst {
+				continue
+			}
+			if limits == nil {
+				limits = map[string]float64{}
+			}
+			limits[user+name] = m.GetGauge().GetValue()
+		}
+	}
+	return limits
+}
+
 func createAndInitializeRuntimeOverridesManager(t *testing.T, defaultLimits Overrides, perTenantOverrides []byte) (Service, func()) {
 	cfg := Config{
 		Defaults: defaultLimits,
