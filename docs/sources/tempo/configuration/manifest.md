@@ -461,6 +461,7 @@ metrics_generator:
         service_graphs:
             wait: 10s
             max_items: 10000
+            max_spans: 100000
             workers: 10
             histogram_buckets:
                 - 0.1
@@ -473,6 +474,9 @@ metrics_generator:
                 - 12.8
             dimensions: []
             enable_client_server_prefix: false
+            enable_service_graph_edge_storage: false
+            bypass_services: []
+            bypass_service_regex: []
             enable_messaging_system_latency_histogram: false
             peer_attributes:
                 - peer.service
@@ -944,6 +948,7 @@ overrides:
                 hedge_requests_up_to: 2
                 list_blocks_concurrency: 1
         api:
+            enable_service_graph_bypass: false
             check_for_conflicting_runtime_overrides: false
     enable_legacy_overrides: false
 memberlist:
