@@ -1,7 +1,8 @@
 # Runs the unit tests for the separate `tools` Go module (tools/go.mod), which
-# the main CI unit-tests job does not cover. Runs on every PR (no path filter)
-# so it can be a required status check without blocking PRs that don't touch
-# the tools module.
+# the main CI unit-tests job does not cover. The code-owner sweep now lives in
+# that module (tools/assign-codeowner), so its tests run here too. Runs on every
+# PR (no path filter) so it can be a required status check without blocking PRs
+# that don't touch the module.
 name: Tools Unit Tests
 
 on:
@@ -21,7 +22,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: 'tools/go.mod'
 

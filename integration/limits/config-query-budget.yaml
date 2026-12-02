@@ -1,0 +1,9 @@
+overrides:
+  defaults:
+    read:
+      # every live-store job costs 256 KiB, so the first search puts the tenant in debt, which is capped at
+      # burst and takes burst/rate = 100 seconds to pay back
+      query_budget:
+        mode: enabled
+        rate: 1000
+        burst: 100000

@@ -473,11 +473,17 @@ ingest:
         [write_timeout: <duration> | default = 10s]
 
         # The highest ApiVersions request version the Kafka client sends, up to the
-        # highest version the client supports (4 with the current Kafka client).
+        # highest version the client supports (5 with the current Kafka client).
         # The default of 4 keeps the client compatible with backends that close the
         # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
         # client sends the highest version it supports.
         [api_versions_max_version: <int> | default = 4]
+
+        # The largest size, in bytes, that one fetched Kafka batch may decompress to.
+        # A bigger batch stops the client from reading its partition. The default of
+        # 2147483647 (2 GiB minus 1 byte) is the highest value allowed. 0 uses the Kafka
+        # client default of 1073741824 (1 GiB).
+        [max_decompress_batch_bytes: <int> | default = 2147483647]
 
         # The SASL mechanism used to authenticate to Kafka. Supported values:
         # PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, AWS_MSK_IAM.
@@ -1289,6 +1295,23 @@ query_frontend:
         [enabled: <bool> | default = false]
         [max_queries_per_tenant: <int> | default = 100]
         [max_query_text_bytes: <int> | default = 4096]
+
+    # Estimates how many bytes each querier job reads when the job is created. The estimates are only reported
+    # in metrics, they don't limit or change how queries run.
+    job_cost:
+        # Calibrate the estimates for jobs that read blocks with the bytes the jobs actually read.
+        calibration:
+            # If disabled, the estimates use predefined constant values.
+            [enabled: <bool> | default = true]
+
+            # Limits of the share of the bytes of a block that search, metadata and metrics jobs are estimated
+            # to read. Must satisfy 0 < min_factor <= max_factor <= 1. Raise max_factor for small blocks.
+            [min_factor: <float> | default = 0.001]
+            [max_factor: <float> | default = 0.1]
+
+        # Fixed estimate in bytes for jobs that read recent data from the live stores.
+        # Set to 0 to not estimate these jobs.
+        [live_store_cost: <int> | default = 262144]
 
 ```
 
@@ -2618,6 +2641,23 @@ overrides:
       # that don't set their own span_pruning param. When not set, the cluster-wide config value
       # is used.
       [span_pruning_enabled: <bool>]
+
+      # EXPERIMENTAL
+      # Per-tenant query budget: limits how many bytes the queries of a tenant may read, per
+      # query-frontend. Queries spend the budget with the bytes they are estimated to read, corrected
+      # with the bytes they actually read. While a tenant has overspent its budget, its queries are
+      # rejected with HTTP 429 and a Retry-After header.
+      query_budget:
+        # "" (disabled), "dry_run" or "enabled". dry_run tracks the budget and counts the queries that
+        # would be rejected, but rejects none.
+        [mode: <string> | default = ""]
+
+        # Bytes per second added to the budget, per query-frontend. 0 means no limit, but with dry_run
+        # or enabled the bytes are still counted.
+        [rate: <int> | default = 0]
+
+        # Maximum budget a tenant can save up, per query-frontend. Must be at least rate.
+        [burst: <int> | default = 0]
 
     # Compaction related overrides
     compaction:
