@@ -1,0 +1,8 @@
+change_type: enhancement
+component: storage
+note: Add `storage.trace.search.disable_optimistic_read` to stop vParquet5 reading the last `read_buffer_size_bytes` of a block when opening it.
+issues: []
+subtext: |
+  By default the whole buffer is read, hoping it contains the footer. With the option set, only the footer is read, sized from the block meta when it records the footer size.
+  This changes how blocks are queried only. Blocks already written are unaffected.
+user: zalegrala
