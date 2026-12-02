@@ -375,3 +375,22 @@ func TestConfig_ValidateServiceGraphsMaxItems(t *testing.T) {
 func boolPtr(b bool) *bool {
 	return &b
 }
+
+// A tenant's relaxed-span budget must override the generator fallback without
+// changing its strict edge budget or mutating the shared configuration.
+func TestServiceGraphMaxSpansOverride(t *testing.T) {
+	cfg := ProcessorConfig{}
+	cfg.RegisterFlagsAndApplyDefaults("", nil)
+	require.Equal(t, 100_000, cfg.ServiceGraphs.MaxSpans)
+	for _, limit := range []*int{nil, new(250_000), new(0)} {
+		copied, err := cfg.copyWithOverrides(&mockOverrides{serviceGraphsMaxSpans: limit}, "tenant")
+		require.NoError(t, err)
+		want := cfg.ServiceGraphs.MaxSpans
+		if limit != nil {
+			want = *limit
+		}
+		require.Equal(t, want, copied.ServiceGraphs.MaxSpans)
+		require.Equal(t, cfg.ServiceGraphs.MaxItems, copied.ServiceGraphs.MaxItems)
+		require.Equal(t, 100_000, cfg.ServiceGraphs.MaxSpans)
+	}
+}

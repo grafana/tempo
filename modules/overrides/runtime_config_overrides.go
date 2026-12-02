@@ -656,6 +656,15 @@ func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsMa
 	return 0, false
 }
 
+// MetricsGeneratorProcessorServiceGraphsMaxSpans is the maximum number of cached spans in all-span matching for the service graphs processor
+func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsMaxSpans(userID string) (int, bool) {
+	maxSpans := o.getOverridesForUser(userID).MetricsGenerator.Processor.ServiceGraphs.MaxSpans
+	if maxSpans != nil {
+		return *maxSpans, true
+	}
+	return 0, false
+}
+
 // MetricsGeneratorProcessorServiceGraphsHistogramBuckets controls the histogram buckets to be used
 // by the service graphs processor.
 func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsHistogramBuckets(userID string) []float64 {

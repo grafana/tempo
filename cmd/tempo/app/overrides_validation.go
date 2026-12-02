@@ -64,6 +64,12 @@ func (r *runtimeConfigValidator) Validate(config *overrides.Overrides) (warnings
 		}
 	}
 
+	if maxSpans := config.MetricsGenerator.Processor.ServiceGraphs.MaxSpans; maxSpans != nil {
+		if err := validation.ValidateServiceGraphsMaxSpans(*maxSpans); err != nil {
+			return warnings, err
+		}
+	}
+
 	serviceGraphs := config.MetricsGenerator.Processor.ServiceGraphs
 	if err := validateServiceGraphEdgeStorageVersion(serviceGraphs.EnableServiceGraphEdgeStorage, r.cfg); err != nil {
 		return warnings, err

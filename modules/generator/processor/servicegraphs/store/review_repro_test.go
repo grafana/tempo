@@ -223,3 +223,28 @@ func TestSpanStoreDatabaseDecisionSurvivesChildExpiry(t *testing.T) {
 	require.Equal(t, 1, completed)
 	require.Zero(t, expired)
 }
+
+// Reducing a live cache's budget must preserve accepted windows. Occupancy can
+// exceed the new limit temporarily; only expiry, not a reload, releases spans.
+func TestSpanStoreReconfigureLowerBudget(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := NewSpanStore(time.Hour, 3, func(*Edge) {}, func(*Edge) {}, nil)
+	s.now = func() time.Time { return now }
+	add := func(id byte) error {
+		return s.AddSpan(reviewID(16, 1), reviewID(8, id), nil, tracev1.Span_SPAN_KIND_INTERNAL, false, func(e *Edge, _ map[string]string) { e.ClientService = "A" })
+	}
+	for id := byte(1); id <= 3; id++ {
+		require.NoError(t, add(id))
+	}
+	s.Reconfigure(time.Minute, 1, func(*Edge) {}, func(*Edge) {}, nil)
+	require.NoError(t, add(1), "duplicates remain admissible")
+	require.ErrorIs(t, add(4), ErrTooManyItems)
+	s.Expire(now.Add(2 * time.Minute))
+	require.Len(t, s.spans, 3, "accepted windows retain their original deadlines")
+	s.Expire(now.Add(time.Hour))
+	require.Empty(t, s.spans)
+	require.NoError(t, add(4))
+	require.ErrorIs(t, add(5), ErrTooManyItems)
+	s.Expire(now.Add(time.Minute))
+	require.Empty(t, s.spans, "new spans use the new wait")
+}

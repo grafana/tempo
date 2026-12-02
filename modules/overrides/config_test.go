@@ -432,6 +432,7 @@ func generateTestLegacyOverrides() LegacyOverrides {
 		MetricsGeneratorProcessorServiceGraphsBypassServices:                        []string{"gateway"},
 		MetricsGeneratorProcessorServiceGraphsBypassServiceRegex:                    []string{`^proxy-.*$`},
 		MetricsGeneratorProcessorServiceGraphsMaxItems:                              new(256),
+		MetricsGeneratorProcessorServiceGraphsMaxSpans:                              new(256),
 		MetricsGeneratorProcessorServiceGraphsHistogramBuckets:                      []float64{1.0, 2.0, 5.0},
 		MetricsGeneratorProcessorServiceGraphsDimensions:                            []string{"dimension-1", "dimension-2"},
 		MetricsGeneratorProcessorServiceGraphsPeerAttributes:                        []string{"attribute-1", "attribute-2"},

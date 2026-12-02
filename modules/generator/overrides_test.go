@@ -20,6 +20,7 @@ type mockOverrides struct {
 	nativeHistogramMinResetDuration                    time.Duration
 	serviceGraphsHistogramBuckets                      []float64
 	serviceGraphsMaxItems                              *int
+	serviceGraphsMaxSpans                              *int
 	serviceGraphsDimensions                            []string
 	serviceGraphsPeerAttributes                        []string
 	serviceGraphsFilterPolicies                        []filterconfig.FilterPolicy
@@ -100,6 +101,13 @@ func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsHistogramBuckets(s
 func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsMaxItems(string) (int, bool) {
 	if m.serviceGraphsMaxItems != nil {
 		return *m.serviceGraphsMaxItems, true
+	}
+	return 0, false
+}
+
+func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsMaxSpans(string) (int, bool) {
+	if m.serviceGraphsMaxSpans != nil {
+		return *m.serviceGraphsMaxSpans, true
 	}
 	return 0, false
 }

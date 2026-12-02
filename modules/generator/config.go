@@ -200,6 +200,9 @@ func (cfg *ProcessorConfig) copyWithOverrides(o metricsGeneratorOverrides, userI
 	if maxItems, ok := o.MetricsGeneratorProcessorServiceGraphsMaxItems(userID); ok {
 		copyCfg.ServiceGraphs.MaxItems = maxItems
 	}
+	if maxSpans, ok := o.MetricsGeneratorProcessorServiceGraphsMaxSpans(userID); ok {
+		copyCfg.ServiceGraphs.MaxSpans = maxSpans
+	}
 	if buckets := o.MetricsGeneratorProcessorServiceGraphsHistogramBuckets(userID); buckets != nil {
 		copyCfg.ServiceGraphs.HistogramBuckets = buckets
 	}

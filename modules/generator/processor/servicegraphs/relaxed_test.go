@@ -3,7 +3,6 @@ package servicegraphs
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -170,28 +169,48 @@ func TestServiceGraphsPresentationConfigDoesNotEnableStorage(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
-// Stopping a processor must settle complete pending relationships before the
-// matching window closes, rather than losing them during configuration changes.
-func TestRelaxedServiceGraphsShutdownSettlesWindow(t *testing.T) {
-	cfg := Config{}
-	cfg.RegisterFlagsAndApplyDefaults("", nil)
-	cfg.EnableServiceGraphEdgeStorage = true
-	cfg.Workers = 0
-	cfg.Wait = time.Hour
-	metrics := registry.NewTestRegistry()
-	p, err := New(cfg, "shutdown-window", metrics, log.NewNopLogger(), prometheus.NewCounter(prometheus.CounterOpts{}), prometheus.NewCounter(prometheus.CounterOpts{}))
-	require.NoError(t, err)
-	shutdown := sync.OnceFunc(func() { p.Shutdown(context.Background()) })
-	t.Cleanup(shutdown)
-	batches := []*tracev1.ResourceSpans{
-		makeServiceGraphBatch("A", tracev1.Span_SPAN_KIND_CLIENT, []byte{1}, []byte{1}, nil),
-		makeServiceGraphBatch("B", tracev1.Span_SPAN_KIND_SERVER, []byte{1}, []byte{2}, []byte{1}),
+// A replacement must retain accepted spans until their original deadlines,
+// including counterparts arriving only after the configuration update.
+func TestRelaxedServiceGraphsReloadPreservesWindow(t *testing.T) {
+	for _, sharedID := range []bool{false, true} {
+		t.Run(fmt.Sprint("shared ID=", sharedID), func(t *testing.T) {
+			cfg := Config{}
+			cfg.RegisterFlagsAndApplyDefaults("", nil)
+			cfg.EnableServiceGraphEdgeStorage = true
+			cfg.Workers = 2
+			cfg.Wait = time.Hour
+			oldMetrics, newMetrics := registry.NewTestRegistry(), registry.NewTestRegistry()
+			p, err := New(cfg, "reload-window", oldMetrics, log.NewNopLogger(), prometheus.NewCounter(prometheus.CounterOpts{}), prometheus.NewCounter(prometheus.CounterOpts{}))
+			require.NoError(t, err)
+			t.Cleanup(func() { p.Shutdown(context.Background()) })
+			p.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: []*tracev1.ResourceSpans{
+				makeServiceGraphBatch("A", tracev1.Span_SPAN_KIND_CLIENT, []byte{1}, []byte{1}, nil, tempopb.MakeKeyValueStringPtr("peer.service", "unmatched-peer")),
+			}})
+			old := p.(*Processor)
+			// Shorter new waits must not prematurely settle spans accepted by old.
+			cfg.Wait = time.Minute
+			next, err := NewWithPrevious(cfg, "reload-window", newMetrics, log.NewNopLogger(), prometheus.NewCounter(prometheus.CounterOpts{}), prometheus.NewCounter(prometheus.CounterOpts{}), old)
+			require.NoError(t, err)
+			t.Cleanup(func() { next.Shutdown(context.Background()) })
+			require.Same(t, old.relaxedStore, next.(*Processor).relaxedStore)
+			require.Empty(t, oldMetrics.String())
+			next.(*Processor).relaxedStore.Expire(time.Now().Add(2 * time.Minute))
+			require.Empty(t, newMetrics.String(), "the accepted span retains its original wait")
+			childID := []byte{2}
+			if sharedID {
+				childID = []byte{1}
+			}
+			next.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: []*tracev1.ResourceSpans{
+				makeServiceGraphBatch("B", tracev1.Span_SPAN_KIND_SERVER, []byte{1}, childID, []byte{1}),
+			}})
+			next.(*Processor).relaxedStore.Expire(time.Now().Add(2 * time.Minute))
+			want := labels.FromMap(map[string]string{"client": "A", "server": "B"})
+			require.Equal(t, 1.0, newMetrics.Query(metricRequestTotal, want))
+			next.(*Processor).relaxedStore.Expire(time.Now().Add(2 * time.Hour))
+			next.Shutdown(context.Background())
+			require.Equal(t, 1.0, newMetrics.Query(metricRequestTotal, want), "later expiry must not count the carried-over relationship twice")
+			require.Zero(t, newMetrics.Query(metricRequestTotal, labels.FromMap(map[string]string{"client": "A", "server": "unmatched-peer", "connection_type": "virtual_node"})))
+			require.Empty(t, oldMetrics.String(), "callbacks belong to the replacement")
+		})
 	}
-	for i := 0; i < 2; i++ {
-		p.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: batches})
-	}
-	want := labels.FromMap(map[string]string{"client": "A", "server": "B"})
-	require.Zero(t, metrics.Query(metricRequestTotal, want))
-	shutdown()
-	require.Equal(t, 1.0, metrics.Query(metricRequestTotal, want))
 }

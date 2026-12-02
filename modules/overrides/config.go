@@ -115,6 +115,7 @@ type ServiceGraphsOverrides struct {
 	BypassServices                        []string                    `yaml:"bypass_services,omitempty" json:"bypass_services,omitempty"`
 	BypassServiceRegex                    []string                    `yaml:"bypass_service_regex,omitempty" json:"bypass_service_regex,omitempty"`
 	MaxItems                              *int                        `yaml:"max_items,omitempty" json:"max_items,omitempty"`
+	MaxSpans                              *int                        `yaml:"max_spans,omitempty" json:"max_spans,omitempty"`
 	HistogramBuckets                      []float64                   `yaml:"histogram_buckets,omitempty" json:"histogram_buckets,omitempty"`
 	Dimensions                            []string                    `yaml:"dimensions,omitempty" json:"dimensions,omitempty"`
 	PeerAttributes                        []string                    `yaml:"peer_attributes,omitempty" json:"peer_attributes,omitempty"`

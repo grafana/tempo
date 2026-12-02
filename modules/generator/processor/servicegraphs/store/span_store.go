@@ -1,7 +1,7 @@
 package store
 
 import (
-	"container/list"
+	"container/heap"
 	"maps"
 	"sync"
 	"time"
@@ -18,7 +18,7 @@ type SpanStore struct {
 	mu         sync.Mutex
 	spans      map[spanIdentity]*cachedSpan
 	traces     map[edgeKey]*spanWindow
-	order      list.List
+	order      spanExpiryQueue
 	ttl        time.Duration
 	now        func() time.Time
 	maxItems   int
@@ -49,11 +49,50 @@ type cachedSpan struct {
 	incomingDone      bool
 	expires           time.Time
 	window            *spanWindow
-	element           *list.Element
+	expiryIndex       int
+}
+
+// A reload can shorten the TTL for new arrivals without changing accepted
+// deadlines. Order by expiry rather than insertion so old windows cannot delay
+// newer, shorter windows. The heap also avoids a list allocation for each span.
+type spanExpiryQueue []*cachedSpan
+
+func (q spanExpiryQueue) Len() int           { return len(q) }
+func (q spanExpiryQueue) Less(i, j int) bool { return q[i].expires.Before(q[j].expires) }
+func (q spanExpiryQueue) Swap(i, j int) {
+	q[i], q[j] = q[j], q[i]
+	q[i].expiryIndex, q[j].expiryIndex = i, j
+}
+
+func (q *spanExpiryQueue) Push(value any) {
+	node := value.(*cachedSpan)
+	node.expiryIndex = len(*q)
+	*q = append(*q, node)
+}
+
+func (q *spanExpiryQueue) Pop() any {
+	old := *q
+	node := old[len(old)-1]
+	old[len(old)-1] = nil
+	*q = old[:len(old)-1]
+	node.expiryIndex = -1
+	return node
 }
 
 func NewSpanStore(ttl time.Duration, maxItems int, onComplete, onExpire Callback, onDropped func()) *SpanStore {
 	return &SpanStore{spans: make(map[spanIdentity]*cachedSpan), traces: make(map[edgeKey]*spanWindow), ttl: ttl, now: time.Now, maxItems: maxItems, onComplete: onComplete, onExpire: onExpire, onDropped: onDropped}
+}
+
+// Reconfigure attaches a stopped processor's cache to its replacement. Existing
+// spans retain their original deadlines and metadata; the new TTL applies only
+// to new spans. Lowering the limit never evicts accepted spans, but blocks new
+// admissions until occupancy falls below the limit. Callbacks are replaced under
+// the same lock as expiry, so the stopped processor is no longer referenced.
+func (s *SpanStore) Reconfigure(ttl time.Duration, maxItems int, onComplete, onExpire Callback, onDropped func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ttl, s.maxItems = ttl, maxItems
+	s.onComplete, s.onExpire, s.onDropped = onComplete, onExpire, onDropped
 }
 
 // AddSpan copies IDs and the metadata supplied by update. Filtered spans remain
@@ -85,7 +124,7 @@ func (s *SpanStore) AddSpan(traceID, spanID, parentSpanID []byte, kind tracev1.S
 		s.traces[windowKey] = window
 	}
 	node.window = window
-	node.element = s.order.PushBack(node)
+	heap.Push(&s.order, node)
 	window.nodes = append(window.nodes, node)
 	s.spans[key] = node
 	return nil
@@ -100,8 +139,8 @@ func (s *SpanStore) Expire(now time.Time) {
 }
 
 func (s *SpanStore) expire(now time.Time) {
-	for front := s.order.Front(); front != nil; front = s.order.Front() {
-		first := front.Value.(*cachedSpan)
+	for s.order.Len() > 0 {
+		first := s.order[0]
 		if now.Before(first.expires) {
 			return
 		}
@@ -113,7 +152,7 @@ func (s *SpanStore) expire(now time.Time) {
 			node.parentNode = nil
 			if !now.Before(node.expires) {
 				delete(s.spans, node.key)
-				s.order.Remove(node.element)
+				heap.Remove(&s.order, node.expiryIndex)
 			} else {
 				remaining = append(remaining, node)
 			}

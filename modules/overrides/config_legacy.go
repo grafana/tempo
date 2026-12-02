@@ -50,6 +50,7 @@ func (c *Overrides) toLegacy() LegacyOverrides {
 		MetricsGeneratorProcessorServiceGraphsBypassServices:                        c.MetricsGenerator.Processor.ServiceGraphs.BypassServices,
 		MetricsGeneratorProcessorServiceGraphsBypassServiceRegex:                    c.MetricsGenerator.Processor.ServiceGraphs.BypassServiceRegex,
 		MetricsGeneratorProcessorServiceGraphsMaxItems:                              c.MetricsGenerator.Processor.ServiceGraphs.MaxItems,
+		MetricsGeneratorProcessorServiceGraphsMaxSpans:                              c.MetricsGenerator.Processor.ServiceGraphs.MaxSpans,
 		MetricsGeneratorProcessorServiceGraphsHistogramBuckets:                      c.MetricsGenerator.Processor.ServiceGraphs.HistogramBuckets,
 		MetricsGeneratorProcessorServiceGraphsDimensions:                            c.MetricsGenerator.Processor.ServiceGraphs.Dimensions,
 		MetricsGeneratorProcessorServiceGraphsPeerAttributes:                        c.MetricsGenerator.Processor.ServiceGraphs.PeerAttributes,
@@ -154,6 +155,7 @@ type LegacyOverrides struct {
 	MetricsGeneratorProcessorServiceGraphsBypassServices                        []string                         `yaml:"metrics_generator_processor_service_graphs_bypass_services,omitempty" json:"metrics_generator_processor_service_graphs_bypass_services,omitempty"`
 	MetricsGeneratorProcessorServiceGraphsBypassServiceRegex                    []string                         `yaml:"metrics_generator_processor_service_graphs_bypass_service_regex,omitempty" json:"metrics_generator_processor_service_graphs_bypass_service_regex,omitempty"`
 	MetricsGeneratorProcessorServiceGraphsMaxItems                              *int                             `yaml:"metrics_generator_processor_service_graphs_max_items,omitempty" json:"metrics_generator_processor_service_graphs_max_items,omitempty"`
+	MetricsGeneratorProcessorServiceGraphsMaxSpans                              *int                             `yaml:"metrics_generator_processor_service_graphs_max_spans,omitempty" json:"metrics_generator_processor_service_graphs_max_spans,omitempty"`
 	MetricsGeneratorProcessorServiceGraphsHistogramBuckets                      []float64                        `yaml:"metrics_generator_processor_service_graphs_histogram_buckets" json:"metrics_generator_processor_service_graphs_histogram_buckets"`
 	MetricsGeneratorProcessorServiceGraphsDimensions                            []string                         `yaml:"metrics_generator_processor_service_graphs_dimensions" json:"metrics_generator_processor_service_graphs_dimensions"`
 	MetricsGeneratorProcessorServiceGraphsPeerAttributes                        []string                         `yaml:"metrics_generator_processor_service_graphs_peer_attributes" json:"metrics_generator_processor_service_graphs_peer_attributes"`
@@ -392,6 +394,7 @@ func (l *LegacyOverrides) toNewLimits() *Overrides {
 					BypassServices:                        l.MetricsGeneratorProcessorServiceGraphsBypassServices,
 					BypassServiceRegex:                    l.MetricsGeneratorProcessorServiceGraphsBypassServiceRegex,
 					MaxItems:                              l.MetricsGeneratorProcessorServiceGraphsMaxItems,
+					MaxSpans:                              l.MetricsGeneratorProcessorServiceGraphsMaxSpans,
 					HistogramBuckets:                      l.MetricsGeneratorProcessorServiceGraphsHistogramBuckets,
 					Dimensions:                            l.MetricsGeneratorProcessorServiceGraphsDimensions,
 					PeerAttributes:                        l.MetricsGeneratorProcessorServiceGraphsPeerAttributes,

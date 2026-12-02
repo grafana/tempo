@@ -305,6 +305,14 @@ func (i *instance) updateProcessors() error {
 		i.removeProcessor(processorName)
 	}
 	for _, processorName := range toReplace {
+		if previous, ok := i.processors[processorName].(*servicegraphs.Processor); ok && previous.Cfg.EnableServiceGraphEdgeStorage && desiredCfg.ServiceGraphs.EnableServiceGraphEdgeStorage {
+			replacement, err := i.newServiceGraphsProcessor(desiredCfg.ServiceGraphs, previous)
+			if err != nil {
+				return err
+			}
+			i.processors[processorName] = replacement
+			continue
+		}
 		i.removeProcessor(processorName)
 
 		err := i.addProcessor(processorName, desiredCfg)
@@ -388,9 +396,7 @@ func (i *instance) addProcessor(processorName string, cfg ProcessorConfig) error
 			return err
 		}
 	case processor.ServiceGraphsName:
-		filteredSpansCounter := metricSpansDiscarded.WithLabelValues(i.instanceID, reasonServiceGraphsFiltered, processor.ServiceGraphsName)
-		invalidUTF8Counter := metricSpansDiscarded.WithLabelValues(i.instanceID, reasonInvalidUTF8, processor.ServiceGraphsName)
-		newProcessor, err = servicegraphs.New(cfg.ServiceGraphs, i.instanceID, i.registry, i.logger, filteredSpansCounter, invalidUTF8Counter)
+		newProcessor, err = i.newServiceGraphsProcessor(cfg.ServiceGraphs, nil)
 		if err != nil {
 			return err
 		}
@@ -416,6 +422,14 @@ func (i *instance) addProcessor(processorName string, cfg ProcessorConfig) error
 	i.processors[processorName] = newProcessor
 
 	return nil
+}
+
+// newServiceGraphsProcessor is called under processorsMtx's write lock, which
+// excludes pushes while a previous processor's pending cache changes ownership.
+func (i *instance) newServiceGraphsProcessor(cfg servicegraphs.Config, previous *servicegraphs.Processor) (processor.Processor, error) {
+	filtered := metricSpansDiscarded.WithLabelValues(i.instanceID, reasonServiceGraphsFiltered, processor.ServiceGraphsName)
+	invalid := metricSpansDiscarded.WithLabelValues(i.instanceID, reasonInvalidUTF8, processor.ServiceGraphsName)
+	return servicegraphs.NewWithPrevious(cfg, i.instanceID, i.registry, i.logger, filtered, invalid, previous)
 }
 
 // removeProcessor removes the processor from the processors map and shuts it down. Must be called

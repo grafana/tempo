@@ -16,8 +16,12 @@ import (
 type Config struct {
 	// Wait is the value to wait for an edge to be completed
 	Wait time.Duration `yaml:"wait"`
-	// MaxItems bounds cached edges, or cached spans when span-kind relaxation is enabled.
+	// MaxItems bounds cached edges in strict client/server matching.
 	MaxItems int `yaml:"max_items"`
+
+	// MaxSpans bounds cached spans of all kinds when edge storage is enabled.
+	// Size this independently of MaxItems using span rate and the wait window.
+	MaxSpans int `yaml:"max_spans"`
 
 	// Workers is the amount of workers that will be used to process the edges
 	Workers int `yaml:"workers"`
@@ -41,7 +45,7 @@ type Config struct {
 	// EnableServiceGraphEdgeStorage persists uncollapsed span relationships in trace blocks
 	// and enables metrics matching across all span kinds. Disabled by default; increases
 	// memory and disk usage.
-	// MaxItems limits cached spans. Metrics settle as endpoint wait windows expire,
+	// MaxSpans limits cached spans. Metrics settle as endpoint wait windows expire,
 	// allowing shared IDs to arrive in either order without cutting off newer spans.
 	EnableServiceGraphEdgeStorage bool `yaml:"enable_service_graph_edge_storage"`
 
@@ -89,12 +93,19 @@ func (cfg *Config) Validate() error {
 	if err := sharedconfig.ValidateServiceGraphPresentation(cfg.BypassServices, cfg.BypassServiceRegex); err != nil {
 		return err
 	}
-	return validation.ValidateServiceGraphsMaxItems(cfg.MaxItems)
+	if err := validation.ValidateServiceGraphsMaxItems(cfg.MaxItems); err != nil {
+		return err
+	}
+	if cfg.EnableServiceGraphEdgeStorage {
+		return validation.ValidateServiceGraphsMaxSpans(cfg.MaxSpans)
+	}
+	return nil
 }
 
 func (cfg *Config) RegisterFlagsAndApplyDefaults(string, *flag.FlagSet) {
 	cfg.Wait = 10 * time.Second
 	cfg.MaxItems = 10_000
+	cfg.MaxSpans = 100_000
 	cfg.Workers = 10
 	// TODO: Revisit this default value.
 	cfg.HistogramBuckets = prometheus.ExponentialBuckets(0.1, 2, 8)

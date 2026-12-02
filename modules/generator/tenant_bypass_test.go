@@ -81,6 +81,7 @@ func TestServiceGraphsBypassTenantOverrides(t *testing.T) {
 			require.Nil(t, copied.ServiceGraphs.BypassServiceRegex)
 			require.NoError(t, copied.ServiceGraphs.Validate())
 			copied.ServiceGraphs.Workers = 0
+			copied.ServiceGraphs.Wait = time.Nanosecond
 			metrics := registry.NewTestRegistry()
 			p, err := servicegraphs.New(copied.ServiceGraphs, tc.tenant, metrics, log.NewNopLogger(), prometheus.NewCounter(prometheus.CounterOpts{}), prometheus.NewCounter(prometheus.CounterOpts{}))
 			require.NoError(t, err)
@@ -146,6 +147,18 @@ func TestServiceGraphStorageProcessorReload(t *testing.T) {
 	o.serviceGraphsMaxItems = new(0)
 	require.ErrorContains(t, instance.updateProcessors(), "max_items")
 	require.Same(t, updated, instance.processors[processor.ServiceGraphsName])
+	// Changing the independent span budget replaces the relaxed processor; invalid
+	// values leave that replacement running, just like invalid strict edge limits.
+	o.serviceGraphsMaxItems = nil
+	o.serviceGraphsMaxSpans = new(250_000)
+	require.NoError(t, instance.updateProcessors())
+	resized := instance.processors[processor.ServiceGraphsName]
+	require.NotSame(t, updated, resized)
+	require.Equal(t, 250_000, resized.(*servicegraphs.Processor).Cfg.MaxSpans)
+	o.serviceGraphsMaxSpans = new(0)
+	require.ErrorContains(t, instance.updateProcessors(), "max_spans")
+	require.Same(t, resized, instance.processors[processor.ServiceGraphsName])
+	o.serviceGraphsMaxSpans = nil
 	// Disabling storage restores strict matching; presentation rules are independent.
 	o.serviceGraphsMaxItems = nil
 	o.serviceGraphsBypassServices = []string{}
