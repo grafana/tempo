@@ -3,6 +3,7 @@ package backendscheduler
 import (
 	"context"
 	"flag"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -731,6 +732,17 @@ func TestRescanByCompactionJobStatus(t *testing.T) {
 			name:         "failed job redacts its inputs",
 			finish:       func(w work.Interface, jobID string) { w.FailJob(jobID) },
 			wantRedacted: func(inputs []string) []string { return inputs },
+		},
+		{
+			// UpdateJob(SUCCEEDED) records the output and then errors; the worker's retries run out and
+			// it reports FAILED, which overwrites the success.
+			name: "failed job after a recorded success redacts its inputs and outputs",
+			finish: func(w work.Interface, jobID string) {
+				w.SetJobCompactionOutput(jobID, []string{outputBlock})
+				w.CompleteJob(jobID)
+				w.FailJob(jobID)
+			},
+			wantRedacted: func(inputs []string) []string { return append(slices.Clone(inputs), outputBlock) },
 		},
 	}
 

@@ -891,13 +891,16 @@ func (s *BackendScheduler) performRescan(ctx context.Context, batch *tempopb.Red
 				outputBlocks += len(output)
 				candidateBlockIDs = append(candidateBlockIDs, output...)
 			case tempopb.JobStatus_JOB_STATUS_FAILED:
-				// No output will be recorded, use input in this case
+				// The input is possibly un-redacted, recorded output is also un-redacted - consider both
 				input := j.GetCompactionInput()
+				output := j.GetCompactionOutput()
 				failedJobs++
+				outputBlocks += len(output)
 				candidateBlockIDs = append(candidateBlockIDs, input...)
+				candidateBlockIDs = append(candidateBlockIDs, output...)
 				level.Info(log.Logger).Log(
-					"msg", "redaction rescan: skipped compaction job failed; redacting its input blocks",
-					"tenant", tenantID, "batch_id", batchID, "job_id", j.ID, "input_blocks", len(input),
+					"msg", "redaction rescan: skipped compaction job failed; redacting its input and recorded output blocks",
+					"tenant", tenantID, "batch_id", batchID, "job_id", j.ID, "input_blocks", len(input), "output_blocks", len(output),
 				)
 			default:
 				stillRunningIDs = append(stillRunningIDs, j.ID)
