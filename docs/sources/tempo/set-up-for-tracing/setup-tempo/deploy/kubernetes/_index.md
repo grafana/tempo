@@ -32,7 +32,9 @@ In addition, several Helm chart examples are available in the Tempo repository.
 
 ### Kubernetes Tempo Operator
 
-The operator is available in [grafana/tempo-operator](https://github.com/grafana/tempo-operator) repository.
+The operator is available in the [grafana-community/tempo-operator](https://github.com/grafana-community/tempo-operator) repository.
+The Tempo Operator is community maintained and is not an officially supported Grafana Labs product.
+
 The operator reconciles `TempoStack` resource to deploy and manage Tempo microservices installation.
 
 Refer to the [operator documentation](../kubernetes/operator/) for more details.
