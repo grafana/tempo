@@ -1,0 +1,6 @@
+change_type: enhancement
+component: cache
+note: Add `tempodb_cache_overlapping_requests_total` to count backend cache reads that start while another read of the same key is in flight in the same process.
+issues: []
+subtext:
+user: zalegrala
