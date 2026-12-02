@@ -234,6 +234,9 @@ func (c *SyncIterator) skipToSeekRow(r *dictPageReader, slots int) bool {
 		return true
 	}
 
+	if rowDelta == 1 && r.slot < slots && r.repLevels[r.slot] == 0 {
+		return true
+	}
 	off := findNthByte(r.repLevels[r.slot:], 0, rowDelta-1)
 	if r.slot+off >= slots {
 		rem := slots - r.slot
@@ -282,12 +285,13 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		}
 	}
 
+	const inlineProbeLimit = 8
+
 	// Fast path when not seeking within a deeper row level and nulls don't match.
 	if !seeking && !r.matchNull {
 		// Probe a short run of slots inline so high-selectivity and SkipNils columns
 		// (where matches occur every few slots) avoid bulk-skip helper overhead; once
 		// we see a consecutive run of misses, hand off to nextMatchedValueBulk.
-		const inlineProbeLimit = 8
 		misses := 0
 		for r.slot < slots {
 			rep, def := 0, int(r.maxDef)
@@ -324,6 +328,7 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		return nil, false
 	}
 
+	misses := 0
 	for r.slot < slots {
 		rep, def := 0, int(r.maxDef)
 		if r.repLevels != nil {
@@ -354,20 +359,25 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		c.stats.InspectedValues++
 		if index < 0 {
 			if !r.matchNull {
-				return c.nextMatchedValueBulk(r, slots)
+				misses++
+				if misses >= inlineProbeLimit {
+					return c.nextMatchedValueBulk(r, slots)
+				}
+				continue
 			}
 		} else if !r.matches[index] {
 			if !r.matchNull {
-				return c.nextMatchedValueBulk(r, slots)
+				misses++
+				if misses >= inlineProbeLimit {
+					return c.nextMatchedValueBulk(r, slots)
+				}
 			}
 			continue
 		}
 		c.stats.KeptValues++
 
 		if c.sampler != nil && !c.sampler.Sample() {
-			if !r.matchNull {
-				return c.nextMatchedValueBulk(r, slots)
-			}
+			misses = 0
 			continue
 		}
 
@@ -445,7 +455,7 @@ func (c *SyncIterator) nextMatchedValueBulk(r *dictPageReader, slots int) (*pq.V
 			for i := int(r.maxDef) + 1; i < len(c.curr) && i <= c.maxDefinitionLevel; i++ {
 				c.curr[i] = -1
 			}
-		case nSlots <= 16:
+		case nSlots <= 64:
 			for s := r.slot; s <= matchSlot; s++ {
 				def := int(r.maxDef)
 				if r.defLevels != nil {

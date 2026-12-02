@@ -47,9 +47,18 @@ func findInt32Equal4(data []int32, t0, t1, t2, t3 int32) int {
 }
 
 // countByte returns the number of occurrences of val in data.
-// bytes.Count lowers to runtime/internal/bytealg.Count, which uses AVX2 on amd64
-// and NEON on arm64.
+// For slices of 32+ bytes, bytes.Count lowers to runtime/internal/bytealg.Count,
+// which uses AVX2 on amd64 and NEON on arm64.
 func countByte(data []byte, val byte) int {
+	if len(data) < 32 {
+		c := 0
+		for _, b := range data {
+			if b == val {
+				c++
+			}
+		}
+		return c
+	}
 	var b [1]byte
 	b[0] = val
 	return bytes.Count(data, b[:])
