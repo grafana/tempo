@@ -720,9 +720,9 @@ func (s *BackendScheduler) cleanupOrphanedBatches(ctx context.Context) {
 
 // quiescenceSweeps is how many maintenance sweeps' worth of time a completed redaction batch is
 // held before removal. Entry records a deadline of now + quiescenceSweeps × MaintenanceInterval;
-// the batch is removed on the first tick at or after it. Holding the batch keeps the tenant's
-// compaction disabled (TenantPending stays true) long enough for the rescan to catch any block a
-// compaction produced just as the last redaction job finished, closing the cleanup-window race.
+// the batch is removed on the first tick at or after it. Holding the batch keeps compaction of its
+// window paused (the whole tenant's if it has no window) long enough for the rescan to catch any
+// block a compaction produced just as the last redaction job finished, closing the cleanup-window race.
 // A deadline (vs a decrementing counter) is static — stable across pod restarts / work reloads —
 // and lets the batch stay unwritten between entry and removal.
 const quiescenceSweeps = 2

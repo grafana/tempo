@@ -47,6 +47,6 @@ type Scheduler interface {
 	TenantPending(tenantID string) bool
 
 	// TenantPendingWindow is TenantPending plus the pending batch's frozen time window. A zero
-	// window means the whole tenant is gated; otherwise only blocks overlapping it are.
+	// window gates the whole tenant; otherwise only blocks overlapping the window are gated.
 	TenantPendingWindow(tenantID string) (tempodb.RedactionWindow, bool)
 }

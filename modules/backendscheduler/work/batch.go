@@ -60,8 +60,8 @@ func (b *batchStore) hasBlockingBatch(tenantID string) bool {
 	return ok && !batch.Mode.IsDryRun()
 }
 
-// blockingWindow is hasBlockingBatch plus the batch's frozen window, read under one lock
-// acquisition. A zero window means the whole tenant.
+// blockingWindow is hasBlockingBatch plus the batch's frozen window, read under one lock.
+// A zero window means the whole tenant.
 func (b *batchStore) blockingWindow(tenantID string) (window tempodb.RedactionWindow, pending bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

@@ -992,7 +992,7 @@ func (w *Work) TenantPending(tenantID string) bool {
 }
 
 // TenantPendingWindow is TenantPending plus the pending batch's window, so a caller can scope
-// its gate to blocks overlapping it. A zero window means the whole tenant.
+// its gate to blocks overlapping the window. A zero window means the whole tenant.
 func (w *Work) TenantPendingWindow(tenantID string) (tempodb.RedactionWindow, bool) {
 	return w.batches.blockingWindow(tenantID)
 }

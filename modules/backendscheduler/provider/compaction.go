@@ -67,7 +67,7 @@ type CompactionProvider struct {
 	curPriority        *tenantselector.PriorityQueue
 	curTenant          *tenantselector.Item
 	curSelector        blockselector.CompactionBlockSelector
-	curMetas           map[string]*backend.BlockMeta // block snapshot for the redaction recheck; built lazily, cleared with the tenant
+	curMetas           map[string]*backend.BlockMeta // block snapshot for the redaction recheck; built lazily, reset with the tenant
 	lastPrioritizeTime time.Time
 }
 
@@ -165,13 +165,12 @@ func (p *CompactionProvider) Start(ctx context.Context) <-chan *work.Job {
 				continue
 			}
 
-			// Re-check after job creation: a batch may have been submitted while we were
-			// draining the selector that was built before the submission. Discard the job
-			// before it enters the recent-jobs cache or the channel.
-			// A pending batch lasts from submission to cleanup, which subsumes the
-			// HasJobsForTenant(REDACTION) condition.
+			// Re-check after job creation: a batch may have been submitted after the selector
+			// was built, or an input may have left the blocklist. Discard the job before it
+			// enters the recent-jobs cache or the channel. A pending batch lasts from
+			// submission to cleanup, which subsumes HasJobsForTenant(REDACTION).
 			if p.gatedByRedaction(p.curTenant.Value(), job) {
-				level.Info(p.logger).Log("msg", "redaction batch submitted for tenant since selector was built; abandoning remaining compaction jobs", "tenant", p.curTenant.Value())
+				level.Info(p.logger).Log("msg", "compaction job touches the active redaction window; abandoning remaining compaction jobs for tenant", "tenant", p.curTenant.Value())
 				span.AddEvent("job touches active redaction window")
 				reset()
 				continue
@@ -406,7 +405,7 @@ func (p *CompactionProvider) measureTenants() {
 }
 
 // newBlockSelectorForMeasurement builds a block selector from the full tenant
-// blocklist without the TenantPending guard that newBlockSelector applies.
+// blocklist without the redaction gate that newBlockSelector applies.
 // Used exclusively by measureTenants so that the outstanding-blocks metric
 // continues to reflect real work even while a redaction batch is active.
 // The selector produced here is never used to create compaction jobs.
@@ -444,8 +443,8 @@ func (p *CompactionProvider) newBlockSelectorForMeasurement(tenantID string) (bl
 	), len(blocklist)
 }
 
-// jobTouchesWindow reports whether any input of a compaction job overlaps the window. An input absent
-// from metas is treated as overlapping: a block we cannot place must not be compacted into an
+// jobTouchesWindow reports whether any input of a compaction job overlaps the window. An input
+// missing from metas counts as overlapping: a block we cannot place must not be compacted into an
 // unredacted output.
 func jobTouchesWindow(job *work.Job, metas map[string]*backend.BlockMeta, window tempodb.RedactionWindow) bool {
 	for _, id := range job.GetCompactionInput() {
@@ -460,8 +459,8 @@ func jobTouchesWindow(job *work.Job, metas map[string]*backend.BlockMeta, window
 	return false
 }
 
-// gatedByRedaction reports whether an active redaction batch forbids this compaction job: always when
-// the batch has no window, otherwise when an input overlaps it.
+// gatedByRedaction reports whether an active redaction batch forbids a compaction job: always for a
+// batch with no window, otherwise when an input overlaps the window.
 func (p *CompactionProvider) gatedByRedaction(tenantID string, job *work.Job) bool {
 	window, pending := p.sched.TenantPendingWindow(tenantID)
 	if !pending {
@@ -481,12 +480,12 @@ func (p *CompactionProvider) gatedByRedaction(tenantID string, job *work.Job) bo
 }
 
 func (p *CompactionProvider) newBlockSelector(tenantID string) (blockselector.CompactionBlockSelector, int) {
-	// While an apply-mode redaction batch is active, do not compact blocks overlapping its window:
-	// compacting them would produce output blocks not yet covered by any redaction job. Out-of-window
-	// blocks cannot hold in-window data, so they compact freely. A batch with no window gates the whole
-	// tenant. This keeps the guarantee that at most one rescan is needed per batch: once the
-	// originally-skipped compaction jobs finish and the rescan fires, no further compaction can have
-	// created uncovered blocks in the window.
+	// During an apply-mode redaction batch, hold back blocks that overlap its window: compacting them
+	// would produce output blocks no redaction job covers. Blocks outside the window cannot hold
+	// in-window data, so they compact normally. A batch with no window holds back the whole tenant.
+	//
+	// This keeps a batch to at most one rescan: once the compaction jobs skipped at submission finish
+	// and the rescan runs, no later compaction can create an uncovered block in the window.
 	redactWindow, pending := p.sched.TenantPendingWindow(tenantID)
 	if pending && redactWindow.IsZero() {
 		return blockselector.NewTimeWindowBlockSelector(
