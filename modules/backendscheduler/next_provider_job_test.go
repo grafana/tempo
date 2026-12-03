@@ -196,7 +196,7 @@ func TestNextErrorCodes(t *testing.T) {
 		providers []provider.Provider // started before Next, unless nil
 		want      codes.Code
 	}{
-		{name: "providers not started wait out the timeout", want: codes.NotFound},
+		{name: "providers not started wait out the timeout", want: codes.OK},
 		{name: "all providers closed", providers: []provider.Provider{&fakeProvider{closed: true}}, want: codes.Internal},
 	}
 	for _, tc := range tests {

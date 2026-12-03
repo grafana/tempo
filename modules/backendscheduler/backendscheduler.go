@@ -257,7 +257,7 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 	case <-timeoutCtx.Done():
 		metricJobsNotFound.WithLabelValues(req.WorkerId).Inc()
 
-		return &tempopb.NextJobResponse{}, status.Error(codes.NotFound, ErrNoJobsFound.Error())
+		return &tempopb.NextJobResponse{}, nil
 	}
 
 	// Loop so that stale jobs (whose preconditions no longer hold) can be
@@ -271,7 +271,12 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 			if errors.Is(err, errProvidersClosed) {
 				return &tempopb.NextJobResponse{}, status.Error(codes.Internal, ErrNilJob.Error())
 			}
-			return &tempopb.NextJobResponse{}, status.Error(codes.NotFound, ErrNoJobsFound.Error())
+
+			// An empty queue is answered OK with no job rather than codes.NotFound. A
+			// non-OK status puts every poll of an idle cluster through the gRPC error
+			// path, where the server's request log reports it at warn level forever; the
+			// worker reads the empty JobId as "nothing to do" either way.
+			return &tempopb.NextJobResponse{}, nil
 		}
 		metricProviderJobsMerged.WithLabelValues(strconv.Itoa(providerIdx)).Inc()
 
