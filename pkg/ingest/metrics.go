@@ -103,7 +103,7 @@ func ExportPartitionLagMetrics(ctx context.Context, kclient *kgo.Client, log log
 				for _, p := range assignedPartitions {
 					l, ok := lag.Lookup(topic, p)
 					if ok {
-						metricPartitionLag.WithLabelValues(group, strconv.Itoa(int(p))).Set(float64(l.Lag))
+						setPartitionLag(group, p, l.Lag)
 					}
 				}
 			case <-ctx.Done():
@@ -111,6 +111,16 @@ func ExportPartitionLagMetrics(ctx context.Context, kclient *kgo.Client, log log
 			}
 		}
 	}()
+}
+
+// setPartitionLag exports the lag in records. When nothing is left to consume, the lag in seconds is
+// also reset to zero, because it is only updated when a record is read and would otherwise keep
+// reporting the age of the last record on an idle partition.
+func setPartitionLag(group string, partition int32, lag int64) {
+	metricPartitionLag.WithLabelValues(group, strconv.Itoa(int(partition))).Set(float64(lag))
+	if lag == 0 {
+		SetPartitionLagSeconds(group, partition, 0)
+	}
 }
 
 // SetPartitionLagSeconds is similar to the auto exported lag, except it is in real clock seconds
