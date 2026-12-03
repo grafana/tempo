@@ -5,6 +5,7 @@ import (
 
 	"github.com/grafana/tempo/v3/modules/backendscheduler/work"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb"
 )
 
 // Provider defines the interface for job providers
@@ -44,4 +45,8 @@ type Scheduler interface {
 	// delay window between generations. Distinct from CompactionDisabled (an
 	// operator override); this reflects transient internal Work state.
 	TenantPending(tenantID string) bool
+
+	// TenantPendingWindow is TenantPending plus the pending batch's frozen time window. A zero
+	// window means the whole tenant is gated; otherwise only blocks overlapping it are.
+	TenantPendingWindow(tenantID string) (tempodb.RedactionWindow, bool)
 }

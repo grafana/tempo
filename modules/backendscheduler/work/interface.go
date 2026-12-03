@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb"
 )
 
 // Interface defines the common interface for work management
@@ -60,6 +61,10 @@ type Interface interface {
 	// batch is not exclusive and does not make a tenant pending; use GetBatch != nil for a
 	// mode-agnostic existence check. Distinct from CompactionDisabled.
 	TenantPending(tenantID string) bool
+
+	// TenantPendingWindow is TenantPending plus the pending batch's frozen time window. A zero
+	// window means the whole tenant is gated; otherwise only blocks overlapping it are.
+	TenantPendingWindow(tenantID string) (tempodb.RedactionWindow, bool)
 
 	// Batch management -- shared trace ID list for redaction jobs to avoid per-job copies.
 	// GetBatch doubles as the mode-agnostic existence check (one batch per tenant at submission).

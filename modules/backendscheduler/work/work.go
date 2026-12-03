@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb"
 	"go.opentelemetry.io/otel"
 )
 
@@ -988,6 +989,12 @@ func (w *Work) BusyBlocksForTenant(tenantID string) map[string]string {
 // to the batch store.
 func (w *Work) TenantPending(tenantID string) bool {
 	return w.batches.hasBlockingBatch(tenantID)
+}
+
+// TenantPendingWindow is TenantPending plus the pending batch's window, so a caller can scope
+// its gate to blocks overlapping it. A zero window means the whole tenant.
+func (w *Work) TenantPendingWindow(tenantID string) (tempodb.RedactionWindow, bool) {
+	return w.batches.blockingWindow(tenantID)
 }
 
 // runningBlockKeys returns pendingBlockKey strings for every block referenced by j.

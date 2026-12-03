@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb"
 )
 
 const batchesFileName = "batches.pb"
@@ -57,6 +58,18 @@ func (b *batchStore) hasBlockingBatch(tenantID string) bool {
 	defer b.mu.RUnlock()
 	batch, ok := b.byTenant[tenantID]
 	return ok && !batch.Mode.IsDryRun()
+}
+
+// blockingWindow is hasBlockingBatch plus the batch's frozen window, read under one lock
+// acquisition. A zero window means the whole tenant.
+func (b *batchStore) blockingWindow(tenantID string) (window tempodb.RedactionWindow, pending bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	batch, ok := b.byTenant[tenantID]
+	if !ok || batch.Mode.IsDryRun() {
+		return tempodb.RedactionWindow{}, false
+	}
+	return tempodb.RedactionWindow{StartNano: batch.StartTimeUnixNano, EndNano: batch.EndTimeUnixNano}, true
 }
 
 // flush writes all active batches to batches.pb in localPath using proto encoding.
