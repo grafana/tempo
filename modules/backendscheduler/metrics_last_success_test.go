@@ -51,7 +51,6 @@ func TestLastSuccessfulJobTimestamp(t *testing.T) {
 
 			s, err := New(cfg, store, limits, rr, ww)
 			require.NoError(t, err)
-			s.publishJobChans(nil)
 
 			j := &work.Job{
 				ID:        uuid.New().String(),
