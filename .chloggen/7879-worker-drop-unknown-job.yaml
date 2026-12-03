@@ -16,7 +16,7 @@ issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  A backend-scheduler that restarts without its `local_work_path` forgets the jobs it assigned since its last backend flush, and answers their reports with NotFound. The worker retried those reports indefinitely and took no other job.
+  A backend-scheduler that restarts without its `local_work_path` forgets the jobs it assigned since its last backend flush, and answers their reports with NotFound. With the default `backoff-retries: 0`, the worker retried those reports indefinitely and took no other job.
   The new `tempo_backend_worker_jobs_dropped_total` counter counts the jobs a worker drops this way.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
