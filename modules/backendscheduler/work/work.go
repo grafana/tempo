@@ -983,13 +983,13 @@ func (w *Work) BusyBlocksForTenant(tenantID string) map[string]string {
 	return result
 }
 
-// TenantPending returns true when an exclusive tenant operation exists whose
-// full scope is not yet reflected in the job queue — i.e. an apply-mode redaction batch. It gates
-// retention for the whole tenant; compaction is gated per block through BlockGate. A dry-run batch writes nothing and is not exclusive, so it does
-// not make a tenant pending (use GetBatch != nil for a mode-agnostic existence check). Delegates
-// to the batch store.
+// TenantPending returns true when an apply-mode redaction batch is pending for the tenant, whose
+// full scope is not yet reflected in the job queue. It gates retention for the whole tenant;
+// compaction is gated per block through BlockGate. A dry-run batch writes nothing and is not
+// exclusive (use GetBatch != nil for a mode-agnostic existence check).
 func (w *Work) TenantPending(tenantID string) bool {
-	return w.batches.hasBlockingBatch(tenantID)
+	_, _, ok := w.batches.blockingWindow(tenantID)
+	return ok
 }
 
 // BlockGate returns a predicate reporting whether a block is held back by the tenant's pending

@@ -382,16 +382,27 @@ func (s *BackendScheduler) compactionHeldByBatch(j *work.Job) bool {
 		return false
 	}
 
-	metas := make(map[string]*backend.BlockMeta)
-	for _, m := range s.store.BlockMetas(tenant) {
-		metas[m.BlockID.String()] = m
-	}
+	// One pass over the blocklist against the job's few inputs. An unparsable input cannot be
+	// placed, so it fails closed like a missing one.
+	want := make(map[backend.UUID]struct{}, len(j.GetCompactionInput()))
 	for _, id := range j.GetCompactionInput() {
-		if m, ok := metas[id]; !ok || gate(m) {
+		u, err := backend.ParseUUID(id)
+		if err != nil {
 			return true
 		}
+		want[u] = struct{}{}
 	}
-	return false
+	for _, m := range s.store.BlockMetas(tenant) {
+		if _, ok := want[m.BlockID]; !ok {
+			continue
+		}
+		if gate(m) {
+			return true
+		}
+		delete(want, m.BlockID)
+	}
+	// Anything left is missing from the blocklist: fail closed.
+	return len(want) > 0
 }
 
 // maxStackProviders is how many providers' select cases fit in nextProviderJob's stack buffer.
