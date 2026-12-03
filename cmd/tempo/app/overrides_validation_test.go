@@ -19,6 +19,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func strPtr(s string) *string {
@@ -1016,4 +1017,20 @@ func metricsDurations(minDuration, maxDuration time.Duration) Config {
 	cfg.Frontend.Metrics.Sharder.MinDuration = minDuration
 	cfg.Frontend.Metrics.Sharder.MaxDuration = maxDuration
 	return cfg
+}
+
+// Invalid explicit span budgets must be rejected during runtime reload, even
+// when the storage flag is inherited rather than present in the tenant entry.
+func TestRuntimeOverrideServiceGraphMaxSpans(t *testing.T) {
+	validator := newRuntimeConfigValidator(&Config{})
+	for _, limit := range []int{-1, 0, 100_000} {
+		cfg := &overrides.Overrides{}
+		cfg.MetricsGenerator.Processor.ServiceGraphs.MaxSpans = &limit
+		_, err := validator.Validate(cfg)
+		if limit <= 0 {
+			require.ErrorContains(t, err, "max_spans must be greater than zero")
+		} else {
+			require.NoError(t, err)
+		}
+	}
 }

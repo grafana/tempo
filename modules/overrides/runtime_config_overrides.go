@@ -672,6 +672,15 @@ func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsMa
 	return 0, false
 }
 
+// MetricsGeneratorProcessorServiceGraphsMaxSpans is the maximum number of cached spans in all-span matching for the service graphs processor
+func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsMaxSpans(userID string) (int, bool) {
+	maxSpans := o.getOverridesForUser(userID).MetricsGenerator.Processor.ServiceGraphs.MaxSpans
+	if maxSpans != nil {
+		return *maxSpans, true
+	}
+	return 0, false
+}
+
 // MetricsGeneratorProcessorServiceGraphsHistogramBuckets controls the histogram buckets to be used
 // by the service graphs processor.
 func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsHistogramBuckets(userID string) []float64 {
@@ -860,4 +869,41 @@ func (o *runtimeConfigOverridesManager) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(1), MetricsGeneratorDryRunEnabled, tenant)
 		}
 	}
+}
+
+func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsEnableServiceGraphEdgeStorage(userID string) (bool, bool) {
+	value := o.getOverridesForUser(userID).MetricsGenerator.Processor.ServiceGraphs.EnableServiceGraphEdgeStorage
+	if value != nil {
+		return *value, true
+	}
+	return false, false
+}
+
+// serviceGraphPresentationState resolves both lists against one runtime snapshot.
+func (o *runtimeConfigOverridesManager) serviceGraphPresentationState(userID string) (*Overrides, []string, []string) {
+	snapshot := o.getOverridesForUser(userID)
+	sg := snapshot.MetricsGenerator.Processor.ServiceGraphs
+	names, patterns := sg.BypassServices, sg.BypassServiceRegex
+	if names == nil {
+		names = o.defaultLimits.MetricsGenerator.Processor.ServiceGraphs.BypassServices
+	}
+	if patterns == nil {
+		patterns = o.defaultLimits.MetricsGenerator.Processor.ServiceGraphs.BypassServiceRegex
+	}
+	return snapshot, names, patterns
+}
+
+func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsPresentation(userID string) ([]string, []string) {
+	_, names, patterns := o.serviceGraphPresentationState(userID)
+	return names, patterns
+}
+
+func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsBypassServices(userID string) []string {
+	names, _ := o.MetricsGeneratorProcessorServiceGraphsPresentation(userID)
+	return names
+}
+
+func (o *runtimeConfigOverridesManager) MetricsGeneratorProcessorServiceGraphsBypassServiceRegex(userID string) []string {
+	_, patterns := o.MetricsGeneratorProcessorServiceGraphsPresentation(userID)
+	return patterns
 }

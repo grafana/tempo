@@ -159,6 +159,13 @@ func ValidateServiceGraphsMaxItems(maxItems int) error {
 	return nil
 }
 
+func ValidateServiceGraphsMaxSpans(maxSpans int) error {
+	if maxSpans <= 0 {
+		return fmt.Errorf("metrics_generator.processor.service_graphs.max_spans must be greater than zero, got %d", maxSpans)
+	}
+	return nil
+}
+
 func ValidateNativeHistogramBucketFactor(factor float64) error {
 	if factor <= 1 {
 		return fmt.Errorf("metrics_generator.native_histogram_bucket_factor must be greater than 1")

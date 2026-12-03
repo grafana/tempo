@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-kit/log"
@@ -83,10 +84,14 @@ func (t *tooManySpansError) Error() string {
 type Processor struct {
 	Cfg Config
 
-	registry registry.Registry
-	store    *store.Store
+	registry     registry.Registry
+	store        *store.Store
+	relaxedStore *store.SpanStore
 
-	closeCh chan struct{}
+	closeCh          chan struct{}
+	shutdownOnce     sync.Once
+	workers          sync.WaitGroup
+	expirationTicker *time.Ticker
 
 	serviceGraphRequestTotal                           registry.Counter
 	serviceGraphRequestFailedTotal                     registry.Counter
@@ -119,6 +124,13 @@ type dimensionLabel struct {
 }
 
 func New(cfg Config, tenant string, reg registry.Registry, logger log.Logger, filteredSpansCounter, invalidUTF8Counter prometheus.Counter) (gen.Processor, error) {
+	return NewWithPrevious(cfg, tenant, reg, logger, filteredSpansCounter, invalidUTF8Counter, nil)
+}
+
+// NewWithPrevious preserves pending all-span matches during a configuration
+// reload. The caller must prevent pushes to previous and publish the replacement
+// only after this returns. A failed construction leaves previous running.
+func NewWithPrevious(cfg Config, tenant string, reg registry.Registry, logger log.Logger, filteredSpansCounter, invalidUTF8Counter prometheus.Counter, previous *Processor) (gen.Processor, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -191,16 +203,38 @@ func New(cfg Config, tenant string, reg registry.Registry, logger log.Logger, fi
 		p.serviceGraphConnectionInfo = reg.NewGauge(metricConnectionInfo)
 	}
 
-	p.store = store.NewStore(cfg.Wait, cfg.MaxItems, p.onComplete, p.onExpire, p.metricDroppedSpanSideCacheOverflows)
+	if cfg.EnableServiceGraphEdgeStorage {
+		onComplete := func(e *store.Edge) {
+			p.metricTotalEdges.Inc()
+			p.onComplete(e)
+		}
+		if previous != nil && previous.relaxedStore != nil {
+			previous.Shutdown(context.Background())
+			p.relaxedStore = previous.relaxedStore
+			p.relaxedStore.Reconfigure(cfg.Wait, cfg.MaxSpans, onComplete, p.onExpire, p.metricDroppedEdges.Inc)
+		} else {
+			p.relaxedStore = store.NewSpanStore(cfg.Wait, cfg.MaxSpans, onComplete, p.onExpire, p.metricDroppedEdges.Inc)
+		}
+	} else {
+		p.store = store.NewStore(cfg.Wait, cfg.MaxItems, p.onComplete, p.onExpire, p.metricDroppedSpanSideCacheOverflows)
+	}
 
-	expirationTicker := time.NewTicker(2 * time.Second)
+	if cfg.Workers > 0 {
+		p.expirationTicker = time.NewTicker(2 * time.Second)
+	}
 	for i := 0; i < cfg.Workers; i++ {
+		p.workers.Add(1)
 		go func() {
+			defer p.workers.Done()
 			for {
 				select {
 				// Periodically clean expired edges from the store
-				case <-expirationTicker.C:
-					p.store.Expire()
+				case <-p.expirationTicker.C:
+					if p.relaxedStore != nil {
+						p.relaxedStore.Expire(time.Now())
+					} else {
+						p.store.Expire()
+					}
 
 				case <-p.closeCh:
 					return
@@ -220,7 +254,11 @@ func (p *Processor) PushSpans(_ context.Context, req *tempopb.PushSpansRequest) 
 	if err := p.consume(req.Batches); err != nil {
 		var tmsErr *tooManySpansError
 		if errors.As(err, &tmsErr) {
-			level.Warn(p.logger).Log("msg", "skipped processing of spans", "maxItems", p.Cfg.MaxItems, "err", err)
+			limit, limitName := p.Cfg.MaxItems, "maxItems"
+			if p.relaxedStore != nil {
+				limit, limitName = p.Cfg.MaxSpans, "maxSpans"
+			}
+			level.Warn(p.logger).Log("msg", "skipped processing of spans", limitName, limit, "err", err)
 		} else {
 			level.Error(p.logger).Log("msg", "failed consuming traces", "err", err)
 		}
@@ -228,6 +266,9 @@ func (p *Processor) PushSpans(_ context.Context, req *tempopb.PushSpansRequest) 
 }
 
 func (p *Processor) consume(resourceSpans []*v1_trace.ResourceSpans) (err error) {
+	if p.Cfg.EnableServiceGraphEdgeStorage {
+		return p.consumeRelaxed(resourceSpans)
+	}
 	var (
 		isNew             bool
 		totalDroppedSpans int
@@ -411,7 +452,18 @@ func (p *Processor) upsertDatabaseRequest(e *store.Edge, resourceAttr []*v1_comm
 }
 
 func (p *Processor) Shutdown(_ context.Context) {
-	close(p.closeCh)
+	p.shutdownOnce.Do(func() {
+		close(p.closeCh)
+		if p.expirationTicker != nil {
+			p.expirationTicker.Stop()
+		}
+		p.workers.Wait()
+		// Only genuinely elapsed deadlines can justify missing-endpoint metrics.
+		// Pending spans survive relaxed-to-relaxed reloads through NewWithPrevious.
+		if p.relaxedStore != nil {
+			p.relaxedStore.Expire(time.Now())
+		}
+	})
 }
 
 func (p *Processor) onComplete(e *store.Edge) {

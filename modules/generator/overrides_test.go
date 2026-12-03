@@ -10,6 +10,9 @@ import (
 )
 
 type mockOverrides struct {
+	serviceGraphsEnableServiceGraphEdgeStorage         *bool
+	serviceGraphsBypassServices                        []string
+	serviceGraphsBypassServiceRegex                    []string
 	maxCardinalityPerLabel                             uint64
 	processors                                         map[string]struct{}
 	nativeHistogramMaxBucketNumber                     uint32
@@ -17,6 +20,7 @@ type mockOverrides struct {
 	nativeHistogramMinResetDuration                    time.Duration
 	serviceGraphsHistogramBuckets                      []float64
 	serviceGraphsMaxItems                              *int
+	serviceGraphsMaxSpans                              *int
 	serviceGraphsDimensions                            []string
 	serviceGraphsPeerAttributes                        []string
 	serviceGraphsFilterPolicies                        []filterconfig.FilterPolicy
@@ -97,6 +101,13 @@ func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsHistogramBuckets(s
 func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsMaxItems(string) (int, bool) {
 	if m.serviceGraphsMaxItems != nil {
 		return *m.serviceGraphsMaxItems, true
+	}
+	return 0, false
+}
+
+func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsMaxSpans(string) (int, bool) {
+	if m.serviceGraphsMaxSpans != nil {
+		return *m.serviceGraphsMaxSpans, true
 	}
 	return 0, false
 }
@@ -252,4 +263,19 @@ func (m *mockOverrides) MetricsGeneratorProcessorSpanMetricsEnableTraceStateSpan
 		return *m.spanMetricsEnableTraceStateSpanMultiplier, true
 	}
 	return false, false
+}
+
+func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsEnableServiceGraphEdgeStorage(string) (bool, bool) {
+	if m.serviceGraphsEnableServiceGraphEdgeStorage != nil {
+		return *m.serviceGraphsEnableServiceGraphEdgeStorage, true
+	}
+	return false, false
+}
+
+func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsBypassServices(string) []string {
+	return m.serviceGraphsBypassServices
+}
+
+func (m *mockOverrides) MetricsGeneratorProcessorServiceGraphsBypassServiceRegex(string) []string {
+	return m.serviceGraphsBypassServiceRegex
 }
