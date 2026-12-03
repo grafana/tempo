@@ -221,3 +221,42 @@ func TestCompactionProvider_GatedByRedaction(t *testing.T) {
 	f.addBatch(t, tempodb.RedactionWindow{}, tempopb.RedactionMode_REDACTION_MODE_APPLY)
 	require.True(t, f.p.gatedByRedaction(gatingTenant, jobOver(f.out)), "unwindowed batch gates every job")
 }
+
+// A batch in quiescence (jobs done, batch not yet removed) still gates in-window blocks.
+func TestCompactionProvider_WindowedBatchGatesDuringQuiescence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f := newGatingFixture(ctx, t, nil)
+	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
+	f.w.SetBatchQuiesceUntil(gatingTenant, time.Now().Add(time.Hour).UnixNano())
+
+	sel, blocklistLen := f.p.newBlockSelector(gatingTenant)
+	require.Equal(t, len(f.out), blocklistLen)
+	for _, m := range drain(sel) {
+		_, isOut := f.out[m.BlockID.String()]
+		require.True(t, isOut, "in-window block %s offered during quiescence", m.BlockID)
+	}
+}
+
+// End to end through the provider loop: with a windowed batch active, jobs are still emitted, and none
+// touches the window.
+func TestCompactionProvider_LoopEmitsNoJobTouchingWindow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	f := newGatingFixture(ctx, t, nil)
+	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
+
+	var jobs []*work.Job
+	for job := range f.p.Start(ctx) {
+		jobs = append(jobs, job)
+		require.NoError(t, f.w.AddJob(job))
+	}
+
+	require.NotEmpty(t, jobs, "out-of-window blocks must still be compacted during the batch")
+	for _, job := range jobs {
+		for _, id := range job.GetCompactionInput() {
+			_, isIn := f.in[id]
+			require.False(t, isIn, "job %s compacts in-window block %s", job.ID, id)
+		}
+	}
+}

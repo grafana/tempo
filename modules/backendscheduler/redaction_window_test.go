@@ -18,6 +18,7 @@ import (
 	"github.com/grafana/tempo/v3/modules/backendscheduler/work"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 )
@@ -539,4 +540,50 @@ func TestSubmitRedactionDryRunArmsNoRescan(t *testing.T) {
 			require.Empty(t, batch.SkippedCompactionJobIds)
 		})
 	}
+}
+
+// TestWindowedBatchWindowReachesGateThroughQuiescence verifies the window a submission froze onto the batch is
+// what the compaction gate reads, both while jobs run and once the batch is quiescing. Compaction gating
+// is scoped by this window, so a gate that lost it would silently widen to the whole tenant or open up.
+func TestWindowedBatchWindowReachesGateThroughQuiescence(t *testing.T) {
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	tmpDir := t.TempDir()
+	cfg.LocalWorkPath = tmpDir
+
+	ctx, cancel := context.WithCancel(context.Background())
+	store, rr, ww := newStore(ctx, t, tmpDir)
+	defer func() {
+		cancel()
+		store.Shutdown()
+	}()
+
+	tenant := "t-window-gate"
+	base := time.Now().Add(-10 * 24 * time.Hour)
+	day := func(n int) time.Time { return base.Add(time.Duration(n) * 24 * time.Hour) }
+	writeTenantBlocksWithRanges(ctx, t, backend.NewWriter(ww), tenant, [][2]time.Time{{day(4), day(5)}})
+	require.Eventually(t, func() bool { return len(store.BlockMetas(tenant)) == 1 }, 5*time.Second, 50*time.Millisecond)
+
+	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+	s, err := New(cfg, store, limits, rr, ww)
+	require.NoError(t, err)
+
+	start, end := day(3).UnixNano(), day(6).UnixNano()
+	_, err = s.SubmitRedaction(user.InjectOrgID(ctx, tenant), &tempopb.SubmitRedactionRequest{
+		Selector:          &tempopb.SubmitRedactionRequest_Query{Query: &tempopb.TraceQLSelector{Query: `{resource.namespace = "checkout"}`}},
+		StartTimeUnixNano: start,
+		EndTimeUnixNano:   end,
+	})
+	require.NoError(t, err)
+
+	want := tempodb.RedactionWindow{StartNano: start, EndNano: end}
+	got, pending := s.work.TenantPendingWindow(tenant)
+	require.True(t, pending)
+	require.Equal(t, want, got)
+
+	s.enterQuiescence(tenant)
+	got, pending = s.work.TenantPendingWindow(tenant)
+	require.True(t, pending, "a quiescing batch still gates")
+	require.Equal(t, want, got)
 }
