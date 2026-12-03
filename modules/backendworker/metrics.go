@@ -26,6 +26,11 @@ var (
 		Name:      "backend_worker_call_retries_total",
 		Help:      "Total number of retries for calls",
 	}, []string{})
+	metricWorkerJobsDropped = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "tempo",
+		Name:      "backend_worker_jobs_dropped_total",
+		Help:      "Total number of jobs dropped because the backend-scheduler had no record of them when the worker reported them",
+	}, []string{})
 	metricRedactionBlockMissing = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "tempo",
 		Name:      "backend_worker_redaction_block_missing_total",

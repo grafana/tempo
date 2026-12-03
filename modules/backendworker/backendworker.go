@@ -460,6 +460,7 @@ func (w *BackendWorker) updateJob(ctx context.Context, req *tempopb.UpdateJobSta
 		}
 		// Classify the raw RPC error: gogo status does not unwrap wrapped errors.
 		if status.Code(err) == codes.NotFound {
+			metricWorkerJobsDropped.WithLabelValues().Inc()
 			return fmt.Errorf("dropping job %q: %w: %w", req.JobId, errJobUnknown, err)
 		}
 

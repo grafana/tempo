@@ -469,6 +469,7 @@ func TestWorkerDropsJobUnknownToScheduler(t *testing.T) {
 			}
 
 			retriesBefore := testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues())
+			droppedBefore := testutil.ToFloat64(metricWorkerJobsDropped.WithLabelValues())
 
 			runCtx, stop := context.WithCancel(ctx)
 			defer stop()
@@ -489,6 +490,7 @@ func TestWorkerDropsJobUnknownToScheduler(t *testing.T) {
 			require.Equal(t, tt.job.JobId, updates[0].JobId)
 			require.Equal(t, tt.wantStatus, updates[0].Status)
 			require.Equal(t, retriesBefore, testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues()), "a call that is not retried must not count as a retry")
+			require.Equal(t, droppedBefore+1, testutil.ToFloat64(metricWorkerJobsDropped.WithLabelValues()), "a dropped job must be counted once")
 		})
 	}
 }
@@ -526,6 +528,7 @@ func TestWorkerRetriesJobReportOnTransientError(t *testing.T) {
 	}
 
 	retriesBefore := testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues())
+	droppedBefore := testutil.ToFloat64(metricWorkerJobsDropped.WithLabelValues())
 	require.NoError(t, w.processJobs(ctx))
 
 	require.Len(t, reports, 2, "a report that failed with Unavailable must be sent again")
@@ -534,6 +537,7 @@ func TestWorkerRetriesJobReportOnTransientError(t *testing.T) {
 		require.Equal(t, tempopb.JobStatus_JOB_STATUS_SUCCEEDED, r.Status)
 	}
 	require.Equal(t, retriesBefore+1, testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues()))
+	require.Equal(t, droppedBefore, testutil.ToFloat64(metricWorkerJobsDropped.WithLabelValues()), "a job the scheduler accepted must not count as dropped")
 }
 
 func TestIsSharded(t *testing.T) {
