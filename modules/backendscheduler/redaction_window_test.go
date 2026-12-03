@@ -18,7 +18,6 @@ import (
 	"github.com/grafana/tempo/v3/modules/backendscheduler/work"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
-	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 )
@@ -542,48 +541,149 @@ func TestSubmitRedactionDryRunArmsNoRescan(t *testing.T) {
 	}
 }
 
-// TestWindowedBatchWindowReachesGateThroughQuiescence verifies the window a submission froze onto the batch is
-// what the compaction gate reads, both while jobs run and once the batch is quiescing. Compaction gating
-// is scoped by this window, so a gate that lost it would silently widen to the whole tenant or open up.
-func TestWindowedBatchWindowReachesGateThroughQuiescence(t *testing.T) {
+// gateFixture is a scheduler over a tenant with two blocks outside and two inside the window
+// [day(3), day(6)], with the providers not started so the test feeds jobs to Next by hand.
+type gateFixture struct {
+	s          *BackendScheduler
+	ctx        context.Context
+	tenant     string
+	out, in    []backend.UUID
+	start, end int64
+}
+
+func newGateFixture(t *testing.T) *gateFixture {
+	t.Helper()
 	cfg := Config{}
 	cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	// Next waits up to JobTimeout for another job after a drop; keep it short.
+	cfg.JobTimeout = 100 * time.Millisecond
 	tmpDir := t.TempDir()
 	cfg.LocalWorkPath = tmpDir
 
 	ctx, cancel := context.WithCancel(context.Background())
 	store, rr, ww := newStore(ctx, t, tmpDir)
-	defer func() {
+	t.Cleanup(func() {
 		cancel()
 		store.Shutdown()
-	}()
+	})
 
-	tenant := "t-window-gate"
+	f := &gateFixture{ctx: ctx, tenant: "t-gate"}
 	base := time.Now().Add(-10 * 24 * time.Hour)
 	day := func(n int) time.Time { return base.Add(time.Duration(n) * 24 * time.Hour) }
-	writeTenantBlocksWithRanges(ctx, t, backend.NewWriter(ww), tenant, [][2]time.Time{{day(4), day(5)}})
-	require.Eventually(t, func() bool { return len(store.BlockMetas(tenant)) == 1 }, 5*time.Second, 50*time.Millisecond)
+	ids := writeTenantBlocksWithRanges(ctx, t, backend.NewWriter(ww), f.tenant, [][2]time.Time{
+		{day(0), day(1)}, {day(1), day(2)}, // outside the window
+		{day(4), day(5)}, {day(4), day(5)}, // inside the window
+	})
+	f.out, f.in = ids[:2], ids[2:]
+	f.start, f.end = day(3).UnixNano(), day(6).UnixNano()
+	require.Eventually(t, func() bool { return len(store.BlockMetas(f.tenant)) == 4 }, 5*time.Second, 50*time.Millisecond)
 
 	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
-	s, err := New(cfg, store, limits, rr, ww)
+	f.s, err = New(cfg, store, limits, rr, ww)
 	require.NoError(t, err)
+	return f
+}
 
-	start, end := day(3).UnixNano(), day(6).UnixNano()
-	_, err = s.SubmitRedaction(user.InjectOrgID(ctx, tenant), &tempopb.SubmitRedactionRequest{
+func (f *gateFixture) submit(t *testing.T) {
+	t.Helper()
+	_, err := f.s.SubmitRedaction(user.InjectOrgID(f.ctx, f.tenant), &tempopb.SubmitRedactionRequest{
 		Selector:          &tempopb.SubmitRedactionRequest_Query{Query: &tempopb.TraceQLSelector{Query: `{resource.namespace = "checkout"}`}},
-		StartTimeUnixNano: start,
-		EndTimeUnixNano:   end,
+		StartTimeUnixNano: f.start,
+		EndTimeUnixNano:   f.end,
 	})
 	require.NoError(t, err)
+}
 
-	want := tempodb.RedactionWindow{StartNano: start, EndNano: end}
-	got, pending := s.work.TenantPendingWindow(tenant)
-	require.True(t, pending)
-	require.Equal(t, want, got)
+// compactionJob registers a compaction job over the blocks and queues it for Next, as the provider would.
+func (f *gateFixture) compactionJob(blocks ...backend.UUID) *work.Job {
+	var input []string
+	for _, b := range blocks {
+		input = append(input, b.String())
+	}
+	j := &work.Job{
+		ID:        uuid.New().String(),
+		Type:      tempopb.JobType_JOB_TYPE_COMPACTION,
+		JobDetail: tempopb.JobDetail{Tenant: f.tenant, Compaction: &tempopb.CompactionDetail{Input: input}},
+	}
+	f.s.work.RegisterJob(j)
+	jobs := make(chan *work.Job, 1)
+	f.s.publishJobChans([]<-chan *work.Job{jobs})
+	jobs <- j
+	return j
+}
 
-	s.enterQuiescence(tenant)
-	got, pending = s.work.TenantPendingWindow(tenant)
-	require.True(t, pending, "a quiescing batch still gates")
-	require.Equal(t, want, got)
+func (f *gateFixture) next(t *testing.T) (*tempopb.NextJobResponse, error) {
+	t.Helper()
+	return f.s.Next(f.ctx, &tempopb.NextJobRequest{WorkerId: "test-worker"})
+}
+
+// A compaction job queued before the batch, over an in-window block, is recorded as skipped at
+// submission: its blocks have no redaction job, so it must still run and let the rescan cover its output.
+func TestNextRunsCompactionJobTheBatchSkipped(t *testing.T) {
+	f := newGateFixture(t)
+	j := f.compactionJob(f.in[0], f.out[0])
+	f.submit(t)
+	require.True(t, f.s.work.BatchSkipsJob(f.tenant, j.ID), "precondition: submission skipped the registered job")
+
+	resp, err := f.next(t)
+	require.NoError(t, err)
+	require.Equal(t, j.ID, resp.JobId)
+}
+
+// A compaction job over an in-window block that the batch did not skip (it reached the scheduler after
+// submission) would consume blocks that have redaction jobs, so Next drops it.
+func TestNextDropsCompactionJobTouchingBatchWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	j := f.compactionJob(f.out[0], f.in[0])
+
+	resp, err := f.next(t)
+	require.Error(t, err)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.Empty(t, resp.JobId)
+	require.Nil(t, f.s.work.GetJob(j.ID), "the dropped job must not be promoted to active")
+	require.False(t, f.s.work.HasJobsForTenant(f.tenant, tempopb.JobType_JOB_TYPE_COMPACTION),
+		"the dropped job must not keep its blocks registered")
+}
+
+func TestNextDropsCompactionJobWithInputMissingFromBlocklist(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	j := f.compactionJob(f.out[0], backend.NewUUID())
+
+	_, err := f.next(t)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.Nil(t, f.s.work.GetJob(j.ID), "an input the scheduler cannot place must not be compacted during a batch")
+}
+
+func TestNextRunsCompactionJobOutsideBatchWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	j := f.compactionJob(f.out[0], f.out[1])
+
+	resp, err := f.next(t)
+	require.NoError(t, err)
+	require.Equal(t, j.ID, resp.JobId)
+}
+
+// The gate is built from the window frozen at submission, and a batch in quiescence still gates.
+func TestBlockGateFromSubmittedWindowThroughQuiescence(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	metas := f.s.store.BlockMetas(f.tenant)
+	held := func() (n int) {
+		gate := f.s.work.BlockGate(f.tenant)
+		require.NotNil(t, gate)
+		for _, m := range metas {
+			if gate(m) {
+				n++
+			}
+		}
+		return n
+	}
+	require.Equal(t, len(f.in), held(), "only the in-window blocks are held back")
+
+	f.s.enterQuiescence(f.tenant)
+	require.Equal(t, len(f.in), held(), "a quiescing batch still gates the same blocks")
 }

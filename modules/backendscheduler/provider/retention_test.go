@@ -218,8 +218,9 @@ func TestRetentionProviderStillGatesTenantForWindowedBatch(t *testing.T) {
 	require.NoError(t, w.AddBatch(&tempopb.RedactionBatch{
 		BatchId:           "batch-1",
 		TenantId:          "tenant-a",
-		StartTimeUnixNano: gatingWindow.StartNano,
-		EndTimeUnixNano:   gatingWindow.EndNano,
+		Mode:              tempopb.RedactionMode_REDACTION_MODE_APPLY,
+		StartTimeUnixNano: time.Now().Add(-48 * time.Hour).UnixNano(),
+		EndTimeUnixNano:   time.Now().Add(-24 * time.Hour).UnixNano(),
 	}))
 
 	tenants := &staticTenantLister{tenants: []string{"tenant-a", "tenant-b"}}

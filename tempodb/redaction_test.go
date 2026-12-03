@@ -759,7 +759,7 @@ func TestRedactBlockRefusesWindowWithTraceIDs(t *testing.T) {
 	require.Equal(t, 1, found)
 }
 
-func TestBlockOverlapsWindow(t *testing.T) {
+func TestRedactionWindowOverlapsBlock(t *testing.T) {
 	ts := func(s string) int64 {
 		tm, err := time.Parse(time.RFC3339, s)
 		require.NoError(t, err)

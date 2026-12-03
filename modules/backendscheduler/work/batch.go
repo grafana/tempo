@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
-	"github.com/grafana/tempo/v3/tempodb"
 )
 
 const batchesFileName = "batches.pb"
@@ -54,22 +53,36 @@ func (b *batchStore) remove(tenantID string) {
 // i.e. an apply-mode redaction. A dry-run writes nothing and is not an exclusive operation, so it
 // does not block. Fails safe: an unset/unrecognized mode (zero value APPLY) blocks.
 func (b *batchStore) hasBlockingBatch(tenantID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	batch, ok := b.byTenant[tenantID]
-	return ok && !batch.Mode.IsDryRun()
+	_, _, ok := b.blockingWindow(tenantID)
+	return ok
 }
 
-// blockingWindow is hasBlockingBatch plus the batch's frozen window, read under one lock.
-// A zero window means the whole tenant.
-func (b *batchStore) blockingWindow(tenantID string) (window tempodb.RedactionWindow, pending bool) {
+// blockingWindow returns the frozen window of the tenant's blocking batch, read under one lock; ok is
+// false when there is none. A zero window means the whole tenant.
+func (b *batchStore) blockingWindow(tenantID string) (startNano, endNano int64, ok bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	batch, found := b.byTenant[tenantID]
+	if !found || batch.Mode.IsDryRun() {
+		return 0, 0, false
+	}
+	return batch.StartTimeUnixNano, batch.EndTimeUnixNano, true
+}
+
+// skipsJob reports whether the tenant's batch recorded the compaction job as skipped at submission.
+func (b *batchStore) skipsJob(tenantID, jobID string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	batch, ok := b.byTenant[tenantID]
-	if !ok || batch.Mode.IsDryRun() {
-		return tempodb.RedactionWindow{}, false
+	if !ok {
+		return false
 	}
-	return tempodb.RedactionWindow{StartNano: batch.StartTimeUnixNano, EndNano: batch.EndTimeUnixNano}, true
+	for _, id := range batch.SkippedCompactionJobIds {
+		if id == jobID {
+			return true
+		}
+	}
+	return false
 }
 
 // flush writes all active batches to batches.pb in localPath using proto encoding.

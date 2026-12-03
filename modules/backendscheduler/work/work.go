@@ -13,6 +13,7 @@ import (
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"github.com/grafana/tempo/v3/tempodb"
+	"github.com/grafana/tempo/v3/tempodb/backend"
 	"go.opentelemetry.io/otel"
 )
 
@@ -983,18 +984,34 @@ func (w *Work) BusyBlocksForTenant(tenantID string) map[string]string {
 }
 
 // TenantPending returns true when an exclusive tenant operation exists whose
-// full scope is not yet reflected in the job queue — i.e. an apply-mode redaction batch that
-// gates compaction and retention. A dry-run batch writes nothing and is not exclusive, so it does
+// full scope is not yet reflected in the job queue — i.e. an apply-mode redaction batch. It gates
+// retention for the whole tenant; compaction is gated per block through BlockGate. A dry-run batch writes nothing and is not exclusive, so it does
 // not make a tenant pending (use GetBatch != nil for a mode-agnostic existence check). Delegates
 // to the batch store.
 func (w *Work) TenantPending(tenantID string) bool {
 	return w.batches.hasBlockingBatch(tenantID)
 }
 
-// TenantPendingWindow is TenantPending plus the pending batch's window, so a caller can scope
-// its gate to blocks overlapping the window. A zero window means the whole tenant.
-func (w *Work) TenantPendingWindow(tenantID string) (tempodb.RedactionWindow, bool) {
-	return w.batches.blockingWindow(tenantID)
+// BlockGate returns a predicate reporting whether a block is held back by the tenant's pending
+// redaction batch, or nil when nothing gates the tenant (the same condition as TenantPending). The
+// predicate covers blocks overlapping the batch's window, or every block when the batch has none; a
+// block with an unusable time range counts as overlapping. It is a snapshot of the window taken now.
+func (w *Work) BlockGate(tenantID string) func(*backend.BlockMeta) bool {
+	start, end, ok := w.batches.blockingWindow(tenantID)
+	if !ok {
+		return nil
+	}
+	window := tempodb.RedactionWindow{StartNano: start, EndNano: end}
+	return func(meta *backend.BlockMeta) bool {
+		overlaps, _ := window.OverlapsBlock(meta)
+		return overlaps
+	}
+}
+
+// BatchSkipsJob reports whether the tenant's batch recorded the compaction job as skipped at
+// submission: its blocks have no redaction job, and the rescan covers them once the job finishes.
+func (w *Work) BatchSkipsJob(tenantID, jobID string) bool {
+	return w.batches.skipsJob(tenantID, jobID)
 }
 
 // runningBlockKeys returns pendingBlockKey strings for every block referenced by j.

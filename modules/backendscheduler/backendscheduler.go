@@ -302,6 +302,17 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 					s.work.UnregisterJob(j)
 					drop = true
 				}
+			case tempopb.JobType_JOB_TYPE_COMPACTION:
+				// A redaction batch may have been submitted after this job was emitted. Drop a job
+				// that would compact blocks the batch is redacting, and release its registration so
+				// the provider can emit a fresh job once the batch completes.
+				if s.compactionHeldByBatch(j) {
+					level.Debug(log.Logger).Log("msg", "dropping compaction job: input held by redaction batch",
+						"job_id", j.ID, "tenant", j.Tenant())
+					metricJobsDropped.WithLabelValues(j.Tenant(), j.GetType().String()).Inc()
+					s.work.UnregisterJob(j)
+					drop = true
+				}
 			case tempopb.JobType_JOB_TYPE_REDACTION:
 				// Resolve trace IDs from the batch manifest.
 				// Drop if the batch no longer exists (cancelled or already cleaned up).
@@ -358,6 +369,29 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 
 		return resp, nil
 	}
+}
+
+// compactionHeldByBatch reports whether the tenant's pending redaction batch holds back a compaction
+// job: an input is gated, or is no longer in the blocklist so cannot be placed. A job the batch
+// recorded as skipped at submission is never held back: its blocks have no redaction job, and the
+// rescan covers its output once it finishes.
+func (s *BackendScheduler) compactionHeldByBatch(j *work.Job) bool {
+	tenant := j.Tenant()
+	gate := s.work.BlockGate(tenant)
+	if gate == nil || s.work.BatchSkipsJob(tenant, j.ID) {
+		return false
+	}
+
+	metas := make(map[string]*backend.BlockMeta)
+	for _, m := range s.store.BlockMetas(tenant) {
+		metas[m.BlockID.String()] = m
+	}
+	for _, id := range j.GetCompactionInput() {
+		if m, ok := metas[id]; !ok || gate(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxStackProviders is how many providers' select cases fit in nextProviderJob's stack buffer.
@@ -765,7 +799,7 @@ func (s *BackendScheduler) cleanupBatchIfDone(ctx context.Context, tenantID stri
 }
 
 // enterQuiescence records the quiesce-until deadline (now + quiescenceSweeps × MaintenanceInterval)
-// once, leaving compaction disabled until then. It mutates in-memory state only; the caller flushes.
+// once, leaving the batch's compaction hold in place until then. It mutates in-memory state only; the caller flushes.
 func (s *BackendScheduler) enterQuiescence(tenantID string) {
 	until := time.Now().Add(quiescenceSweeps * s.cfg.MaintenanceInterval)
 	s.work.SetBatchQuiesceUntil(tenantID, until.UnixNano())

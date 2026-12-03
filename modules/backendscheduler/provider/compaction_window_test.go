@@ -39,11 +39,12 @@ func writeTenantBlocksWithRanges(ctx context.Context, t *testing.T, w backend.Wr
 
 const gatingTenant = "gating-tenant"
 
-var (
-	day = func(d int, h int) time.Time { return time.Date(2026, 1, d, h, 0, 0, 0, time.UTC) }
-	// gatingWindow covers Jan 10-20, so blocks on Jan 2 are out of it and blocks on Jan 15 are in it.
-	gatingWindow = tempodb.RedactionWindow{StartNano: day(10, 0).UnixNano(), EndNano: day(20, 0).UnixNano()}
-)
+func gatingTime(day, hour int) time.Time { return time.Date(2026, 1, day, hour, 0, 0, 0, time.UTC) }
+
+// gatingWindow covers Jan 10-20, so blocks on Jan 2 are out of it and blocks on Jan 15 are in it.
+func gatingWindow() tempodb.RedactionWindow {
+	return tempodb.RedactionWindow{StartNano: gatingTime(10, 0).UnixNano(), EndNano: gatingTime(20, 0).UnixNano()}
+}
 
 type gatingFixture struct {
 	p       *CompactionProvider
@@ -68,8 +69,8 @@ func newGatingFixture(ctx context.Context, t *testing.T, extra func(backend.Writ
 	bw := backend.NewWriter(ww)
 	var outRanges, inRanges [][2]time.Time
 	for i := range 4 {
-		outRanges = append(outRanges, [2]time.Time{day(2, 1), day(2, 1).Add(time.Duration(i) * time.Minute)})
-		inRanges = append(inRanges, [2]time.Time{day(15, 1), day(15, 1).Add(time.Duration(i) * time.Minute)})
+		outRanges = append(outRanges, [2]time.Time{gatingTime(2, 1), gatingTime(2, 1).Add(time.Duration(i) * time.Minute)})
+		inRanges = append(inRanges, [2]time.Time{gatingTime(15, 1), gatingTime(15, 1).Add(time.Duration(i) * time.Minute)})
 	}
 	f := &gatingFixture{out: map[string]struct{}{}, in: map[string]struct{}{}}
 	for _, id := range writeTenantBlocksWithRanges(ctx, t, bw, gatingTenant, outRanges) {
@@ -121,7 +122,7 @@ func TestCompactionProvider_WindowBatchExcludesInWindowBlocks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	f := newGatingFixture(ctx, t, nil)
-	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
+	f.addBatch(t, gatingWindow(), tempopb.RedactionMode_REDACTION_MODE_APPLY)
 
 	sel, blocklistLen := f.p.newBlockSelector(gatingTenant)
 	require.Equal(t, len(f.out), blocklistLen, "only out-of-window blocks are candidates")
@@ -148,7 +149,7 @@ func TestCompactionProvider_DryRunBatchDoesNotGate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	f := newGatingFixture(ctx, t, nil)
-	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_DRY_RUN)
+	f.addBatch(t, gatingWindow(), tempopb.RedactionMode_REDACTION_MODE_DRY_RUN)
 
 	_, blocklistLen := f.p.newBlockSelector(gatingTenant)
 	require.Equal(t, len(f.out)+len(f.in), blocklistLen)
@@ -161,95 +162,37 @@ func TestCompactionProvider_IndeterminateBlockIsExcluded(t *testing.T) {
 		// No recorded times: what a block completed from a replayed WAL carries.
 		writeTenantBlocks(ctx, t, w, gatingTenant, 1)
 	})
-	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
+	f.addBatch(t, gatingWindow(), tempopb.RedactionMode_REDACTION_MODE_APPLY)
 
 	_, blocklistLen := f.p.newBlockSelector(gatingTenant)
 	require.Equal(t, len(f.out), blocklistLen, "a block whose range cannot be judged must be treated as in-window")
 }
 
-func TestJobTouchesWindow(t *testing.T) {
-	blk := func(start, end time.Time) *backend.BlockMeta {
-		return &backend.BlockMeta{BlockID: backend.NewUUID(), StartTime: start, EndTime: end}
-	}
-	outA, outB := blk(day(2, 1), day(2, 2)), blk(day(3, 1), day(3, 2))
-	in := blk(day(15, 1), day(15, 2))
-	// Ends 0.5s before the window opens: inside the one-second padding, so still in scope.
-	edge := blk(day(9, 0), day(10, 0).Add(-500*time.Millisecond))
-
-	metas := map[string]*backend.BlockMeta{}
-	for _, m := range []*backend.BlockMeta{outA, outB, in, edge} {
-		metas[m.BlockID.String()] = m
-	}
-	job := func(ms ...*backend.BlockMeta) *work.Job {
-		var ids []string
-		for _, m := range ms {
-			ids = append(ids, m.BlockID.String())
-		}
-		return &work.Job{ID: "j", Type: tempopb.JobType_JOB_TYPE_COMPACTION, JobDetail: tempopb.JobDetail{Tenant: gatingTenant, Compaction: &tempopb.CompactionDetail{Input: ids}}}
-	}
-
-	require.False(t, jobTouchesWindow(job(outA, outB), metas, gatingWindow), "all inputs out of window")
-	require.True(t, jobTouchesWindow(job(outA, in), metas, gatingWindow), "one in-window input")
-	require.True(t, jobTouchesWindow(job(outA, edge), metas, gatingWindow), "input within the padding of the window start")
-	require.True(t, jobTouchesWindow(job(outA, blk(day(2, 1), day(2, 2))), metas, gatingWindow), "input absent from the snapshot fails closed")
-}
-
-func TestCompactionProvider_GatedByRedaction(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	f := newGatingFixture(ctx, t, nil)
-
-	f.p.curMetas = map[string]*backend.BlockMeta{}
-	for _, m := range f.p.store.BlockMetas(gatingTenant) {
-		f.p.curMetas[m.BlockID.String()] = m
-	}
-	jobOver := func(ids map[string]struct{}) *work.Job {
-		var in []string
-		for id := range ids {
-			in = append(in, id)
-		}
-		return &work.Job{ID: "j", Type: tempopb.JobType_JOB_TYPE_COMPACTION, JobDetail: tempopb.JobDetail{Tenant: gatingTenant, Compaction: &tempopb.CompactionDetail{Input: in}}}
-	}
-
-	require.False(t, f.p.gatedByRedaction(gatingTenant, jobOver(f.in)), "no batch gates nothing")
-
-	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
-	require.True(t, f.p.gatedByRedaction(gatingTenant, jobOver(f.in)), "in-window job is gated")
-	require.False(t, f.p.gatedByRedaction(gatingTenant, jobOver(f.out)), "out-of-window job is free")
-
-	f.w.RemoveBatch(gatingTenant)
-	f.addBatch(t, tempodb.RedactionWindow{}, tempopb.RedactionMode_REDACTION_MODE_APPLY)
-	require.True(t, f.p.gatedByRedaction(gatingTenant, jobOver(f.out)), "unwindowed batch gates every job")
-}
-
-// A batch in quiescence (jobs done, batch not yet removed) still gates in-window blocks.
-func TestCompactionProvider_WindowedBatchGatesDuringQuiescence(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	f := newGatingFixture(ctx, t, nil)
-	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
-	f.w.SetBatchQuiesceUntil(gatingTenant, time.Now().Add(time.Hour).UnixNano())
-
-	sel, blocklistLen := f.p.newBlockSelector(gatingTenant)
-	require.Equal(t, len(f.out), blocklistLen)
-	for _, m := range drain(sel) {
-		_, isOut := f.out[m.BlockID.String()]
-		require.True(t, isOut, "in-window block %s offered during quiescence", m.BlockID)
-	}
-}
-
 // End to end through the provider loop: with a windowed batch active, jobs are still emitted, and none
-// touches the window.
+// compacts an in-window block.
 func TestCompactionProvider_LoopEmitsNoJobTouchingWindow(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	f := newGatingFixture(ctx, t, nil)
-	f.addBatch(t, gatingWindow, tempopb.RedactionMode_REDACTION_MODE_APPLY)
+	f.addBatch(t, gatingWindow(), tempopb.RedactionMode_REDACTION_MODE_APPLY)
 
+	// The provider keeps running after it has emitted everything, so read until it goes quiet.
 	var jobs []*work.Job
-	for job := range f.p.Start(ctx) {
-		jobs = append(jobs, job)
-		require.NoError(t, f.w.AddJob(job))
+	jobCh := f.p.Start(ctx)
+	wait := 5 * time.Second // the first job needs a poll notification
+read:
+	for {
+		select {
+		case job, ok := <-jobCh:
+			if !ok {
+				break read
+			}
+			jobs = append(jobs, job)
+			require.NoError(t, f.w.AddJob(job))
+			wait = 500 * time.Millisecond
+		case <-time.After(wait):
+			break read
+		}
 	}
 
 	require.NotEmpty(t, jobs, "out-of-window blocks must still be compacted during the batch")
