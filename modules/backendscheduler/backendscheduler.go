@@ -551,8 +551,8 @@ func (s *BackendScheduler) SubmitRedaction(ctx context.Context, req *tempopb.Sub
 	var outOfWindowBlocks, indeterminateBlocks int
 	for _, meta := range metas {
 		// Skip blocks whose data range falls outside the requested window (no job created). Keyed
-		// on the block's real StartTime/EndTime — see blockOverlapsWindow on why not CompactedTime.
-		overlaps, indeterminate := blockOverlapsWindow(meta, req.StartTimeUnixNano, req.EndTimeUnixNano)
+		// on the block's real StartTime/EndTime — see RedactionWindow.OverlapsBlock on why not CompactedTime.
+		overlaps, indeterminate := tempodb.RedactionWindow{StartNano: req.StartTimeUnixNano, EndNano: req.EndTimeUnixNano}.OverlapsBlock(meta)
 		if !overlaps {
 			outOfWindowBlocks++
 			continue
@@ -907,7 +907,7 @@ func (s *BackendScheduler) performRescan(ctx context.Context, batch *tempopb.Red
 			// property: an output merging an in-window input still overlaps, and the per-block scan bound
 			// is what actually limits deletion. An unknown block is treated as in scope.
 			if m, known := metaByID[blockID]; known {
-				if overlaps, _ := blockOverlapsWindow(m, rescanWindow.StartNano, rescanWindow.EndNano); !overlaps {
+				if overlaps, _ := rescanWindow.OverlapsBlock(m); !overlaps {
 					level.Debug(log.Logger).Log("msg", "redaction rescan: output block outside the window; not enqueued",
 						"tenant", tenantID, "batch_id", batchID, "block_id", blockID)
 					continue
