@@ -67,6 +67,7 @@ type CompactionProvider struct {
 	curPriority        *tenantselector.PriorityQueue
 	curTenant          *tenantselector.Item
 	curSelector        blockselector.CompactionBlockSelector
+	curMetas           map[string]*backend.BlockMeta // block snapshot for the redaction recheck; built lazily, cleared with the tenant
 	lastPrioritizeTime time.Time
 }
 
@@ -111,6 +112,7 @@ func (p *CompactionProvider) Start(ctx context.Context) <-chan *work.Job {
 				attribute.Int("job_count", curTenantJobCount),
 			))
 			p.curSelector = nil
+			p.curMetas = nil
 			p.curTenant = nil
 			curTenantJobCount = 0
 			span.End()
@@ -166,11 +168,11 @@ func (p *CompactionProvider) Start(ctx context.Context) <-chan *work.Job {
 			// Re-check after job creation: a batch may have been submitted while we were
 			// draining the selector that was built before the submission. Discard the job
 			// before it enters the recent-jobs cache or the channel.
-			// TenantPending is true for the full batch lifetime (submission → cleanup),
-			// which subsumes the HasJobsForTenant(REDACTION) condition.
-			if p.sched.TenantPending(p.curTenant.Value()) {
+			// A pending batch lasts from submission to cleanup, which subsumes the
+			// HasJobsForTenant(REDACTION) condition.
+			if p.gatedByRedaction(p.curTenant.Value(), job) {
 				level.Info(p.logger).Log("msg", "redaction batch submitted for tenant since selector was built; abandoning remaining compaction jobs", "tenant", p.curTenant.Value())
-				span.AddEvent("tenant has active redaction batch")
+				span.AddEvent("job touches active redaction window")
 				reset()
 				continue
 			}
@@ -442,13 +444,51 @@ func (p *CompactionProvider) newBlockSelectorForMeasurement(tenantID string) (bl
 	), len(blocklist)
 }
 
+// jobTouchesWindow reports whether any input of a compaction job overlaps the window. An input absent
+// from metas is treated as overlapping: a block we cannot place must not be compacted into an
+// unredacted output.
+func jobTouchesWindow(job *work.Job, metas map[string]*backend.BlockMeta, window tempodb.RedactionWindow) bool {
+	for _, id := range job.GetCompactionInput() {
+		m, ok := metas[id]
+		if !ok {
+			return true
+		}
+		if overlaps, _ := window.OverlapsBlock(m); overlaps {
+			return true
+		}
+	}
+	return false
+}
+
+// gatedByRedaction reports whether an active redaction batch forbids this compaction job: always when
+// the batch has no window, otherwise when an input overlaps it.
+func (p *CompactionProvider) gatedByRedaction(tenantID string, job *work.Job) bool {
+	window, pending := p.sched.TenantPendingWindow(tenantID)
+	if !pending {
+		return false
+	}
+	if window.IsZero() {
+		return true
+	}
+	if p.curMetas == nil {
+		metas := p.store.BlockMetas(tenantID)
+		p.curMetas = make(map[string]*backend.BlockMeta, len(metas))
+		for _, m := range metas {
+			p.curMetas[m.BlockID.String()] = m
+		}
+	}
+	return jobTouchesWindow(job, p.curMetas, window)
+}
+
 func (p *CompactionProvider) newBlockSelector(tenantID string) (blockselector.CompactionBlockSelector, int) {
-	// Do not start new compaction jobs for a tenant with an active redaction batch.
-	// Compacting blocks during a live batch would produce output blocks not yet
-	// covered by any pending redaction job. This guarantees that at most one rescan
-	// is needed per batch: once the originally-skipped compaction jobs finish and
-	// the rescan fires, no further compaction can have created uncovered blocks.
-	if p.sched.TenantPending(tenantID) {
+	// While an apply-mode redaction batch is active, do not compact blocks overlapping its window:
+	// compacting them would produce output blocks not yet covered by any redaction job. Out-of-window
+	// blocks cannot hold in-window data, so they compact freely. A batch with no window gates the whole
+	// tenant. This keeps the guarantee that at most one rescan is needed per batch: once the
+	// originally-skipped compaction jobs finish and the rescan fires, no further compaction can have
+	// created uncovered blocks in the window.
+	redactWindow, pending := p.sched.TenantPendingWindow(tenantID)
+	if pending && redactWindow.IsZero() {
 		return blockselector.NewTimeWindowBlockSelector(
 			nil,
 			p.cfg.Compactor.MaxCompactionRange,
@@ -479,6 +519,12 @@ func (p *CompactionProvider) newBlockSelector(tenantID string) (blockselector.Co
 		}
 		if _, ok := busyBlocks[block.BlockID.String()]; ok {
 			continue
+		}
+		if pending {
+			// Indeterminate ranges count as overlapping, so they are held back too.
+			if overlaps, _ := redactWindow.OverlapsBlock(block); overlaps {
+				continue
+			}
 		}
 		blocklist = append(blocklist, block)
 	}
