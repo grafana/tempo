@@ -90,8 +90,9 @@ var cli struct {
 	} `cmd:""`
 
 	View struct {
-		Schema  viewSchemaCmd `cmd:"" help:"View parquet schema"`
-		Heatmap heatmapCmd    `cmd:"" help:"Interactive TUI showing where a TraceQL query matches within a vParquet5 block"`
+		Schema         viewSchemaCmd         `cmd:"" help:"View parquet schema"`
+		Heatmap        heatmapCmd            `cmd:"" help:"Interactive TUI showing where a TraceQL query matches within a vParquet5 block"`
+		AttributeIndex viewAttributeIndexCmd `cmd:"" help:"Inspect an experimental key-major attribute index"`
 	} `cmd:""`
 
 	Benchmark struct {
@@ -101,7 +102,8 @@ var cli struct {
 	} `cmd:""`
 
 	Gen struct {
-		AttrIndex attrIndexCmd `cmd:"" help:"Generate an attribute index for a parquet block (EXPERIMENTAL)"`
+		AttrIndex         attrIndexCmd         `cmd:"" help:"Generate an attribute index for a parquet block (EXPERIMENTAL)"`
+		KeyMajorAttrIndex keyMajorAttrIndexCmd `cmd:"" help:"Generate a key-major attribute index for a vParquet5 block (EXPERIMENTAL)"`
 	} `cmd:""`
 
 	Query struct {
