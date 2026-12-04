@@ -317,14 +317,14 @@ func (s *Store) expireDroppedSpanSides() {
 		return
 	}
 	now := time.Now().UnixNano()
-	expired := 0
 	for k, expiration := range s.d {
 		if now >= expiration {
 			delete(s.d, k)
-			expired++
+			// Release each slot as it is freed: other shards check the shared
+			// count while this one is being swept.
+			s.droppedSides.Add(-1)
 		}
 	}
-	s.droppedSides.Add(-int64(expired))
 }
 
 func (s *Store) hasDroppedCounterpart(key edgeKey, side Side) bool {
