@@ -204,6 +204,9 @@ func (s *asyncSearchSharder) backendRequests(ctx context.Context, tenantID strin
 	endT := time.Unix(int64(end), 0)
 
 	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), startT, endT, acceptAllBlocks)
+	if len(blocks) > 0 {
+		startJobCostQuery(ctx, s.estimator, jobcost.OpSearch, tenantID)
+	}
 
 	// calculate metrics to return to the caller
 	resp.TotalBlocks = len(blocks)
@@ -410,7 +413,7 @@ func buildBackendRequests(ctx context.Context, tenantID string, parent pipeline.
 		key := searchJobCacheKey(tenantID, queryHash, startTime, endTime, m, startPage, pages)
 		pipelineR.SetCacheKey(key)
 		pipelineR.SetResponseData(firstShardIdx + shard)
-		pipelineR.SetCost(blockJobCost(estimator, jobcost.OpSearch, m, startPage, pages))
+		pipelineR.SetCost(blockJobCost(estimator, jobcost.OpSearch, tenantID, m, startPage, pages))
 
 		select {
 		case reqCh <- pipelineR:

@@ -1301,13 +1301,19 @@ query_frontend:
     job_cost:
         # Calibrate the estimates for jobs that read blocks with the bytes the jobs actually read.
         calibration:
-            # If disabled, the estimates use predefined constant values.
+            # If disabled, the estimates use predefined constant values: search and metrics jobs are estimated
+            # to read 10% of the bytes of the blocks they cover, metadata jobs 5%.
             [enabled: <bool> | default = true]
 
-            # Limits of the share of the bytes of a block that search, metadata and metrics jobs are estimated
-            # to read. Must satisfy 0 < min_factor <= max_factor <= 1. Raise max_factor for small blocks.
+            # Limits of the bytes that search, metadata and metrics jobs are estimated to read per byte of the
+            # blocks they cover. Must satisfy 0 < min_factor <= max_factor <= 100. Values above 1 allow for jobs
+            # that read more than the size of their blocks, for example small blocks with a large fixed overhead.
             [min_factor: <float> | default = 0.001]
-            [max_factor: <float> | default = 0.1]
+            [max_factor: <float> | default = 10]
+
+            # Calibrate a factor for each tenant, used for the jobs of the tenant once it ran enough queries.
+            # The factor calibrated with the jobs of all tenants is the fallback. Requires enabled.
+            [per_tenant: <bool> | default = true]
 
         # Fixed estimate in bytes for jobs that read recent data from the live stores.
         # Set to 0 to not estimate these jobs.

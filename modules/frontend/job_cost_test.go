@@ -2,17 +2,20 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/gogo/protobuf/proto"
 	"github.com/grafana/dskit/user"
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
 	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
+	"github.com/grafana/tempo/v3/pkg/blockboundary"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/prometheus/client_golang/prometheus"
@@ -40,21 +43,21 @@ func TestBlockJobCost(t *testing.T) {
 			name:      "whole block",
 			estimator: newTestEstimator(),
 			pages:     100,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Base: 1000, Estimate: 10},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1000, Estimate: 100},
 		},
 		{
 			name:      "part of the block",
 			estimator: newTestEstimator(),
 			startPage: 10,
 			pages:     20,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Base: 200, Estimate: 2},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 20},
 		},
 		{
 			name:      "last job is cut off at the end of the block",
 			estimator: newTestEstimator(),
 			startPage: 90,
 			pages:     40,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Base: 100, Estimate: 1},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 100, Estimate: 10},
 		},
 		{
 			name:      "no estimator",
@@ -66,7 +69,7 @@ func TestBlockJobCost(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.expected, blockJobCost(tc.estimator, jobcost.OpSearch, m, tc.startPage, tc.pages))
+			require.Equal(t, tc.expected, blockJobCost(tc.estimator, jobcost.OpSearch, "tenant", m, tc.startPage, tc.pages))
 		})
 	}
 }
@@ -74,10 +77,12 @@ func TestBlockJobCost(t *testing.T) {
 // costedResponse is a job response that carries the cost of its job, like the responses of the pipeline.
 type costedResponse struct {
 	slosTestResponse
-	cost jobcost.Cost
+	cost   jobcost.Cost
+	tenant string
 }
 
 func (r costedResponse) Cost() jobcost.Cost { return r.cost }
+func (r costedResponse) Tenant() string     { return r.tenant }
 
 func cacheHitResponse(cost jobcost.Cost) costedResponse {
 	return costedResponse{
@@ -133,6 +138,102 @@ func TestJobReporter(t *testing.T) {
 	require.InDelta(t, 2, liveRatio.GetSampleSum(), 1e-9)
 }
 
+func TestJobReporterTenantBytes(t *testing.T) {
+	block := func(source jobcost.Source, estimate uint64) jobcost.Cost {
+		return jobcost.Cost{Kind: jobcost.KindBlock, Source: source, Base: 1000, Estimate: estimate}
+	}
+	liveStore := jobcost.Cost{Kind: jobcost.KindLiveStore, Estimate: 20}
+
+	type job struct {
+		tenant    string
+		cost      jobcost.Cost
+		inspected uint64
+		cached    bool
+	}
+	type bytes struct{ estimated, inspected float64 }
+
+	tests := []struct {
+		name string
+		jobs []job
+		// per tenant and kind, and block jobs per factor source
+		wantBytes     map[[2]string]bytes
+		wantBlockJobs map[string]float64
+	}{
+		{
+			name: "block and live store jobs of one tenant",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 100},
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 5},
+				{tenant: "a", cost: liveStore, inspected: 40},
+			},
+			wantBytes: map[[2]string]bytes{
+				{"a", "block"}:      {estimated: 20, inspected: 105},
+				{"a", "live_store"}: {estimated: 20, inspected: 40},
+			},
+			wantBlockJobs: map[string]float64{"shared": 2},
+		},
+		{
+			name: "jobs that read nothing and jobs with an estimate of zero are counted",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceInitial, 10)},
+				{tenant: "a", cost: block(jobcost.SourceInitial, 0), inspected: 3},
+			},
+			wantBytes:     map[[2]string]bytes{{"a", "block"}: {estimated: 10, inspected: 3}},
+			wantBlockJobs: map[string]float64{"initial": 2},
+		},
+		{
+			name: "the jobs of a multi-tenant query count for their own tenant",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 1},
+				{tenant: "b", cost: block(jobcost.SourceSharedBounded, 30), inspected: 2},
+			},
+			wantBytes: map[[2]string]bytes{
+				{"a", "block"}: {estimated: 10, inspected: 1},
+				{"b", "block"}: {estimated: 30, inspected: 2},
+			},
+			wantBlockJobs: map[string]float64{"shared": 1, "shared_bounded": 1},
+		},
+		{
+			name: "cached jobs and jobs without a kind are not counted",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 100, cached: true},
+				{tenant: "a", cost: jobcost.Cost{Estimate: 5}, inspected: 7},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			estimator := newTestEstimator()
+			metrics := newTestJobCostMetrics(estimator, reg)
+			reporter := newJobReporter(jobcost.OpSearch, estimator, metrics)
+
+			c := combiner.NewSearchMetricsCombiner(reporter.option(context.Background(), "a|b"))
+			for _, j := range tc.jobs {
+				resp := costedResponse{cost: j.cost, tenant: j.tenant}
+				if j.cached {
+					resp = cacheHitResponse(j.cost)
+					resp.tenant = j.tenant
+				}
+				c.Combine(&tempopb.SearchMetrics{InspectedBytes: j.inspected}, resp)
+			}
+
+			require.Equal(t, len(tc.wantBytes), testutil.CollectAndCount(metrics.estimatedBytes))
+			require.Equal(t, len(tc.wantBytes), testutil.CollectAndCount(metrics.inspectedBytes))
+			for k, want := range tc.wantBytes {
+				require.InDelta(t, want.estimated, testutil.ToFloat64(metrics.estimatedBytes.WithLabelValues(k[0], "search", k[1])), 0, "%v", k)
+				require.InDelta(t, want.inspected, testutil.ToFloat64(metrics.inspectedBytes.WithLabelValues(k[0], "search", k[1])), 0, "%v", k)
+			}
+
+			require.Equal(t, len(tc.wantBlockJobs), testutil.CollectAndCount(metrics.blockJobs))
+			for source, want := range tc.wantBlockJobs {
+				require.InDelta(t, want, testutil.ToFloat64(metrics.blockJobs.WithLabelValues("search", source)), 0, source)
+			}
+		})
+	}
+}
+
 func TestJobReporterKinds(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	estimator := newTestEstimator()
@@ -142,17 +243,17 @@ func TestJobReporterKinds(t *testing.T) {
 	// the series of every kind with an estimate exist before the first job is reported
 	for _, kind := range []string{"block", "live_store"} {
 		labels := map[string]string{"op": "metadata", "kind": kind}
-		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", labels).GetHistogram().GetSampleCount())
+		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", labels).GetHistogram().GetSampleCount())
 	}
 
 	// a kind without metrics only observes the job
-	reporter.observeJob(10, jobcost.Cost{Kind: jobcost.Kind(99), Estimate: 5})
-	reporter.observeJob(10, jobcost.Cost{Kind: jobcost.KindNone, Estimate: 5})
+	reporter.observeJob("tenant", 10, jobcost.Cost{Kind: jobcost.Kind(99), Estimate: 5})
+	reporter.observeJob("tenant", 10, jobcost.Cost{Kind: jobcost.KindNone, Estimate: 5})
 
 	require.Equal(t, uint64(2), histogramOf(t, metrics.jobInspected.WithLabelValues("metadata")).GetSampleCount())
 	for _, kind := range []string{"block", "live_store"} {
 		labels := map[string]string{"op": "metadata", "kind": kind}
-		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", labels).GetHistogram().GetSampleCount())
+		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", labels).GetHistogram().GetSampleCount())
 	}
 }
 
@@ -166,28 +267,28 @@ func TestJobReporterCalibratesTheEstimator(t *testing.T) {
 
 	c := combiner.NewSearchMetricsCombiner(reporter.option(context.Background(), "tenant-a"))
 	initial := estimator.Factor(jobcost.OpSearch)
-	require.InDelta(t, 0.01, initial, 1e-12)
-	require.InDelta(t, initial, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-12)
+	require.InDelta(t, 0.1, initial, 1e-12)
+	require.InDelta(t, initial, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
 
 	// jobs that do not say how much a block job reads do not calibrate the estimator
 	for range 2 * 100 {
 		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 1_000_000}, costedResponse{cost: estimator.LiveStore()}) // live store jobs
-		c.Combine(nil, costedResponse{cost: estimator.Block(jobcost.OpSearch, 1000)})                             // jobs without metrics
-		c.Combine(&tempopb.SearchMetrics{}, cacheHitResponse(estimator.Block(jobcost.OpSearch, 1000)))            // cached jobs
+		c.Combine(nil, costedResponse{cost: estimator.Block(jobcost.OpSearch, "tenant", 1000)})                   // jobs without metrics
+		c.Combine(&tempopb.SearchMetrics{}, cacheHitResponse(estimator.Block(jobcost.OpSearch, "tenant", 1000)))  // cached jobs
 		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 5}, slosTestResponse{})                                  // jobs without a cost
 	}
 	require.Equal(t, initial, estimator.Factor(jobcost.OpSearch))
 
 	// block jobs read 5% of the bytes they cover, the factor follows after enough of them
 	for range 100 {
-		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 50}, costedResponse{cost: estimator.Block(jobcost.OpSearch, 1000)})
+		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 50}, costedResponse{cost: estimator.Block(jobcost.OpSearch, "tenant", 1000)})
 	}
 	require.InDelta(t, 0.05, estimator.Factor(jobcost.OpSearch), 1e-9)
-	require.InDelta(t, 0.05, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-9)
+	require.InDelta(t, 0.05, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-9)
 
 	// the other ops are not affected
-	require.InDelta(t, 0.01, estimator.Factor(jobcost.OpMetrics), 1e-12)
-	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "metrics"), 1e-12)
+	require.InDelta(t, 0.1, estimator.Factor(jobcost.OpMetrics), 1e-12)
+	require.InDelta(t, 0.1, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "metrics"), 1e-12)
 }
 
 func TestJobCostFactorMetrics(t *testing.T) {
@@ -217,18 +318,18 @@ func TestJobCostFactorMetrics(t *testing.T) {
 
 	// the factors of the ops that read a share of the bytes of the blocks and the bytes per block of trace by id
 	// have different units and are separate metrics
-	require.ElementsMatch(t, []string{"search", "metadata", "metrics"}, opsOf("tempo_query_frontend_job_cost_factor"))
-	require.Equal(t, []string{"traces"}, opsOf("tempo_query_frontend_job_cost_bytes_per_block"))
+	require.ElementsMatch(t, []string{"search", "metadata", "metrics"}, opsOf("tempo_query_frontend_job_cost_shared_factor"))
+	require.Equal(t, []string{"traces"}, opsOf("tempo_query_frontend_job_cost_shared_bytes_per_block"))
 
-	require.InDelta(t, 128*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_bytes_per_block", "traces"), 1e-9)
+	require.InDelta(t, 128*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_bytes_per_block", "traces"), 1e-9)
 
 	// the bytes per block follow the calibration
 	reporter := newJobReporter(jobcost.OpTraceByID, estimator, metrics)
 	for range 2 * 100 {
-		reporter.observeJob(3*100*1024, estimator.Block(jobcost.OpTraceByID, 3))
+		reporter.observeJob("tenant", 3*100*1024, estimator.Block(jobcost.OpTraceByID, "tenant", 3))
 	}
-	require.InDelta(t, 100*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_bytes_per_block", "traces"), 1e-6)
-	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-12)
+	require.InDelta(t, 100*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_bytes_per_block", "traces"), 1e-6)
+	require.InDelta(t, 0.1, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
 }
 
 // newTestJobCostMetrics returns metrics that do not share the inspected bytes with the metrics of the frontend.
@@ -302,18 +403,236 @@ func TestFrontendTagsReportsJobCosts(t *testing.T) {
 	f.SearchTagsV2Handler.ServeHTTP(resp, req)
 	require.Equal(t, http.StatusOK, resp.Code)
 
-	// one block job that covers the whole block and is estimated to read 1% of it, the job reads 1 byte
+	// one block job that covers the whole block and is estimated to read 5% of it, the job reads 1 byte
 	block := map[string]string{"op": "metadata", "kind": "block"}
-	ratio := metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", block).GetHistogram()
+	ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", block).GetHistogram()
 	require.Equal(t, uint64(1), ratio.GetSampleCount())
-	require.InDelta(t, 1.0/(defaultTargetBytesPerRequest/100), ratio.GetSampleSum(), 1e-9)
+	require.InDelta(t, 1.0/(defaultTargetBytesPerRequest/20), ratio.GetSampleSum(), 1e-9)
 
 	// the other ops did not report any job
 	for _, op := range []string{traceByIDOp, searchOp, metricsOp} {
 		for _, kind := range []string{"block", "live_store"} {
 			labels := map[string]string{"op": op, "kind": kind}
-			ratio := metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", labels).GetHistogram()
+			ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", labels).GetHistogram()
 			require.Zero(t, ratio.GetSampleCount(), "op %s kind %s", op, kind)
+		}
+	}
+}
+
+// The block jobs of a tenant are estimated with its own factor from its 5th query on. The sharder starts each query
+// once per tenant, also for each tenant of a multi-tenant query.
+func TestFrontendTagsUsesTenantJobCost(t *testing.T) {
+	reg := prometheus.NewRegistry()
+
+	// 5 blocks of one job each
+	rdr := &mockReader{}
+	for i := range 5 {
+		rdr.metas = append(rdr.metas, &backend.BlockMeta{
+			StartTime:    time.Unix(15, 0),
+			EndTime:      time.Unix(16, 0),
+			Size_:        defaultTargetBytesPerRequest,
+			TotalRecords: 1,
+			BlockID:      backend.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)),
+		})
+	}
+	f := frontendWithSettingsAndRegisterer(t, &mockRoundTripper{
+		responseFn: func() proto.Message {
+			return &tempopb.SearchTagsV2Response{Metrics: &tempopb.MetadataMetrics{InspectedBytes: 1}}
+		},
+	}, rdr, nil, nil, nil, reg)
+
+	query := func(orgID string) {
+		req := httptest.NewRequest("GET", "/api/v2/search/tags?start=10&end=20&scope=resource", nil)
+		req = req.WithContext(user.InjectOrgID(req.Context(), orgID))
+		resp := httptest.NewRecorder()
+		f.SearchTagsV2Handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusOK, resp.Code)
+	}
+
+	// counter sums the series of name that have all of labels, 0 if there are none
+	counter := func(name string, labels map[string]string) float64 {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+
+		var sum float64
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+			for _, m := range family.GetMetric() {
+				matches := true
+				for _, l := range m.GetLabel() {
+					if v, ok := labels[l.GetName()]; ok && v != l.GetValue() {
+						matches = false
+					}
+				}
+				if matches {
+					sum += m.GetCounter().GetValue()
+				}
+			}
+		}
+		return sum
+	}
+	jobs := func(factor string) float64 {
+		return counter("tempo_query_frontend_job_cost_block_jobs_total", map[string]string{"op": "metadata", "factor": factor})
+	}
+	estimated := func(tenant string) float64 {
+		return counter("tempo_query_frontend_job_cost_estimated_bytes_total", map[string]string{"tenant": tenant, "op": "metadata", "kind": "block"})
+	}
+
+	// 4 queries of both tenants: each has 20 jobs, but too few queries
+	for range 4 {
+		query("a|b")
+	}
+	require.Equal(t, 40.0, jobs("initial"))
+	require.Zero(t, jobs("tenant")+jobs("tenant_bounded"))
+
+	// the 5th query of a tenant uses its factor. The jobs read 1 byte each, so the factor is limited to a tenth of
+	// the shared factor, which is still the initial one.
+	for i, tenant := range []string{"a", "b"} {
+		before := estimated(tenant)
+		query(tenant)
+		require.Equal(t, float64(5*(i+1)), jobs("tenant_bounded"))
+		require.InDelta(t, 5*0.005*defaultTargetBytesPerRequest, estimated(tenant)-before, 5)
+	}
+
+	// a new tenant gets the shared factor
+	query("c")
+	require.Equal(t, 45.0, jobs("initial"))
+	require.InDelta(t, 5*0.05*defaultTargetBytesPerRequest, estimated("c"), 5)
+}
+
+// Each sharder starts a query for the estimator once per query that has blocks to read and reports its jobs.
+func TestShardersStartQuery(t *testing.T) {
+	const tenant = "test"
+	now := time.Now()
+	block := &backend.BlockMeta{
+		BlockID:           backend.MustParse("00000000-0000-0000-0000-000000000001"),
+		Size_:             1000,
+		TotalRecords:      100,
+		StartTime:         now.Add(-2 * time.Hour),
+		EndTime:           now.Add(-time.Hour),
+		ReplicationFactor: backend.MetricsGeneratorReplicationFactor, // metrics only read RF1 blocks
+	}
+	parent := func(ctx context.Context) pipeline.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		return pipeline.NewHTTPRequest(r.WithContext(user.InjectOrgID(ctx, tenant)))
+	}
+	drain := func(reqCh <-chan pipeline.Request) {
+		for range reqCh {
+		}
+	}
+	start, end := now.Add(-3*time.Hour), now
+
+	tests := []struct {
+		name string
+		op   jobcost.Op
+		run  func(t *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader)
+	}{
+		{
+			name: "search",
+			op:   jobcost.OpSearch,
+			run: func(_ *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := &asyncSearchSharder{
+					cfg:       SearchSharderConfig{TargetBytesPerRequest: 1000, MostRecentShards: defaultMostRecentShards, QueryBackendAfter: 15 * time.Minute},
+					reader:    reader,
+					estimator: e,
+				}
+				reqCh := make(chan pipeline.Request)
+				searchReq := &tempopb.SearchRequest{Query: "{}", Start: uint32(start.Unix()), End: uint32(end.Unix())}
+				s.backendRequests(ctx, tenant, parent(ctx), searchReq, &combiner.SearchJobResponse{}, reqCh, func(error) {})
+				drain(reqCh)
+			},
+		},
+		{
+			name: "metadata",
+			op:   jobcost.OpMetadata,
+			run: func(_ *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := searchTagSharder{
+					cfg:       SearchSharderConfig{TargetBytesPerRequest: 1000, QueryBackendAfter: 15 * time.Minute},
+					reader:    reader,
+					estimator: e,
+					logger:    log.NewNopLogger(),
+				}
+				reqCh := make(chan pipeline.Request)
+				s.backendRequests(ctx, tenant, parent(ctx), &fakeReq{startValue: uint32(start.Unix()), endValue: uint32(end.Unix())}, reqCh, func(error) {})
+				drain(reqCh)
+			},
+		},
+		{
+			name: "metrics",
+			op:   jobcost.OpMetrics,
+			run: func(_ *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := &queryRangeSharder{
+					cfg:       QueryRangeSharderConfig{StreamingShards: defaultMostRecentShards},
+					reader:    reader,
+					estimator: e,
+					logger:    log.NewNopLogger(),
+				}
+				reqCh := make(chan pipeline.Request)
+				req := tempopb.QueryRangeRequest{Query: "{} | rate()", Start: uint64(start.UnixNano()), End: uint64(end.UnixNano()), Step: uint64(time.Minute)}
+				s.backendRequests(ctx, tenant, parent(ctx), req, now.Add(-15*time.Minute), 1000, reqCh, &combiner.QueryRangeJobResponse{})
+				drain(reqCh)
+			},
+		},
+		{
+			name: "trace by id",
+			op:   jobcost.OpTraceByID,
+			run: func(t *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := &asyncTraceSharder{
+					cfg:             &TraceByIDConfig{QueryShards: 3},
+					reader:          reader,
+					blockBoundaries: blockboundary.CreateBlockBoundaries(2),
+					estimator:       e,
+				}
+				_, err := s.buildShardedRequests(parent(ctx), &tempopb.TraceByIDRequest{})
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		for _, variant := range []struct {
+			name       string
+			blocks     bool
+			unreported bool
+			tenant     bool
+		}{
+			{name: "with blocks", blocks: true, tenant: true},
+			{name: "without blocks"},
+			{name: "with unreported jobs", blocks: true, unreported: true},
+		} {
+			t.Run(tc.name+" "+variant.name, func(t *testing.T) {
+				// two queries short of using the tenant factor
+				e := jobcost.NewEstimator(jobcost.DefaultConfig())
+				for range 3 {
+					e.StartQuery(tc.op, tenant)
+				}
+				// the jobs read what the shared factor estimates, so the tenant factor is within its limits
+				for range 10 {
+					e.Observe(tc.op, tenant, jobcost.Cost{Kind: jobcost.KindBlock, Base: 1000}, uint64(1000*e.Factor(tc.op)))
+				}
+
+				reader := &mockReader{}
+				if variant.blocks {
+					reader.metas = []*backend.BlockMeta{block}
+				}
+				ctx := t.Context()
+				if variant.unreported {
+					ctx = withUnreportedJobs(ctx)
+				}
+
+				// the first query is not enough, so the sharder starts it only once
+				tc.run(t, ctx, e, reader)
+				require.Equal(t, jobcost.SourceInitial, e.Block(tc.op, tenant, 1000).Source)
+
+				tc.run(t, ctx, e, reader)
+				want := jobcost.SourceInitial
+				if variant.tenant {
+					want = jobcost.SourceTenant
+				}
+				require.Equal(t, want, e.Block(tc.op, tenant, 1000).Source)
+			})
 		}
 	}
 }
