@@ -40,21 +40,21 @@ func TestBlockJobCost(t *testing.T) {
 			name:      "whole block",
 			estimator: newTestEstimator(),
 			pages:     100,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1000, Estimate: 10},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1000, Estimate: 100},
 		},
 		{
 			name:      "part of the block",
 			estimator: newTestEstimator(),
 			startPage: 10,
 			pages:     20,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 2},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 20},
 		},
 		{
 			name:      "last job is cut off at the end of the block",
 			estimator: newTestEstimator(),
 			startPage: 90,
 			pages:     40,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 100, Estimate: 1},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 100, Estimate: 10},
 		},
 		{
 			name:      "no estimator",
@@ -264,7 +264,7 @@ func TestJobReporterCalibratesTheEstimator(t *testing.T) {
 
 	c := combiner.NewSearchMetricsCombiner(reporter.option(context.Background(), "tenant-a"))
 	initial := estimator.Factor(jobcost.OpSearch)
-	require.InDelta(t, 0.01, initial, 1e-12)
+	require.InDelta(t, 0.1, initial, 1e-12)
 	require.InDelta(t, initial, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
 
 	// jobs that do not say how much a block job reads do not calibrate the estimator
@@ -284,8 +284,8 @@ func TestJobReporterCalibratesTheEstimator(t *testing.T) {
 	require.InDelta(t, 0.05, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-9)
 
 	// the other ops are not affected
-	require.InDelta(t, 0.01, estimator.Factor(jobcost.OpMetrics), 1e-12)
-	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "metrics"), 1e-12)
+	require.InDelta(t, 0.1, estimator.Factor(jobcost.OpMetrics), 1e-12)
+	require.InDelta(t, 0.1, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "metrics"), 1e-12)
 }
 
 func TestJobCostFactorMetrics(t *testing.T) {
@@ -326,7 +326,7 @@ func TestJobCostFactorMetrics(t *testing.T) {
 		reporter.observeJob("tenant", 3*100*1024, estimator.Block(jobcost.OpTraceByID, "tenant", 3))
 	}
 	require.InDelta(t, 100*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_bytes_per_block", "traces"), 1e-6)
-	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
+	require.InDelta(t, 0.1, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
 }
 
 // newTestJobCostMetrics returns metrics that do not share the inspected bytes with the metrics of the frontend.
@@ -400,11 +400,11 @@ func TestFrontendTagsReportsJobCosts(t *testing.T) {
 	f.SearchTagsV2Handler.ServeHTTP(resp, req)
 	require.Equal(t, http.StatusOK, resp.Code)
 
-	// one block job that covers the whole block and is estimated to read 1% of it, the job reads 1 byte
+	// one block job that covers the whole block and is estimated to read 5% of it, the job reads 1 byte
 	block := map[string]string{"op": "metadata", "kind": "block"}
 	ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", block).GetHistogram()
 	require.Equal(t, uint64(1), ratio.GetSampleCount())
-	require.InDelta(t, 1.0/(defaultTargetBytesPerRequest/100), ratio.GetSampleSum(), 1e-9)
+	require.InDelta(t, 1.0/(defaultTargetBytesPerRequest/20), ratio.GetSampleSum(), 1e-9)
 
 	// the other ops did not report any job
 	for _, op := range []string{traceByIDOp, searchOp, metricsOp} {

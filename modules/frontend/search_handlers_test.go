@@ -383,11 +383,11 @@ func TestFrontendSearchReportsJobCosts(t *testing.T) {
 	// 4 blocks x 2 jobs, the queriers report 1 inspected byte for each job
 	search(&tempopb.SearchRequest{Query: "{resource.service.name = `test`}", Start: 1, End: 100000})
 
-	// every job covers 100 MiB of a block and is estimated to read 1% of it
+	// every job covers 100 MiB of a block and is estimated to read 10% of it
 	block := map[string]string{"op": "search", "kind": "block"}
 	ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", block).GetHistogram()
 	require.Equal(t, uint64(8), ratio.GetSampleCount())
-	require.InDelta(t, 8.0/(defaultTargetBytesPerRequest/100), ratio.GetSampleSum(), 1e-9)
+	require.InDelta(t, 8.0/(defaultTargetBytesPerRequest/10), ratio.GetSampleSum(), 1e-9)
 
 	// a search without a time range only searches the ingesters, which have a fixed cost
 	search(&tempopb.SearchRequest{Query: "{resource.service.name = `test`}"})
@@ -404,8 +404,8 @@ func TestFrontendSearchReportsJobCosts(t *testing.T) {
 
 // the estimated bytes of the jobs of a search end up on the request span, for HTTP and gRPC requests
 func TestFrontendSearchRecordsEstimatedBytes(t *testing.T) {
-	// 4 blocks x 2 jobs, every job covers 100 MiB and is estimated to read 1% of it. the estimate of each job is truncated
-	const expected = 8 * defaultTargetBytesPerRequest / 100
+	// 4 blocks x 2 jobs, every job covers 100 MiB and is estimated to read 10% of it. the estimate of each job is truncated
+	const expected = 8 * defaultTargetBytesPerRequest / 10
 	searchReq := &tempopb.SearchRequest{Query: "{resource.service.name = `test`}", Start: 1, End: 100000}
 
 	estimatedBytesOf := func(t *testing.T, rec *tracetest.SpanRecorder) int64 {

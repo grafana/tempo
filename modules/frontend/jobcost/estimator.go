@@ -4,24 +4,29 @@ import "fmt"
 
 const (
 	// defaultMinFactor and defaultMaxFactor are the default bounds of the calibrated factors of search,
-	// metadata and metrics jobs, a tenth and ten times their initial factor.
+	// metadata and metrics jobs. A factor above 1 means the jobs read more bytes than the blocks they cover
+	// have, for example because small blocks have a large fixed overhead.
 	defaultMinFactor = 0.001
-	defaultMaxFactor = 0.1
+	defaultMaxFactor = 10
+
+	// maxFactorLimit is the largest allowed max_factor. A job that reads more than this many times the bytes
+	// of its block range means the base of the estimate is wrong, not that the factor should follow it.
+	maxFactorLimit = 100
 
 	// traceByIDMaxDeviation limits how far calibration moves the factor of trace by id jobs away from its
-	// initial value, in both directions. Its factor is the bytes read per block and not a share of bytes.
+	// initial value, in both directions. Its factor is the bytes read per block, not per byte of the block range.
 	traceByIDMaxDeviation = 10.0
 )
 
 // Initial factors of block jobs, used on startup, until enough jobs finished and as the fallback when
-// calibration is disabled. The factor of trace-by-ID is the bytes read per block, the others are the share
-// of the bytes of the block range that is read and are moved into the configured limits if calibration is
-// enabled. They are first guesses from fleet wide averages.
+// calibration is disabled. The factor of trace-by-ID is the bytes read per block, the others are the bytes
+// read per byte of the block range and are moved into the configured limits if calibration is enabled.
+// They are first guesses from fleet wide averages.
 var initialFactors = [numOps]float64{
 	OpTraceByID: 128 * 1024,
-	OpSearch:    0.01,
-	OpMetadata:  0.01,
-	OpMetrics:   0.01,
+	OpSearch:    0.1,
+	OpMetadata:  0.05,
+	OpMetrics:   0.1,
 }
 
 // Config configures the Estimator.
@@ -46,8 +51,8 @@ type CalibrationConfig struct {
 	Enabled bool `yaml:"enabled"`
 
 	// MinFactor and MaxFactor limit the calibrated factors of search, metadata and metrics jobs, which are the
-	// share of the bytes of a block range that a job reads, so 0 < MinFactor <= MaxFactor <= 1. A calibrated factor
-	// never leaves this range, which includes the initial factor if calibration is enabled.
+	// bytes a job reads per byte of the block range it covers, with 0 < MinFactor <= MaxFactor <= 100. A calibrated
+	// factor never leaves this range, which includes the initial factor if calibration is enabled.
 	MinFactor float64 `yaml:"min_factor"`
 	MaxFactor float64 `yaml:"max_factor"`
 }
@@ -56,12 +61,12 @@ func (c CalibrationConfig) validate() error {
 	if !c.Enabled || c.boundsValid() {
 		return nil
 	}
-	return fmt.Errorf("query_frontend.job_cost.calibration: min_factor (%v) and max_factor (%v) must satisfy 0 < min_factor <= max_factor <= 1", c.MinFactor, c.MaxFactor)
+	return fmt.Errorf("query_frontend.job_cost.calibration: min_factor (%v) and max_factor (%v) must satisfy 0 < min_factor <= max_factor <= %v", c.MinFactor, c.MaxFactor, maxFactorLimit)
 }
 
 // boundsValid is false for NaN, infinite and negative values, as every comparison with them fails.
 func (c CalibrationConfig) boundsValid() bool {
-	return c.MinFactor > 0 && c.MinFactor <= c.MaxFactor && c.MaxFactor <= 1
+	return c.MinFactor > 0 && c.MinFactor <= c.MaxFactor && c.MaxFactor <= maxFactorLimit
 }
 
 // bounds returns the limits of the calibrated factors of search, metadata and metrics jobs. Invalid limits
@@ -131,7 +136,7 @@ func (e *Estimator) Observe(op Op, cost Cost, actual uint64) {
 
 // Factor returns the factor in use for the block jobs of op.
 // It is the bytes a job is expected to read per unit of Base (Estimate = Base * Factor): the bytes per block
-// for OpTraceByID and the share of the bytes of the block range a job covers for the other ops.
+// for OpTraceByID and the bytes read per byte of the block range a job covers for the other ops.
 // It is 0 for an unknown op or a nil Estimator.
 func (e *Estimator) Factor(op Op) float64 {
 	c := e.calibrator(op)

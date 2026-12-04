@@ -132,7 +132,7 @@ Refer to [Tune search performance](https://grafana.com/docs/tempo/<TEMPO_VERSION
 | `tempo_query_frontend_job_cost_estimated_bytes_total` | Bytes querier jobs were estimated to read, per tenant, operation and `kind`, excluding cached job responses |
 | `tempo_query_frontend_job_cost_inspected_bytes_total` | Bytes inspected by the same jobs as `tempo_query_frontend_job_cost_estimated_bytes_total`, per tenant, operation and `kind`. Divide the two to get the quality of the estimates of a tenant |
 | `tempo_query_frontend_job_cost_block_jobs_total` | Querier jobs that read blocks, per operation and the `factor` their estimate was made with: `initial`, `shared` or `shared_bounded` |
-| `tempo_query_frontend_job_cost_shared_factor` | Share of the bytes of the block range a job covers that it is estimated to read, calibrated with the jobs of all tenants, per operation. Not reported for trace by ID |
+| `tempo_query_frontend_job_cost_shared_factor` | Bytes a job is estimated to read per byte of the block range it covers, calibrated with the jobs of all tenants, per operation. Not reported for trace by ID |
 | `tempo_query_frontend_job_cost_shared_bytes_per_block` | Bytes a trace by ID job is estimated to read per block it looks into, calibrated with the jobs of all tenants, always with `op="traces"` |
 | `tempo_query_frontend_query_budget_rejected_queries_total` | Queries rejected because the query budget of a tenant was in debt, per tenant, operation and `mode`. With `mode="dry_run"` the queries were admitted anyway |
 | `tempo_query_frontend_query_budget_charged_total` | Query budget units charged to a tenant, per operation: the estimates of the jobs sent to the queriers and the bytes block jobs read above their estimate |
