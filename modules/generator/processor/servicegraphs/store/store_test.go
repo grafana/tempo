@@ -72,32 +72,34 @@ func TestStoreUpsertEdge(t *testing.T) {
 }
 
 func TestStoreUpsertEdge_errTooManyItems(t *testing.T) {
-	var onCallbackCounter int
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		var onCallbackCounter int
 
-	s := NewStore(time.Hour, 1, countingCallback(&onCallbackCounter), countingCallback(&onCallbackCounter), newTestCounter())
-	assert.Equal(t, 0, s.len())
+		s := makeStore(time.Hour, 1, countingCallback(&onCallbackCounter), countingCallback(&onCallbackCounter), newTestCounter())
+		assert.Equal(t, 0, s.len())
 
-	isNew, err := upsertTestEdge(s, "key-1", Client, func(e *Edge) {
-		e.ClientService = clientService
+		isNew, err := upsertTestEdge(s, "key-1", Client, func(e *Edge) {
+			e.ClientService = clientService
+		})
+		require.NoError(t, err)
+		require.Equal(t, true, isNew)
+		assert.Equal(t, 1, s.len())
+
+		_, err = upsertTestEdge(s, "key-2", Client, func(e *Edge) {
+			e.ClientService = clientService
+		})
+		require.ErrorIs(t, err, ErrTooManyItems)
+		assert.Equal(t, 1, s.len())
+
+		isNew, err = upsertTestEdge(s, "key-1", Client, func(e *Edge) {
+			e.ClientService = clientService
+		})
+		require.NoError(t, err)
+		require.Equal(t, false, isNew)
+		assert.Equal(t, 1, s.len())
+
+		assert.Equal(t, 0, onCallbackCounter)
 	})
-	require.NoError(t, err)
-	require.Equal(t, true, isNew)
-	assert.Equal(t, 1, s.len())
-
-	_, err = upsertTestEdge(s, "key-2", Client, func(e *Edge) {
-		e.ClientService = clientService
-	})
-	require.ErrorIs(t, err, ErrTooManyItems)
-	assert.Equal(t, 1, s.len())
-
-	isNew, err = upsertTestEdge(s, "key-1", Client, func(e *Edge) {
-		e.ClientService = clientService
-	})
-	require.NoError(t, err)
-	require.Equal(t, false, isNew)
-	assert.Equal(t, 1, s.len())
-
-	assert.Equal(t, 0, onCallbackCounter)
 }
 
 func TestStoreExpire(t *testing.T) {
@@ -177,67 +179,77 @@ func TestStore_concurrency(t *testing.T) {
 }
 
 func TestStore_AddDroppedSpanSide(t *testing.T) {
-	s := NewStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		s := makeStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
 
-	const key = "trace-span"
-	const side = Client
-	assert.False(t, hasDroppedTestSpanSide(s, key, side))
+		const key = "trace-span"
+		const side = Client
+		assert.False(t, hasDroppedTestSpanSide(s, key, side))
 
-	droppedCounterpart := addDroppedTestSpanSide(s, key, side)
-	assert.False(t, droppedCounterpart)
-	assert.True(t, hasDroppedTestSpanSide(s, key, side))
+		droppedCounterpart := addDroppedTestSpanSide(s, key, side)
+		assert.False(t, droppedCounterpart)
+		assert.True(t, hasDroppedTestSpanSide(s, key, side))
+	})
 }
 
 func TestStore_AddDroppedSpanSide_respectsMaxItems(t *testing.T) {
-	s := NewStore(time.Hour, 2, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		s := makeStore(time.Hour, 2, noopCallback, noopCallback, newTestCounter())
 
-	addDroppedTestSpanSide(s, "k1", Client)
-	addDroppedTestSpanSide(s, "k2", Client)
-	addDroppedTestSpanSide(s, "k3", Client)
+		addDroppedTestSpanSide(s, "k1", Client)
+		addDroppedTestSpanSide(s, "k2", Client)
+		addDroppedTestSpanSide(s, "k3", Client)
 
-	assert.True(t, hasDroppedTestSpanSide(s, "k1", Client))
-	assert.True(t, hasDroppedTestSpanSide(s, "k2", Client))
-	assert.False(t, hasDroppedTestSpanSide(s, "k3", Client))
+		assert.True(t, hasDroppedTestSpanSide(s, "k1", Client))
+		assert.True(t, hasDroppedTestSpanSide(s, "k2", Client))
+		assert.False(t, hasDroppedTestSpanSide(s, "k3", Client))
+	})
 }
 
 func TestStore_AddDroppedSpanSide_overflowMetricIncrementsAtCapacity(t *testing.T) {
-	overflowCounter := prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "test_store_dropped_span_side_cache_overflow_total",
-		Help: "test counter",
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		overflowCounter := prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "test_store_dropped_span_side_cache_overflow_total",
+			Help: "test counter",
+		})
+		s := makeStore(time.Hour, 2, noopCallback, noopCallback, overflowCounter)
+
+		addDroppedTestSpanSide(s, "k1", Client)
+		addDroppedTestSpanSide(s, "k2", Client)
+		addDroppedTestSpanSide(s, "k1", Client) // refresh existing, should not overflow
+		addDroppedTestSpanSide(s, "k3", Client) // overflow
+
+		assert.Equal(t, float64(1), testutil.ToFloat64(overflowCounter))
 	})
-	s := NewStore(time.Hour, 2, noopCallback, noopCallback, overflowCounter)
-
-	addDroppedTestSpanSide(s, "k1", Client)
-	addDroppedTestSpanSide(s, "k2", Client)
-	addDroppedTestSpanSide(s, "k1", Client) // refresh existing, should not overflow
-	addDroppedTestSpanSide(s, "k3", Client) // overflow
-
-	assert.Equal(t, float64(1), testutil.ToFloat64(overflowCounter))
 }
 
 func TestStore_AddDroppedSpanSide_expiresWithTTL(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := NewStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		synctest.Test(t, func(t *testing.T) {
+			s := makeStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
 
-		const key = "k-expire"
-		addDroppedTestSpanSide(s, key, Client)
-		assert.True(t, hasDroppedTestSpanSide(s, key, Client))
+			const key = "k-expire"
+			addDroppedTestSpanSide(s, key, Client)
+			assert.True(t, hasDroppedTestSpanSide(s, key, Client))
 
-		time.Sleep(2 * time.Second)
-		s.Expire()
+			time.Sleep(2 * time.Second)
+			s.Expire()
 
-		assert.False(t, hasDroppedTestSpanSide(s, key, Client))
+			assert.False(t, hasDroppedTestSpanSide(s, key, Client))
+		})
 	})
 }
 
 func TestStore_AddDroppedSpanSide_sidesAreIndependent(t *testing.T) {
-	s := NewStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		s := makeStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
 
-	const key = "k-side"
-	addDroppedTestSpanSide(s, key, Client)
+		const key = "k-side"
+		addDroppedTestSpanSide(s, key, Client)
 
-	assert.True(t, hasDroppedTestSpanSide(s, key, Client))
-	assert.False(t, hasDroppedTestSpanSide(s, key, Server))
+		assert.True(t, hasDroppedTestSpanSide(s, key, Client))
+		assert.False(t, hasDroppedTestSpanSide(s, key, Server))
+	})
 }
 
 func TestStore_AddDroppedSpanSide_dropsExistingCounterpartEdge(t *testing.T) {
@@ -267,98 +279,108 @@ func TestStore_AddDroppedSpanSide_dropsExistingCounterpartEdge(t *testing.T) {
 }
 
 func TestStore_AddDroppedSpanSide_refreshesTTL(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := NewStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		synctest.Test(t, func(t *testing.T) {
+			s := makeStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
 
-		const key = "k-refresh"
-		addDroppedTestSpanSide(s, key, Client)
+			const key = "k-refresh"
+			addDroppedTestSpanSide(s, key, Client)
 
-		time.Sleep(500 * time.Millisecond)
-		addDroppedTestSpanSide(s, key, Client)
+			time.Sleep(500 * time.Millisecond)
+			addDroppedTestSpanSide(s, key, Client)
 
-		time.Sleep(700 * time.Millisecond)
-		s.Expire()
-		assert.True(t, hasDroppedTestSpanSide(s, key, Client))
+			time.Sleep(700 * time.Millisecond)
+			s.Expire()
+			assert.True(t, hasDroppedTestSpanSide(s, key, Client))
 
-		time.Sleep(500 * time.Millisecond)
-		s.Expire()
-		assert.False(t, hasDroppedTestSpanSide(s, key, Client))
+			time.Sleep(500 * time.Millisecond)
+			s.Expire()
+			assert.False(t, hasDroppedTestSpanSide(s, key, Client))
+		})
 	})
 }
 
 func TestStore_AddDroppedSpanSide_refreshAllowedAtMaxItems(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := NewStore(time.Second, 2, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		synctest.Test(t, func(t *testing.T) {
+			s := makeStore(time.Second, 2, noopCallback, noopCallback, newTestCounter())
 
-		addDroppedTestSpanSide(s, "k1", Client)
-		addDroppedTestSpanSide(s, "k2", Client)
-		time.Sleep(700 * time.Millisecond)
-		// At capacity: this should refresh k1, not be blocked.
-		addDroppedTestSpanSide(s, "k1", Client)
-		// Still at capacity: new key should be rejected.
-		addDroppedTestSpanSide(s, "k3", Client)
+			addDroppedTestSpanSide(s, "k1", Client)
+			addDroppedTestSpanSide(s, "k2", Client)
+			time.Sleep(700 * time.Millisecond)
+			// At capacity: this should refresh k1, not be blocked.
+			addDroppedTestSpanSide(s, "k1", Client)
+			// Still at capacity: new key should be rejected.
+			addDroppedTestSpanSide(s, "k3", Client)
 
-		assert.True(t, hasDroppedTestSpanSide(s, "k1", Client))
-		assert.True(t, hasDroppedTestSpanSide(s, "k2", Client))
-		assert.False(t, hasDroppedTestSpanSide(s, "k3", Client))
+			assert.True(t, hasDroppedTestSpanSide(s, "k1", Client))
+			assert.True(t, hasDroppedTestSpanSide(s, "k2", Client))
+			assert.False(t, hasDroppedTestSpanSide(s, "k3", Client))
 
-		time.Sleep(500 * time.Millisecond)
-		s.Expire()
-		// k2 should be expired; k1 should remain because it was refreshed.
-		assert.True(t, hasDroppedTestSpanSide(s, "k1", Client))
-		assert.False(t, hasDroppedTestSpanSide(s, "k2", Client))
+			time.Sleep(500 * time.Millisecond)
+			s.Expire()
+			// k2 should be expired; k1 should remain because it was refreshed.
+			assert.True(t, hasDroppedTestSpanSide(s, "k1", Client))
+			assert.False(t, hasDroppedTestSpanSide(s, "k2", Client))
+		})
 	})
 }
 
 func TestStore_ExpireDroppedSpanSide_mixedTTL(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := NewStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		synctest.Test(t, func(t *testing.T) {
+			s := makeStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
 
-		addDroppedTestSpanSide(s, "old", Client)
-		time.Sleep(700 * time.Millisecond)
-		addDroppedTestSpanSide(s, "new", Client)
+			addDroppedTestSpanSide(s, "old", Client)
+			time.Sleep(700 * time.Millisecond)
+			addDroppedTestSpanSide(s, "new", Client)
 
-		time.Sleep(500 * time.Millisecond)
-		s.Expire()
+			time.Sleep(500 * time.Millisecond)
+			s.Expire()
 
-		assert.False(t, hasDroppedTestSpanSide(s, "old", Client))
-		assert.True(t, hasDroppedTestSpanSide(s, "new", Client))
+			assert.False(t, hasDroppedTestSpanSide(s, "old", Client))
+			assert.True(t, hasDroppedTestSpanSide(s, "new", Client))
+		})
 	})
 }
 
 func TestStore_ExpireDroppedSpanSide_doesNotAffectEdges(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := NewStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		synctest.Test(t, func(t *testing.T) {
+			s := makeStore(time.Second, 10, noopCallback, noopCallback, newTestCounter())
 
-		addDroppedTestSpanSide(s, "d1", Client)
-		_, err := upsertTestEdge(s, "e1", Client, func(e *Edge) {
-			e.ClientService = clientService
+			addDroppedTestSpanSide(s, "d1", Client)
+			_, err := upsertTestEdge(s, "e1", Client, func(e *Edge) {
+				e.ClientService = clientService
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 1, s.len())
+
+			time.Sleep(2 * time.Second)
+			s.Expire()
+
+			assert.False(t, hasDroppedTestSpanSide(s, "d1", Client))
+			// Edge should also be expired by normal edge-expire path.
+			assert.Equal(t, 0, s.len())
 		})
-		require.NoError(t, err)
-		assert.Equal(t, 1, s.len())
-
-		time.Sleep(2 * time.Second)
-		s.Expire()
-
-		assert.False(t, hasDroppedTestSpanSide(s, "d1", Client))
-		// Edge should also be expired by normal edge-expire path.
-		assert.Equal(t, 0, s.len())
 	})
 }
 
 func TestStore_UpsertEdge_newEdgeWithDroppedCounterpart_returnsErrDroppedSpanSide(t *testing.T) {
-	s := NewStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		s := makeStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
 
-	const key = "trace-span"
-	addDroppedTestSpanSide(s, key, Server)
+		const key = "trace-span"
+		addDroppedTestSpanSide(s, key, Server)
 
-	isNew, err := upsertTestEdge(s, key, Client, func(e *Edge) {
-		e.ClientService = clientService
+		isNew, err := upsertTestEdge(s, key, Client, func(e *Edge) {
+			e.ClientService = clientService
+		})
+
+		require.ErrorIs(t, err, ErrDroppedSpanSide)
+		assert.True(t, isNew)
+		assert.Equal(t, 0, s.len())
 	})
-
-	require.ErrorIs(t, err, ErrDroppedSpanSide)
-	assert.True(t, isNew)
-	assert.Equal(t, 0, s.len())
 }
 
 func BenchmarkStoreUpsertEdge(b *testing.B) {
@@ -502,17 +524,44 @@ func testEdgeKey(name string) edgeKey {
 	return edgeKeyFromBytes(traceID, spanID)
 }
 
-func upsertTestEdge(s *Store, name string, side Side, update Callback) (bool, error) {
+// newTestStore creates a Store or a Sharded store.
+type newTestStore func(ttl time.Duration, maxItems int, onComplete, onExpire Callback, overflow prometheus.Counter) testStore
+
+// forEachStore runs a black-box test against a single Store and against a
+// Sharded store, which production uses.
+func forEachStore(t *testing.T, test func(t *testing.T, makeStore newTestStore)) {
+	t.Run("store", func(t *testing.T) {
+		test(t, func(ttl time.Duration, maxItems int, onComplete, onExpire Callback, overflow prometheus.Counter) testStore {
+			return NewStore(ttl, maxItems, onComplete, onExpire, overflow)
+		})
+	})
+	t.Run("sharded", func(t *testing.T) {
+		test(t, func(ttl time.Duration, maxItems int, onComplete, onExpire Callback, overflow prometheus.Counter) testStore {
+			return NewSharded(ttl, maxItems, onComplete, onExpire, overflow)
+		})
+	})
+}
+
+// testStore is the API shared by Store and Sharded.
+type testStore interface {
+	UpsertEdgeFromBytes(traceID, spanID []byte, side Side, update Callback) (bool, error)
+	AddDroppedSpanSideFromBytes(traceID, spanID []byte, side Side) bool
+	HasDroppedSpanSideFromBytes(traceID, spanID []byte, side Side) bool
+	Expire()
+	len() int
+}
+
+func upsertTestEdge(s testStore, name string, side Side, update Callback) (bool, error) {
 	traceID, spanID := testEdgeIDs(name)
 	return s.UpsertEdgeFromBytes(traceID, spanID, side, update)
 }
 
-func addDroppedTestSpanSide(s *Store, name string, side Side) bool {
+func addDroppedTestSpanSide(s testStore, name string, side Side) bool {
 	traceID, spanID := testEdgeIDs(name)
 	return s.AddDroppedSpanSideFromBytes(traceID, spanID, side)
 }
 
-func hasDroppedTestSpanSide(s *Store, name string, side Side) bool {
+func hasDroppedTestSpanSide(s testStore, name string, side Side) bool {
 	traceID, spanID := testEdgeIDs(name)
 	return s.HasDroppedSpanSideFromBytes(traceID, spanID, side)
 }
@@ -616,19 +665,21 @@ func TestStoreReturnEdgeClearsRequestSizedState(t *testing.T) {
 }
 
 func TestStoreUpsertEdgeFromBytes_droppedCounterpart(t *testing.T) {
-	s := NewStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
+	forEachStore(t, func(t *testing.T, makeStore newTestStore) {
+		s := makeStore(time.Hour, 10, noopCallback, noopCallback, newTestCounter())
 
-	traceID := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
-	spanID := []byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8}
+		traceID := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+		spanID := []byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8}
 
-	s.AddDroppedSpanSideFromBytes(traceID, spanID, Server)
+		s.AddDroppedSpanSideFromBytes(traceID, spanID, Server)
 
-	isNew, err := s.UpsertEdgeFromBytes(traceID, spanID, Client, func(e *Edge) {
-		e.ClientService = clientService
+		isNew, err := s.UpsertEdgeFromBytes(traceID, spanID, Client, func(e *Edge) {
+			e.ClientService = clientService
+		})
+		require.ErrorIs(t, err, ErrDroppedSpanSide)
+		assert.True(t, isNew)
+		assert.Equal(t, 0, s.len())
 	})
-	require.ErrorIs(t, err, ErrDroppedSpanSide)
-	assert.True(t, isNew)
-	assert.Equal(t, 0, s.len())
 }
 
 func TestStore_interiorEdgeRemovalKeepsListIntact(t *testing.T) {
