@@ -163,18 +163,6 @@ func (p *CompactionProvider) Start(ctx context.Context) <-chan *work.Job {
 				continue
 			}
 
-			// Re-check after job creation: a batch may have been submitted while we were
-			// draining the selector that was built before the submission. Discard the job
-			// before it enters the recent-jobs cache or the channel.
-			// TenantPending is true for the full batch lifetime (submission → cleanup),
-			// which subsumes the HasJobsForTenant(REDACTION) condition.
-			if p.sched.TenantPending(p.curTenant.Value()) {
-				level.Info(p.logger).Log("msg", "redaction batch submitted for tenant since selector was built; abandoning remaining compaction jobs", "tenant", p.curTenant.Value())
-				span.AddEvent("tenant has active redaction batch")
-				reset()
-				continue
-			}
-
 			// Register the job so SubmitRedaction can see its input blocks
 			// before the job is promoted to active via AddJob.
 			p.sched.RegisterJob(job)
@@ -394,17 +382,17 @@ func (p *CompactionProvider) measureTenants() {
 
 	var blockSelector blockselector.CompactionBlockSelector
 	for _, tenant := range p.store.Tenants() {
-		// Use the measurement selector, which ignores TenantPending, so that the
+		// Use the measurement selector, which ignores the redaction gate, so that the
 		// outstanding-blocks metric reflects real work even during an active
 		// redaction batch. Autoscaling must not see zero blocks just because
-		// compaction is gated for the tenant.
+		// compaction is gated.
 		blockSelector, _ = p.newBlockSelectorForMeasurement(tenant)
 		tempodb.MeasureOutstandingBlocks(tenant, blockSelector, owns)
 	}
 }
 
 // newBlockSelectorForMeasurement builds a block selector from the full tenant
-// blocklist without the TenantPending guard that newBlockSelector applies.
+// blocklist without the redaction gate that newBlockSelector applies.
 // Used exclusively by measureTenants so that the outstanding-blocks metric
 // continues to reflect real work even while a redaction batch is active.
 // The selector produced here is never used to create compaction jobs.
@@ -443,22 +431,13 @@ func (p *CompactionProvider) newBlockSelectorForMeasurement(tenantID string) (bl
 }
 
 func (p *CompactionProvider) newBlockSelector(tenantID string) (blockselector.CompactionBlockSelector, int) {
-	// Do not start new compaction jobs for a tenant with an active redaction batch.
-	// Compacting blocks during a live batch would produce output blocks not yet
-	// covered by any pending redaction job. This guarantees that at most one rescan
-	// is needed per batch: once the originally-skipped compaction jobs finish and
-	// the rescan fires, no further compaction can have created uncovered blocks.
-	if p.sched.TenantPending(tenantID) {
-		return blockselector.NewTimeWindowBlockSelector(
-			nil,
-			p.cfg.Compactor.MaxCompactionRange,
-			p.cfg.Compactor.MaxCompactionObjects,
-			p.cfg.Compactor.MaxBlockBytes,
-			p.cfg.MinInputBlocks,
-			p.cfg.MaxInputBlocks,
-			p.cfg.MaxCompactionLevel,
-		), 0
-	}
+	// During an apply-mode redaction batch, hold back the blocks its gate covers: compacting them
+	// would produce output blocks holding in-window data that no redaction job covers. Blocks outside
+	// the window hold none, so they compact normally. That keeps a batch to at most one rescan: once
+	// the compaction jobs skipped at submission finish and the rescan runs, no later compaction can
+	// create an uncovered block holding in-window data. Next() refuses any job that slips past this
+	// filter, for example one built just before the batch was submitted.
+	gate := p.sched.BlockGate(tenantID)
 
 	var (
 		fullBlocklist = p.store.BlockMetas(tenantID)
@@ -478,6 +457,9 @@ func (p *CompactionProvider) newBlockSelector(tenantID string) (blockselector.Co
 			continue
 		}
 		if _, ok := busyBlocks[block.BlockID.String()]; ok {
+			continue
+		}
+		if gate != nil && gate(block) {
 			continue
 		}
 		blocklist = append(blocklist, block)
