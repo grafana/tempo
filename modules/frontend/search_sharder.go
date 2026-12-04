@@ -204,6 +204,9 @@ func (s *asyncSearchSharder) backendRequests(ctx context.Context, tenantID strin
 	endT := time.Unix(int64(end), 0)
 
 	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), startT, endT, acceptAllBlocks)
+	if len(blocks) > 0 {
+		startJobCostQuery(ctx, s.estimator, tenantID, jobcost.OpSearch)
+	}
 
 	// calculate metrics to return to the caller
 	resp.TotalBlocks = len(blocks)
