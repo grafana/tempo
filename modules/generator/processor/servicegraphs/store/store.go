@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -18,7 +19,8 @@ var (
 type Store struct {
 	mtx sync.Mutex
 	m   map[edgeKey]*Edge
-	d   map[droppedSpanSideKey]int64
+	// d is allocated on first use: most tenants have no filter policies.
+	d map[droppedSpanSideKey]int64
 
 	head *Edge
 	tail *Edge
@@ -28,6 +30,11 @@ type Store struct {
 
 	ttl      time.Duration
 	maxItems int
+	// items and droppedSides count the pending edges and dropped span sides
+	// that maxItems caps. The shards of a Sharded store share them, so the cap
+	// applies to all shards together.
+	items        *atomic.Int64
+	droppedSides *atomic.Int64
 
 	droppedSpanSideOverflowCounter prometheus.Counter
 }
@@ -79,20 +86,37 @@ func (k edgeKey) String() string {
 // request between two services. Once an edge is complete its metrics can be collected. Edges that
 // have not found their pair are deleted after ttl time.
 func NewStore(ttl time.Duration, maxItems int, onComplete, onExpire Callback, droppedSpanSideOverflowCounter prometheus.Counter) *Store {
-	s := &Store{
+	return newStore(ttl, maxItems, onComplete, onExpire, droppedSpanSideOverflowCounter, new(atomic.Int64), new(atomic.Int64))
+}
+
+func newStore(ttl time.Duration, maxItems int, onComplete, onExpire Callback, droppedSpanSideOverflowCounter prometheus.Counter, items, droppedSides *atomic.Int64) *Store {
+	return &Store{
 		m: make(map[edgeKey]*Edge),
-		d: make(map[droppedSpanSideKey]int64),
 
 		onComplete: onComplete,
 		onExpire:   onExpire,
 
-		ttl:      ttl,
-		maxItems: maxItems,
+		ttl:          ttl,
+		maxItems:     maxItems,
+		items:        items,
+		droppedSides: droppedSides,
 
 		droppedSpanSideOverflowCounter: droppedSpanSideOverflowCounter,
 	}
+}
 
-	return s
+// tryReserve increments counter unless it has reached limit, and reports
+// whether it did.
+func tryReserve(counter *atomic.Int64, limit int) bool {
+	for {
+		n := counter.Load()
+		if n >= int64(limit) {
+			return false
+		}
+		if counter.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
 }
 
 func (s *Store) len() int {
@@ -128,6 +152,7 @@ func (s *Store) deleteEdge(edge *Edge) {
 	delete(s.m, edge.key)
 	s.removeEdge(edge)
 	s.returnEdge(edge)
+	s.items.Add(-1)
 }
 
 // UpsertEdgeFromBytes fetches an Edge from the store and updates it using the
@@ -167,7 +192,7 @@ func (s *Store) upsertEdge(key edgeKey, side Side, update Callback) (isNew bool,
 	}
 
 	// Check we can add new edges
-	if len(s.m) >= s.maxItems {
+	if !tryReserve(s.items, s.maxItems) {
 		// todo: try to evict expired items
 		s.returnEdge(edge)
 		return false, ErrTooManyItems
@@ -259,11 +284,14 @@ func (s *Store) addDroppedSpanSide(key edgeKey, side Side) bool {
 		return droppedCounterpartEdge
 	}
 
-	if len(s.d) >= s.maxItems {
+	if !tryReserve(s.droppedSides, s.maxItems) {
 		s.droppedSpanSideOverflowCounter.Inc()
 		return droppedCounterpartEdge
 	}
 
+	if s.d == nil {
+		s.d = make(map[droppedSpanSideKey]int64)
+	}
 	s.d[k] = time.Now().Add(s.ttl).UnixNano()
 	return droppedCounterpartEdge
 }
@@ -285,10 +313,16 @@ func (s *Store) hasDroppedSpanSide(key edgeKey, side Side) bool {
 }
 
 func (s *Store) expireDroppedSpanSides() {
+	if len(s.d) == 0 {
+		return
+	}
 	now := time.Now().UnixNano()
 	for k, expiration := range s.d {
 		if now >= expiration {
 			delete(s.d, k)
+			// Release each slot as it is freed: other shards check the shared
+			// count while this one is being swept.
+			s.droppedSides.Add(-1)
 		}
 	}
 }
