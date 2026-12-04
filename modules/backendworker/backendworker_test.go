@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"flag"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -380,6 +381,165 @@ func TestLastSuccessfulJobTimestamp(t *testing.T) {
 			require.LessOrEqual(t, got, float64(time.Now().Unix()+1))
 		})
 	}
+}
+
+// TestWorkerDropsJobUnknownToScheduler verifies that a worker whose job the scheduler no longer
+// knows (UpdateJob answers NotFound, for example after a scheduler restart that lost the
+// assignment) reports the job once, stops retrying and asks the scheduler for new work. Retrying
+// can never succeed, and while the worker retries it takes no other job.
+func TestWorkerDropsJobUnknownToScheduler(t *testing.T) {
+	limitCfg := overrides.Config{}
+	limitCfg.RegisterFlagsAndApplyDefaults(&flag.FlagSet{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	workerCfg, schedulerClientCfg, overridesSvc, _, store := setupDependencies(ctx, t, limitCfg)
+	workerCfg.FinishOnShutdownTimeout = 0
+
+	compactionJob, err := nextFuncWithJob(store, tenant)(ctx, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, compactionJob.Detail.Compaction.Input)
+
+	tests := []struct {
+		name       string
+		job        *tempopb.NextJobResponse
+		wantStatus tempopb.JobStatus
+	}{
+		{
+			name:       "compaction completes",
+			job:        compactionJob,
+			wantStatus: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+		},
+		{
+			name: "retention completes",
+			job: &tempopb.NextJobResponse{
+				JobId:  uuid.New().String(),
+				Type:   tempopb.JobType_JOB_TYPE_RETENTION,
+				Detail: tempopb.JobDetail{Tenant: tenant},
+			},
+			wantStatus: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+		},
+		{
+			name: "redaction completes",
+			job: &tempopb.NextJobResponse{
+				JobId: uuid.New().String(),
+				Type:  tempopb.JobType_JOB_TYPE_REDACTION,
+				Detail: tempopb.JobDetail{
+					Tenant:    tenant,
+					Redaction: &tempopb.RedactionDetail{BlockId: uuid.New().String()},
+				},
+			},
+			wantStatus: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+		},
+		{
+			name: "job fails",
+			job: &tempopb.NextJobResponse{
+				JobId: uuid.New().String(),
+				Type:  tempopb.JobType_JOB_TYPE_COMPACTION,
+			},
+			wantStatus: tempopb.JobStatus_JOB_STATUS_FAILED,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, err := New(workerCfg, schedulerClientCfg, store, overridesSvc, prometheus.NewRegistry())
+			require.NoError(t, err)
+
+			var (
+				mtx       sync.Mutex
+				nextCalls int
+				updates   []*tempopb.UpdateJobStatusRequest
+			)
+			w.backendScheduler = &mockScheduler{
+				next: func(_ context.Context, _ *tempopb.NextJobRequest, _ ...grpc.CallOption) (*tempopb.NextJobResponse, error) {
+					mtx.Lock()
+					defer mtx.Unlock()
+					nextCalls++
+					if nextCalls == 1 {
+						return tt.job, nil
+					}
+					return &tempopb.NextJobResponse{}, status.Error(codes.NotFound, "no jobs found")
+				},
+				updateJob: func(_ context.Context, req *tempopb.UpdateJobStatusRequest, _ ...grpc.CallOption) (*tempopb.UpdateJobStatusResponse, error) {
+					mtx.Lock()
+					defer mtx.Unlock()
+					updates = append(updates, req)
+					return &tempopb.UpdateJobStatusResponse{}, status.Error(codes.NotFound, "job not found")
+				},
+			}
+
+			retriesBefore := testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues())
+			droppedBefore := testutil.ToFloat64(metricWorkerJobsDropped)
+			lastSuccessBefore := testutil.ToFloat64(metricWorkerLastSuccessfulJobTimestamp.WithLabelValues(tt.job.Type.String()))
+
+			runCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- w.running(runCtx) }()
+
+			require.Eventually(t, func() bool {
+				mtx.Lock()
+				defer mtx.Unlock()
+				return nextCalls >= 2
+			}, 5*time.Second, 10*time.Millisecond, "the worker must ask for new work once the scheduler reports its job unknown")
+			stop()
+			require.NoError(t, <-done)
+
+			mtx.Lock()
+			defer mtx.Unlock()
+			require.Len(t, updates, 1, "a job the scheduler does not know must be reported once, not retried")
+			require.Equal(t, tt.job.JobId, updates[0].JobId)
+			require.Equal(t, tt.wantStatus, updates[0].Status)
+			require.Equal(t, retriesBefore, testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues()), "a call that is not retried must not count as a retry")
+			require.Equal(t, droppedBefore+1, testutil.ToFloat64(metricWorkerJobsDropped), "a dropped job must be counted once")
+			require.Equal(t, lastSuccessBefore, testutil.ToFloat64(metricWorkerLastSuccessfulJobTimestamp.WithLabelValues(tt.job.Type.String())), "a dropped job must not count as a success")
+		})
+	}
+}
+
+// TestWorkerRetriesJobReportOnTransientError verifies that a report the scheduler fails to take
+// for any reason other than NotFound is sent again until the scheduler accepts it.
+func TestWorkerRetriesJobReportOnTransientError(t *testing.T) {
+	limitCfg := overrides.Config{}
+	limitCfg.RegisterFlagsAndApplyDefaults(&flag.FlagSet{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	workerCfg, schedulerClientCfg, overridesSvc, _, store := setupDependencies(ctx, t, limitCfg)
+
+	w, err := New(workerCfg, schedulerClientCfg, store, overridesSvc, prometheus.NewRegistry())
+	require.NoError(t, err)
+
+	job := &tempopb.NextJobResponse{
+		JobId:  uuid.New().String(),
+		Type:   tempopb.JobType_JOB_TYPE_RETENTION,
+		Detail: tempopb.JobDetail{Tenant: tenant},
+	}
+	var reports []*tempopb.UpdateJobStatusRequest
+	w.backendScheduler = &mockScheduler{
+		next: func(_ context.Context, _ *tempopb.NextJobRequest, _ ...grpc.CallOption) (*tempopb.NextJobResponse, error) {
+			return job, nil
+		},
+		updateJob: func(_ context.Context, req *tempopb.UpdateJobStatusRequest, _ ...grpc.CallOption) (*tempopb.UpdateJobStatusResponse, error) {
+			reports = append(reports, req)
+			if len(reports) == 1 {
+				return &tempopb.UpdateJobStatusResponse{}, status.Error(codes.Unavailable, "error reading from server: connection reset by peer")
+			}
+			return &tempopb.UpdateJobStatusResponse{Success: true}, nil
+		},
+	}
+
+	retriesBefore := testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues())
+	droppedBefore := testutil.ToFloat64(metricWorkerJobsDropped)
+	require.NoError(t, w.processJobs(ctx))
+
+	require.Len(t, reports, 2, "a report that failed with Unavailable must be sent again")
+	for _, r := range reports {
+		require.Equal(t, job.JobId, r.JobId)
+		require.Equal(t, tempopb.JobStatus_JOB_STATUS_SUCCEEDED, r.Status)
+	}
+	require.Equal(t, retriesBefore+1, testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues()))
+	require.Equal(t, droppedBefore, testutil.ToFloat64(metricWorkerJobsDropped), "a job the scheduler accepted must not count as dropped")
 }
 
 func TestIsSharded(t *testing.T) {
