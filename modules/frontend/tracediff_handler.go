@@ -183,6 +183,8 @@ func buildTraceDiffTraceByIDRequest(ctx context.Context, apiPrefix string, trace
 func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDiffTraceRequest, headers http.Header, apiPrefix string, tracePipeline pipeline.AsyncRoundTripper[combiner.PipelineResponse], o overrides.Interface, combinerFn func(int, api.MarshallingFormat, combiner.TraceRedactor, combiner.TraceByIDV2Options, ...combiner.Option) combiner.GRPCCombiner[*tempopb.TraceByIDResponse], logger log.Logger, dataAccessController DataAccessController) (*tempopb.TraceByIDResponse, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// the jobs are only settled with the query budget, not reported or calibrated
+	ctx = withUnreportedJobs(ctx)
 
 	traceByIDReq := buildTraceDiffTraceByIDRequest(ctx, apiPrefix, traceReq, headers)
 	traceRedactor, err := traceRedactorForDiff(traceByIDReq, logger, dataAccessController)

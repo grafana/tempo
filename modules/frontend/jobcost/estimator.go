@@ -55,6 +55,10 @@ type CalibrationConfig struct {
 	// factor never leaves this range, which includes the initial factor if calibration is enabled.
 	MinFactor float64 `yaml:"min_factor"`
 	MaxFactor float64 `yaml:"max_factor"`
+
+	// PerTenant calibrates a factor for each tenant, used for the jobs of the tenant once it ran enough queries.
+	// The factor calibrated with the jobs of all tenants is the fallback. It has no effect if Enabled is false.
+	PerTenant bool `yaml:"per_tenant"`
 }
 
 func (c CalibrationConfig) validate() error {
@@ -82,6 +86,7 @@ func (c CalibrationConfig) bounds() (minFactor, maxFactor float64) {
 // It is safe for concurrent use.
 type Estimator struct {
 	block     [numOps]*calibrator
+	tenants   *tenants // nil if per-tenant calibration is disabled
 	liveStore uint64
 }
 
@@ -97,17 +102,35 @@ func NewEstimator(cfg Config) *Estimator {
 		}
 		e.block[op] = newCalibrator(initialFactors[op], lo, hi, cfg.Calibration.Enabled)
 	}
+	if cfg.Calibration.Enabled && cfg.Calibration.PerTenant {
+		e.tenants = newTenants()
+	}
 	return e
+}
+
+// StartQuery marks the start of a query of tenant that reads blocks in the backend. Call it once per query and
+// tenant, before the jobs of the query complete. The calibration of a tenant forgets older queries as new ones
+// start, independent of the number of jobs they have.
+func (e *Estimator) StartQuery(op Op, tenant string) {
+	if e.calibrator(op) == nil || e.tenants == nil {
+		return
+	}
+	e.tenants.startQuery(op, tenant)
 }
 
 // Block returns the cost of a job of tenant that reads blocks in the backend. See Cost.Base for base.
 // An unknown op or a nil Estimator has no cost.
-func (e *Estimator) Block(op Op, _ string, base uint64) Cost {
+func (e *Estimator) Block(op Op, tenant string, base uint64) Cost {
 	c := e.calibrator(op)
 	if c == nil {
 		return Cost{}
 	}
 	f, source := c.factorAndSource()
+	if e.tenants != nil {
+		if ratio, ok := e.tenants.ratio(op, tenant); ok {
+			f, source = tenantFactor(ratio, f, c.factorMin, c.factorMax)
+		}
+	}
 	return Cost{
 		Kind:     KindBlock,
 		Source:   source,
@@ -125,16 +148,19 @@ func (e *Estimator) LiveStore() Cost {
 	return Cost{Kind: KindLiveStore, Estimate: e.liveStore}
 }
 
-// Observe adds a finished job with the bytes it actually read. Only block jobs calibrate the factors.
-func (e *Estimator) Observe(op Op, cost Cost, actual uint64) {
+// Observe adds a finished job of tenant with the bytes it actually read. Only block jobs calibrate the factors.
+func (e *Estimator) Observe(op Op, tenant string, cost Cost, actual uint64) {
 	c := e.calibrator(op)
-	if c == nil || cost.Kind != KindBlock {
+	if c == nil || cost.Kind != KindBlock || cost.Base == 0 {
 		return
 	}
 	c.observe(cost.Base, actual)
+	if e.tenants != nil {
+		e.tenants.observe(op, tenant, cost.Base, actual)
+	}
 }
 
-// Factor returns the factor in use for the block jobs of op.
+// Factor returns the shared factor in use for the block jobs of op, calibrated with the jobs of all tenants.
 // It is the bytes a job is expected to read per unit of Base (Estimate = Base * Factor): the bytes per block
 // for OpTraceByID and the bytes read per byte of the block range a job covers for the other ops.
 // It is 0 for an unknown op or a nil Estimator.
@@ -160,6 +186,7 @@ func DefaultConfig() Config {
 			Enabled:   true,
 			MinFactor: defaultMinFactor,
 			MaxFactor: defaultMaxFactor,
+			PerTenant: true,
 		},
 		LiveStoreCost: 256 * 1024,
 	}

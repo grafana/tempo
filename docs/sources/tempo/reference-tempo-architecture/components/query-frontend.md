@@ -131,13 +131,20 @@ Refer to [Tune search performance](https://grafana.com/docs/tempo/<TEMPO_VERSION
 | `tempo_query_frontend_job_cost_actual_to_estimated_ratio` | Histogram of the bytes a job inspected divided by the bytes it was estimated to read, per operation and `kind`, for jobs with an estimate greater than zero |
 | `tempo_query_frontend_job_cost_estimated_bytes_total` | Bytes querier jobs were estimated to read, per tenant, operation and `kind`, excluding cached job responses |
 | `tempo_query_frontend_job_cost_inspected_bytes_total` | Bytes inspected by the same jobs as `tempo_query_frontend_job_cost_estimated_bytes_total`, per tenant, operation and `kind`. Divide the two to get the quality of the estimates of a tenant |
-| `tempo_query_frontend_job_cost_block_jobs_total` | Querier jobs that read blocks, per operation and the `factor` their estimate was made with: `initial`, `shared` or `shared_bounded` |
+| `tempo_query_frontend_job_cost_block_jobs_total` | Querier jobs that read blocks, excluding cached job responses, per operation and the `factor` their estimate was made with: `initial`, `shared`, `tenant`, or with `_bounded` if the factor was limited, `shared_bounded` and `tenant_bounded` |
 | `tempo_query_frontend_job_cost_shared_factor` | Bytes a job is estimated to read per byte of the block range it covers, calibrated with the jobs of all tenants, per operation. Not reported for trace by ID |
 | `tempo_query_frontend_job_cost_shared_bytes_per_block` | Bytes a trace by ID job is estimated to read per block it looks into, calibrated with the jobs of all tenants, always with `op="traces"` |
 | `tempo_query_frontend_query_budget_rejected_queries_total` | Queries rejected because the query budget of a tenant was in debt, per tenant, operation and `mode`. With `mode="dry_run"` the queries were admitted anyway |
 | `tempo_query_frontend_query_budget_charged_total` | Query budget units charged to a tenant, per operation: the estimates of the jobs sent to the queriers and the bytes block jobs read above their estimate |
 | `tempo_query_frontend_query_budget_refunded_total` | Query budget units given back to a tenant, per operation: the bytes block jobs read below their estimate and the estimates of jobs that failed before a querier took them |
 | `tempo_query_frontend_query_budget_balance` | Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back, or only counted as rejected with `mode="dry_run"` |
+
+The query-frontend estimates the bytes each querier job reads when it creates the job.
+The estimate of a job that reads blocks is the bytes of the block range it covers multiplied by a factor, or for trace by ID the number of blocks multiplied by the bytes per block.
+The factors are calibrated with the bytes that finished jobs read.
+A shared factor per operation follows the jobs of all tenants.
+With `query_frontend.job_cost.calibration.per_tenant`, each tenant also gets its own factor per operation once it ran 5 queries with at least 10 block jobs, or 100 block jobs.
+A tenant factor follows the last 20 or so queries of the tenant, is limited to between a tenth and 20 times the shared factor and then to `min_factor` and `max_factor`, and replaces the shared factor for the jobs of the tenant.
 
 To compare the bytes the block jobs of each tenant read with their estimates, divide the two counters. A result above 1 means the jobs read more than estimated:
 
@@ -147,10 +154,10 @@ sum by (tenant) (rate(tempo_query_frontend_job_cost_inspected_bytes_total{kind="
 sum by (tenant) (rate(tempo_query_frontend_job_cost_estimated_bytes_total{kind="block"}[1h]))
 ```
 
-The share of block jobs that were estimated with a factor at the `min_factor` or `max_factor` limit:
+The share of block jobs that were estimated with a limited factor. For `factor="tenant_bounded"` the limit can also be the range around the shared factor:
 
 ```promql
-sum by (op) (rate(tempo_query_frontend_job_cost_block_jobs_total{factor="shared_bounded"}[1h]))
+sum by (op) (rate(tempo_query_frontend_job_cost_block_jobs_total{factor=~".*_bounded"}[1h]))
 /
 sum by (op) (rate(tempo_query_frontend_job_cost_block_jobs_total[1h]))
 ```

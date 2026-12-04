@@ -407,6 +407,7 @@ query_frontend:
             enabled: true
             min_factor: 0.001
             max_factor: 10
+            per_tenant: true
         live_store_cost: 262144
     max_grpc_streaming_packet_size: 1048576
     max_query_expression_size_bytes: 131072

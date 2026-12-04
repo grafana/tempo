@@ -106,7 +106,7 @@ func (r *jobReporter) observeJob(tenant string, inspectedBytes uint64, cost jobc
 		ratio.Observe(float64(inspectedBytes) / float64(cost.Estimate))
 	}
 
-	r.estimator.Observe(r.op, cost, inspectedBytes)
+	r.estimator.Observe(r.op, tenant, cost, inspectedBytes)
 }
 
 func newJobCostMetrics(estimator *jobcost.Estimator, registerer prometheus.Registerer) *jobCostMetrics {
@@ -162,4 +162,20 @@ func newJobCostMetrics(estimator *jobcost.Estimator, registerer prometheus.Regis
 // blockJobCost returns the cost of a job of tenant that reads pages of the block m, starting at startPage.
 func blockJobCost(estimator *jobcost.Estimator, op jobcost.Op, tenant string, m *backend.BlockMeta, startPage, pages int) jobcost.Cost {
 	return estimator.Block(op, tenant, blocksharding.JobBytes(m.Size_, uint32(startPage), uint32(pages), m.TotalRecords))
+}
+
+type unreportedJobsCtxKey struct{}
+
+// withUnreportedJobs marks the queries of ctx as queries whose jobs are not reported to the estimator, so they don't
+// start a query for its per-tenant calibration either.
+func withUnreportedJobs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unreportedJobsCtxKey{}, true)
+}
+
+// startJobCostQuery starts a query of tenant that reads blocks for the estimator, unless its jobs are not reported.
+func startJobCostQuery(ctx context.Context, estimator *jobcost.Estimator, op jobcost.Op, tenant string) {
+	if ctx.Value(unreportedJobsCtxKey{}) != nil {
+		return
+	}
+	estimator.StartQuery(op, tenant)
 }

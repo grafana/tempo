@@ -1311,6 +1311,10 @@ query_frontend:
             [min_factor: <float> | default = 0.001]
             [max_factor: <float> | default = 10]
 
+            # Calibrate a factor for each tenant, used for the jobs of the tenant once it ran enough queries.
+            # The factor calibrated with the jobs of all tenants is the fallback. Requires enabled.
+            [per_tenant: <bool> | default = true]
+
         # Fixed estimate in bytes for jobs that read recent data from the live stores.
         # Set to 0 to not estimate these jobs.
         [live_store_cost: <int> | default = 262144]

@@ -2,7 +2,7 @@ change_type: enhancement
 
 component: query-frontend
 
-note: Improve the job cost estimates of the query-frontend. Raise the initial factors and the default `query_frontend.job_cost.calibration.max_factor` to 10, and report the estimated and inspected bytes of querier jobs per tenant with `tempo_query_frontend_job_cost_estimated_bytes_total` and `tempo_query_frontend_job_cost_inspected_bytes_total`, and the factor block job estimates were made with in `tempo_query_frontend_job_cost_block_jobs_total`
+note: Improve the job cost estimates. Calibrate a factor for each tenant, enabled with `query_frontend.job_cost.calibration.per_tenant` by default. Raise the initial factors, and the default `max_factor` from 0.1 to 10. Report the estimated and inspected bytes of querier jobs per tenant with `tempo_query_frontend_job_cost_estimated_bytes_total` and `tempo_query_frontend_job_cost_inspected_bytes_total`, and the factor of each block job estimate with `tempo_query_frontend_job_cost_block_jobs_total`
 
 issues: []
 

@@ -282,6 +282,9 @@ func (s searchTagSharder) backendRequests(ctx context.Context, tenantID string, 
 	startT := time.Unix(int64(start), 0)
 	endT := time.Unix(int64(end), 0)
 	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), startT, endT, acceptAllBlocks)
+	if len(blocks) > 0 {
+		startJobCostQuery(ctx, s.estimator, jobcost.OpMetadata, tenantID)
+	}
 
 	targetBytesPerRequest := s.cfg.TargetBytesPerRequest
 	// the callback function is nil, so we will use it just for counting the total number of jobs

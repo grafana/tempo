@@ -24,6 +24,15 @@ func TestOpAndKindStrings(t *testing.T) {
 	require.Equal(t, "initial", SourceInitial.String())
 	require.Equal(t, "shared", SourceShared.String())
 	require.Equal(t, "shared_bounded", SourceSharedBounded.String())
+	require.Equal(t, "tenant", SourceTenant.String())
+	require.Equal(t, "tenant_bounded", SourceTenantBounded.String())
+}
+
+// sharedConfig is the default configuration without per-tenant calibration.
+func sharedConfig() Config {
+	cfg := DefaultConfig()
+	cfg.Calibration.PerTenant = false
+	return cfg
 }
 
 func TestEstimatorBlock(t *testing.T) {
@@ -63,7 +72,7 @@ func TestEstimatorCalibration(t *testing.T) {
 	// observe finishes n jobs of the given kind that cover base and read actual bytes
 	observe := func(e *Estimator, op Op, kind Kind, n int, base, actual uint64) {
 		for range n {
-			e.Observe(op, Cost{Kind: kind, Base: base}, actual)
+			e.Observe(op, "tenant", Cost{Kind: kind, Base: base}, actual)
 		}
 	}
 
@@ -187,9 +196,11 @@ func TestEstimatorSource(t *testing.T) {
 		want   Source
 	}{
 		{name: "initial before calibration", cfg: DefaultConfig(), jobs: minSamples - 1, actual: 50_000, want: SourceInitial},
-		{name: "shared once calibrated", cfg: DefaultConfig(), jobs: minSamples, actual: 50_000, want: SourceShared},
-		{name: "bounded above the maximum", cfg: DefaultConfig(), jobs: minSamples, actual: 20_000_000, want: SourceSharedBounded},
-		{name: "bounded below the minimum", cfg: DefaultConfig(), jobs: minSamples, actual: 0, want: SourceSharedBounded},
+		{name: "shared once calibrated", cfg: sharedConfig(), jobs: minSamples, actual: 50_000, want: SourceShared},
+		{name: "bounded above the maximum", cfg: sharedConfig(), jobs: minSamples, actual: 20_000_000, want: SourceSharedBounded},
+		{name: "bounded below the minimum", cfg: sharedConfig(), jobs: minSamples, actual: 0, want: SourceSharedBounded},
+		{name: "tenant once calibrated", cfg: DefaultConfig(), jobs: tenantMinJobs, actual: 50_000, want: SourceTenant},
+		{name: "tenant bounded above the maximum", cfg: DefaultConfig(), jobs: tenantMinJobs, actual: 20_000_000, want: SourceTenantBounded},
 		{name: "initial with calibration disabled", cfg: Config{}, jobs: 3 * minSamples, actual: 50_000, want: SourceInitial},
 	}
 
@@ -197,7 +208,7 @@ func TestEstimatorSource(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := NewEstimator(tc.cfg)
 			for range tc.jobs {
-				e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, tc.actual)
+				e.Observe(OpSearch, "tenant", Cost{Kind: KindBlock, Base: 1_000_000}, tc.actual)
 			}
 			require.Equal(t, tc.want, e.Block(OpSearch, "tenant", 1_000_000).Source)
 		})
@@ -212,13 +223,13 @@ func TestEstimatorCalibrationFollowsChanges(t *testing.T) {
 	cost := Cost{Kind: KindBlock, Base: 1_000_000}
 
 	for range 3 * minSamples {
-		e.Observe(OpMetrics, cost, 20_000)
+		e.Observe(OpMetrics, "tenant", cost, 20_000)
 	}
 	require.InDelta(t, 0.02, e.Factor(OpMetrics), 1e-9)
 
 	// after the jobs change, the factor follows them
 	for range 10_000 {
-		e.Observe(OpMetrics, cost, 40_000)
+		e.Observe(OpMetrics, "tenant", cost, 40_000)
 	}
 	require.InDelta(t, 0.04, e.Factor(OpMetrics), 1e-3)
 }
@@ -229,7 +240,7 @@ func TestEstimatorUsesCalibratedFactor(t *testing.T) {
 	require.Equal(t, uint64(100_000), cost.Estimate)
 
 	for range 3 * minSamples {
-		e.Observe(OpSearch, cost, 50_000)
+		e.Observe(OpSearch, "tenant", cost, 50_000)
 	}
 
 	cost = e.Block(OpSearch, "tenant", 1_000_000)
@@ -248,7 +259,7 @@ func TestEstimatorConcurrent(t *testing.T) {
 			actual := uint64(20_000 * (1 + i%2))
 			for range 1000 {
 				cost := e.Block(OpSearch, "tenant", 1_000_000)
-				e.Observe(OpSearch, cost, actual)
+				e.Observe(OpSearch, "tenant", cost, actual)
 				_ = e.Factor(OpSearch)
 			}
 		}()
@@ -265,13 +276,15 @@ func TestNilEstimator(t *testing.T) {
 	require.Equal(t, Cost{}, e.Block(OpSearch, "tenant", 1_000_000))
 	require.Equal(t, Cost{}, e.LiveStore())
 	require.Zero(t, e.Factor(OpSearch))
-	require.NotPanics(t, func() { e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1}, 1) })
+	require.NotPanics(t, func() { e.Observe(OpSearch, "tenant", Cost{Kind: KindBlock, Base: 1}, 1) })
+	require.NotPanics(t, func() { e.StartQuery(OpSearch, "tenant") })
 
 	// the zero value has no calibrators
 	e = &Estimator{}
 	require.Equal(t, Cost{}, e.Block(OpSearch, "tenant", 1_000_000))
 	require.Zero(t, e.Factor(OpSearch))
-	require.NotPanics(t, func() { e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1}, 1) })
+	require.NotPanics(t, func() { e.Observe(OpSearch, "tenant", Cost{Kind: KindBlock, Base: 1}, 1) })
+	require.NotPanics(t, func() { e.StartQuery(OpSearch, "tenant") })
 }
 
 func TestConfigYAML(t *testing.T) {
@@ -281,6 +294,7 @@ calibration:
   enabled: false
   min_factor: 0.002
   max_factor: 0.9
+  per_tenant: false
 live_store_cost: 100
 `), &cfg)
 	require.NoError(t, err)
@@ -288,7 +302,7 @@ live_store_cost: 100
 	require.Equal(t, CalibrationConfig{Enabled: false, MinFactor: 0.002, MaxFactor: 0.9}, cfg.Calibration)
 	require.Equal(t, uint64(100), cfg.LiveStoreCost)
 
-	require.Equal(t, CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: 10}, DefaultConfig().Calibration)
+	require.Equal(t, CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: 10, PerTenant: true}, DefaultConfig().Calibration)
 
 	// the flat key of earlier versions is not accepted
 	require.Error(t, yaml.UnmarshalStrict([]byte("calibration_enabled: true\n"), &cfg))
@@ -338,9 +352,9 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 	t.Run("factor is limited by the configured range", func(t *testing.T) {
 		e := NewEstimator(cfg)
 		for range 3 * minSamples {
-			e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, 1_500_000) // reads 1.5 times the base
-			e.Observe(OpMetrics, Cost{Kind: KindBlock, Base: 1_000_000}, 1_000)    // reads 0.1%, below the minimum
-			e.Observe(OpMetadata, Cost{Kind: KindBlock, Base: 1_000_000}, 5_000_000)
+			e.Observe(OpSearch, "tenant", Cost{Kind: KindBlock, Base: 1_000_000}, 1_500_000) // reads 1.5 times the base
+			e.Observe(OpMetrics, "tenant", Cost{Kind: KindBlock, Base: 1_000_000}, 1_000)    // reads 0.1%, below the minimum
+			e.Observe(OpMetadata, "tenant", Cost{Kind: KindBlock, Base: 1_000_000}, 5_000_000)
 		}
 
 		require.InDelta(t, 1.5, e.Factor(OpSearch), 1e-9)
@@ -372,7 +386,7 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 			e := NewEstimator(c)
 			for range 3 * minSamples {
 				for _, op := range []Op{OpSearch, OpMetadata, OpMetrics} {
-					e.Observe(op, Cost{Kind: KindBlock, Base: 1_000_000}, 800_000)
+					e.Observe(op, "tenant", Cost{Kind: KindBlock, Base: 1_000_000}, 800_000)
 				}
 			}
 
@@ -387,7 +401,7 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 		require.Equal(t, initialFactors[OpTraceByID], e.Factor(OpTraceByID))
 
 		for range 3 * minSamples {
-			e.Observe(OpTraceByID, Cost{Kind: KindBlock, Base: 10}, 10*100*1024*1024) // 100 MiB per block
+			e.Observe(OpTraceByID, "tenant", Cost{Kind: KindBlock, Base: 10}, 10*100*1024*1024) // 100 MiB per block
 		}
 		require.Equal(t, initialFactors[OpTraceByID]*traceByIDMaxDeviation, e.Factor(OpTraceByID))
 	})
@@ -402,7 +416,7 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 			require.InDelta(t, initialFactors[OpSearch], e.Factor(OpSearch), 1e-12)
 
 			for range 3 * minSamples {
-				e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, 20_000_000)
+				e.Observe(OpSearch, "tenant", Cost{Kind: KindBlock, Base: 1_000_000}, 20_000_000)
 			}
 			require.InDelta(t, defaultMaxFactor, e.Factor(OpSearch), 1e-12)
 		}
