@@ -1687,6 +1687,17 @@ func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File,
 }
 
 func fetchWithPlanner(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns, planner *attributeIndexPlanner) (*spansetIterator, error) {
+	if planner != nil && planner.pruneRowGroups != nil {
+		pruned, err := planner.pruneRowGroups(req, rowGroups, dc)
+		if err != nil {
+			return nil, fmt.Errorf("pruning row groups: %w", err)
+		}
+		if len(pruned) == 0 {
+			return newSpansetIterator(newRebatchIterator(&attributeIndexEmptyIterator{})), nil
+		}
+		rowGroups = pruned
+	}
+
 	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler, planner)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
@@ -1778,6 +1789,9 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	}
 
 	makeIter := makeIterFunc(ctx, rgs, pf)
+	if planner != nil && planner.wrapMakeIter != nil {
+		makeIter = planner.wrapMakeIter(makeIter, rgs)
+	}
 	makeNilIter := makeNilIterFunc(ctx, rgs, pf)
 
 	// Global state

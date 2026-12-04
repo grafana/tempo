@@ -6,6 +6,7 @@ import (
 
 	"github.com/grafana/tempo/v3/pkg/parquetquery"
 	"github.com/grafana/tempo/v3/pkg/traceql"
+	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/parquet-go/parquet-go"
 )
@@ -18,6 +19,13 @@ type attributeIndexPlanner struct {
 	job        attributeIndexJob
 	pf         *parquet.File
 	forceIndex bool
+
+	// Optional experimental hooks for row-group bitset pruning and value-major inverted postings.
+	pruneRowGroups func(req traceql.FetchSpansRequest, rgs []parquet.RowGroup, dc backend.DedicatedColumns) ([]parquet.RowGroup, error)
+	wrapMakeIter   func(base makeIterFn, rgs []parquet.RowGroup) makeIterFn
+	planExpGeneric func(spec attributeIndexIteratorSpec, keyPath string, valPaths []string) (parquetquery.Iterator, bool, error)
+	expHasGeneric  func(scope attributeIndexScope, key string) bool
+	expHasAny      func(scope attributeIndexScope, key string) bool
 }
 
 func (b *backendBlock) openAttributeIndexPlanner(ctx context.Context, pf *parquet.File, opts common.SearchOptions) (*attributeIndexPlanner, error) {
@@ -63,11 +71,17 @@ func attributeIndexScopeForKeyPath(keyPath string) (attributeIndexScope, bool) {
 // isCleanDedicatedKey reports whether keyName has zero generic attributes at the scope of keyPath
 // across the entire block, allowing #8109 dedicated existence/select/by paths to skip generic scans.
 func (p *attributeIndexPlanner) isCleanDedicatedKey(keyPath, keyName string) bool {
-	if p == nil || !p.reader.hasIterators() {
+	if p == nil {
 		return false
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)
 	if !ok {
+		return false
+	}
+	if p.expHasGeneric != nil {
+		return !p.expHasGeneric(scope, keyName)
+	}
+	if p.reader == nil || !p.reader.hasIterators() {
 		return false
 	}
 	if p.reader.hasGenericKey(scope, keyName) {
@@ -94,7 +108,7 @@ func isPositiveUnscopedNarrowable(op traceql.Operator) bool {
 // Returns (resolvedScope, narrowed). When narrowed is false, the caller keeps the condition mingled
 // across both span and resource scopes (preserving span-shadows-resource LeftJoin semantics).
 func (p *attributeIndexPlanner) resolveUnscopedScope(cond traceql.Condition) (traceql.AttributeScope, bool) {
-	if p == nil || !p.reader.hasIterators() {
+	if p == nil {
 		return traceql.AttributeScopeNone, false
 	}
 	if cond.Attribute.Scope != traceql.AttributeScopeNone || cond.Attribute.Intrinsic != traceql.IntrinsicNone {
@@ -103,17 +117,32 @@ func (p *attributeIndexPlanner) resolveUnscopedScope(cond traceql.Condition) (tr
 	if !isPositiveUnscopedNarrowable(cond.Op) {
 		return traceql.AttributeScopeNone, false
 	}
-	inSpan := p.reader.hasAnyKey(attributeIndexScopeSpan, cond.Attribute.Name)
-	inRes := p.reader.hasAnyKey(attributeIndexScopeResource, cond.Attribute.Name)
+	var inSpan, inRes bool
+	if p.expHasAny != nil {
+		inSpan = p.expHasAny(attributeIndexScopeSpan, cond.Attribute.Name)
+		inRes = p.expHasAny(attributeIndexScopeResource, cond.Attribute.Name)
+	} else {
+		if p.reader == nil || !p.reader.hasIterators() {
+			return traceql.AttributeScopeNone, false
+		}
+		inSpan = p.reader.hasAnyKey(attributeIndexScopeSpan, cond.Attribute.Name)
+		inRes = p.reader.hasAnyKey(attributeIndexScopeResource, cond.Attribute.Name)
+	}
 	switch {
 	case inSpan && !inRes:
-		p.reader.unscopedNarrowed.Add(1)
+		if p.reader != nil {
+			p.reader.unscopedNarrowed.Add(1)
+		}
 		return traceql.AttributeScopeSpan, true
 	case !inSpan && inRes:
-		p.reader.unscopedNarrowed.Add(1)
+		if p.reader != nil {
+			p.reader.unscopedNarrowed.Add(1)
+		}
 		return traceql.AttributeScopeResource, true
 	case !inSpan && !inRes:
-		p.reader.unscopedNarrowed.Add(1)
+		if p.reader != nil {
+			p.reader.unscopedNarrowed.Add(1)
+		}
 		return traceql.AttributeScopeSpan, true
 	default:
 		return traceql.AttributeScopeNone, false
@@ -165,7 +194,7 @@ func (p *attributeIndexPlanner) planAttributeIterator(
 	groupPred parquetquery.GroupPredicate,
 	collector parquetquery.Collector,
 ) (parquetquery.Iterator, bool, error) {
-	if p == nil || !p.reader.hasIterators() {
+	if p == nil || (p.planExpGeneric == nil && (p.reader == nil || !p.reader.hasIterators())) {
 		return nil, false, nil
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)
@@ -206,6 +235,10 @@ func (p *attributeIndexPlanner) planAttributeIterator(
 		spec.preds[attributeIndexBool] = boolPred
 		spec.selectVal[attributeIndexBool] = "bool"
 		valPaths = append(valPaths, boolPath)
+	}
+
+	if p.planExpGeneric != nil {
+		return p.planExpGeneric(spec, keyPath, valPaths)
 	}
 
 	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, valPaths, p.forceIndex)
