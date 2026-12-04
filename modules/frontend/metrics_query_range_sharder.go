@@ -326,7 +326,7 @@ func (s *queryRangeSharder) buildBackendRequests(ctx context.Context, tenantID s
 
 		// Set which shard this request belongs to
 		pipelineR.SetResponseData(shard + firstShardIdx)
-		pipelineR.SetCost(blockJobCost(s.estimator, jobcost.OpMetrics, m, startPage, pages))
+		pipelineR.SetCost(blockJobCost(s.estimator, jobcost.OpMetrics, tenantID, m, startPage, pages))
 
 		select {
 		case reqCh <- pipelineR:

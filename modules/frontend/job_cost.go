@@ -123,7 +123,7 @@ func newJobCostMetrics(estimator *jobcost.Estimator, registerer prometheus.Regis
 	}
 }
 
-// blockJobCost returns the cost of a job that reads pages of the block m, starting at startPage.
-func blockJobCost(estimator *jobcost.Estimator, op jobcost.Op, m *backend.BlockMeta, startPage, pages int) jobcost.Cost {
-	return estimator.Block(op, blocksharding.JobBytes(m.Size_, uint32(startPage), uint32(pages), m.TotalRecords))
+// blockJobCost returns the cost of a job of tenant that reads pages of the block m, starting at startPage.
+func blockJobCost(estimator *jobcost.Estimator, op jobcost.Op, tenant string, m *backend.BlockMeta, startPage, pages int) jobcost.Cost {
+	return estimator.Block(op, tenant, blocksharding.JobBytes(m.Size_, uint32(startPage), uint32(pages), m.TotalRecords))
 }

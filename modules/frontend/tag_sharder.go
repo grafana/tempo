@@ -324,7 +324,7 @@ func (s searchTagSharder) buildBackendRequests(ctx context.Context, tenantID str
 
 		key := cacheKey(keyPrefix, tenantID, hash, startTime, endTime, m, startPage, pages)
 		pipelineR.SetCacheKey(key)
-		pipelineR.SetCost(blockJobCost(s.estimator, jobcost.OpMetadata, m, startPage, pages))
+		pipelineR.SetCost(blockJobCost(s.estimator, jobcost.OpMetadata, tenantID, m, startPage, pages))
 
 		select {
 		case reqCh <- pipelineR:

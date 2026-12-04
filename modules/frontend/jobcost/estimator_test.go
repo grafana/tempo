@@ -40,7 +40,7 @@ func TestEstimatorBlock(t *testing.T) {
 	e := NewEstimator(DefaultConfig())
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, e.Block(tc.op, tc.base))
+			require.Equal(t, tc.want, e.Block(tc.op, "tenant", tc.base))
 		})
 	}
 }
@@ -185,14 +185,14 @@ func TestEstimatorCalibrationFollowsChanges(t *testing.T) {
 
 func TestEstimatorUsesCalibratedFactor(t *testing.T) {
 	e := NewEstimator(DefaultConfig())
-	cost := e.Block(OpSearch, 1_000_000)
+	cost := e.Block(OpSearch, "tenant", 1_000_000)
 	require.Equal(t, uint64(10_000), cost.Estimate)
 
 	for range 3 * minSamples {
 		e.Observe(OpSearch, cost, 50_000)
 	}
 
-	cost = e.Block(OpSearch, 1_000_000)
+	cost = e.Block(OpSearch, "tenant", 1_000_000)
 	require.Equal(t, uint64(50_000), cost.Estimate)
 }
 
@@ -207,7 +207,7 @@ func TestEstimatorConcurrent(t *testing.T) {
 			// half of the goroutines read 2% of the base, the other half 4%
 			actual := uint64(20_000 * (1 + i%2))
 			for range 1000 {
-				cost := e.Block(OpSearch, 1_000_000)
+				cost := e.Block(OpSearch, "tenant", 1_000_000)
 				e.Observe(OpSearch, cost, actual)
 				_ = e.Factor(OpSearch)
 			}
@@ -222,14 +222,14 @@ func TestEstimatorConcurrent(t *testing.T) {
 func TestNilEstimator(t *testing.T) {
 	var e *Estimator
 
-	require.Equal(t, Cost{}, e.Block(OpSearch, 1_000_000))
+	require.Equal(t, Cost{}, e.Block(OpSearch, "tenant", 1_000_000))
 	require.Equal(t, Cost{}, e.LiveStore())
 	require.Zero(t, e.Factor(OpSearch))
 	require.NotPanics(t, func() { e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1}, 1) })
 
 	// the zero value has no calibrators
 	e = &Estimator{}
-	require.Equal(t, Cost{}, e.Block(OpSearch, 1_000_000))
+	require.Equal(t, Cost{}, e.Block(OpSearch, "tenant", 1_000_000))
 	require.Zero(t, e.Factor(OpSearch))
 	require.NotPanics(t, func() { e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1}, 1) })
 }

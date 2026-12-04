@@ -66,7 +66,7 @@ func TestBlockJobCost(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.expected, blockJobCost(tc.estimator, jobcost.OpSearch, m, tc.startPage, tc.pages))
+			require.Equal(t, tc.expected, blockJobCost(tc.estimator, jobcost.OpSearch, "tenant", m, tc.startPage, tc.pages))
 		})
 	}
 }
@@ -172,15 +172,15 @@ func TestJobReporterCalibratesTheEstimator(t *testing.T) {
 	// jobs that do not say how much a block job reads do not calibrate the estimator
 	for range 2 * 100 {
 		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 1_000_000}, costedResponse{cost: estimator.LiveStore()}) // live store jobs
-		c.Combine(nil, costedResponse{cost: estimator.Block(jobcost.OpSearch, 1000)})                             // jobs without metrics
-		c.Combine(&tempopb.SearchMetrics{}, cacheHitResponse(estimator.Block(jobcost.OpSearch, 1000)))            // cached jobs
+		c.Combine(nil, costedResponse{cost: estimator.Block(jobcost.OpSearch, "tenant", 1000)})                   // jobs without metrics
+		c.Combine(&tempopb.SearchMetrics{}, cacheHitResponse(estimator.Block(jobcost.OpSearch, "tenant", 1000)))  // cached jobs
 		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 5}, slosTestResponse{})                                  // jobs without a cost
 	}
 	require.Equal(t, initial, estimator.Factor(jobcost.OpSearch))
 
 	// block jobs read 5% of the bytes they cover, the factor follows after enough of them
 	for range 100 {
-		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 50}, costedResponse{cost: estimator.Block(jobcost.OpSearch, 1000)})
+		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 50}, costedResponse{cost: estimator.Block(jobcost.OpSearch, "tenant", 1000)})
 	}
 	require.InDelta(t, 0.05, estimator.Factor(jobcost.OpSearch), 1e-9)
 	require.InDelta(t, 0.05, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-9)
@@ -225,7 +225,7 @@ func TestJobCostFactorMetrics(t *testing.T) {
 	// the bytes per block follow the calibration
 	reporter := newJobReporter(jobcost.OpTraceByID, estimator, metrics)
 	for range 2 * 100 {
-		reporter.observeJob(3*100*1024, estimator.Block(jobcost.OpTraceByID, 3))
+		reporter.observeJob(3*100*1024, estimator.Block(jobcost.OpTraceByID, "tenant", 3))
 	}
 	require.InDelta(t, 100*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_bytes_per_block", "traces"), 1e-6)
 	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-12)

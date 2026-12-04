@@ -95,9 +95,9 @@ func NewEstimator(cfg Config) *Estimator {
 	return e
 }
 
-// Block returns the cost of a job that reads blocks in the backend. See Cost.Base for base.
+// Block returns the cost of a job of tenant that reads blocks in the backend. See Cost.Base for base.
 // An unknown op or a nil Estimator has no cost.
-func (e *Estimator) Block(op Op, base uint64) Cost {
+func (e *Estimator) Block(op Op, _ string, base uint64) Cost {
 	c := e.calibrator(op)
 	if c == nil {
 		return Cost{}
