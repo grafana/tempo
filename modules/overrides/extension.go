@@ -131,6 +131,9 @@ func validateExtensionLegacyKeys(key string, legacyKeys []string) {
 			panic(fmt.Sprintf("overrides: extension %q has duplicate legacy key %q", key, lk))
 		}
 		seen[lk] = struct{}{}
+		if lk == profileKey {
+			panic(fmt.Sprintf("overrides: extension %q legacy key %q is reserved for profile references; choose a different legacy key", key, lk))
+		}
 		if isKnownLegacyOverridesField(lk) {
 			panic(fmt.Sprintf("overrides: extension %q legacy key %q conflicts with a built-in LegacyOverrides field; choose a different legacy key", key, lk))
 		}
@@ -150,6 +153,12 @@ func validateExtensionLegacyKeys(key string, legacyKeys []string) {
 func processExtensions(o *Overrides) error {
 	if len(o.Extensions) == 0 {
 		return nil
+	}
+
+	// Report the profile key before any other key. Map iteration order is random, so checking it
+	// in the loop below would make the error for an entry with profile and another key unstable.
+	if _, ok := o.Extensions[profileKey]; ok {
+		return &unknownExtensionKeyError{key: profileKey}
 	}
 
 	extensionRegistry.RLock()

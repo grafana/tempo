@@ -90,25 +90,30 @@ func (o *perTenantOverrides) UnmarshalYAML(unmarshal func(interface{}) error) er
 		return err
 	}
 
-	// The legacy format has no profiles. Report that before the legacy decode, which would fail
-	// with a less helpful error on the first profile entry.
-	var topLevel yaml.MapSlice
-	if err := unmarshal(&topLevel); err != nil {
-		return err
+	// The legacy format has no profiles. Detect the key during the legacy decode, without
+	// decoding its value, and report it instead of the strict decoder's unknown field error.
+	var legacyConfig struct {
+		perTenantLegacyOverrides `yaml:",inline"`
+		Profiles                 keyPresence `yaml:"profiles"`
 	}
-	for _, item := range topLevel {
-		if item.Key == "profiles" {
-			return fmt.Errorf("profiles aren't supported in the legacy overrides format: convert the overrides to the scoped format to use profiles")
-		}
+	err = unmarshal(&legacyConfig)
+	if legacyConfig.Profiles {
+		return fmt.Errorf("profiles aren't supported in the legacy overrides format: convert the overrides to the scoped format to use profiles")
 	}
-
-	var legacyConfig perTenantLegacyOverrides
-	if err := unmarshal(&legacyConfig); err != nil {
+	if err != nil {
 		return err
 	}
 
 	*o = legacyConfig.toNewOverrides()
 	o.ConfigType = ConfigTypeLegacy
+	return nil
+}
+
+// keyPresence records that a YAML key is present without decoding its value.
+type keyPresence bool
+
+func (p *keyPresence) UnmarshalYAML(func(any) error) error {
+	*p = true
 	return nil
 }
 
@@ -222,7 +227,7 @@ func loadPerTenantOverrides(validator Validator, typ ConfigType, expandEnv bool,
 
 		profileLimits := make(map[*Overrides]struct{}, len(overrides.profiles))
 		for name, profile := range overrides.profiles {
-			if err := validateRuntimeOverrides(validator, "profile "+name, profile); err != nil {
+			if err := validateRuntimeOverrides(validator, "profile", name, profile); err != nil {
 				return nil, err
 			}
 			profileLimits[profile] = struct{}{}
@@ -231,7 +236,7 @@ func loadPerTenantOverrides(validator Validator, typ ConfigType, expandEnv bool,
 			if _, shared := profileLimits[tenantOverrides]; shared {
 				continue
 			}
-			if err := validateRuntimeOverrides(validator, tenant, tenantOverrides); err != nil {
+			if err := validateRuntimeOverrides(validator, "tenant", tenant, tenantOverrides); err != nil {
 				return nil, err
 			}
 		}
@@ -240,22 +245,28 @@ func loadPerTenantOverrides(validator Validator, typ ConfigType, expandEnv bool,
 	}
 }
 
-func validateRuntimeOverrides(validator Validator, name string, limits *Overrides) error {
+// validateRuntimeOverrides validates the overrides of one tenant or profile. kind is "tenant" or
+// "profile" and is used as the log key for name, so profile names are never logged as tenants.
+func validateRuntimeOverrides(validator Validator, kind, name string, limits *Overrides) error {
 	if limits == nil {
 		return nil
 	}
+	subject := name
+	if kind != "tenant" {
+		subject = kind + " " + name
+	}
 	if err := limits.Forwarder.validate(); err != nil {
-		return fmt.Errorf("validating overrides for %s failed: %w", name, err)
+		return fmt.Errorf("validating overrides for %s failed: %w", subject, err)
 	}
 	if validator == nil {
 		return nil
 	}
 	warnings, err := validator.Validate(limits)
 	if err != nil {
-		return fmt.Errorf("validating overrides for %s failed: %w", name, err)
+		return fmt.Errorf("validating overrides for %s failed: %w", subject, err)
 	}
 	for _, warning := range warnings {
-		level.Warn(log.Logger).Log("msg", "Overrides validation warning", "tenant", name, "warning", warning)
+		level.Warn(log.Logger).Log("msg", "Overrides validation warning", kind, name, "warning", warning)
 	}
 	return nil
 }

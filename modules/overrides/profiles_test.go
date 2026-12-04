@@ -234,6 +234,27 @@ func BenchmarkPerTenantOverridesProfiles(b *testing.B) {
 	}
 }
 
+func BenchmarkPerTenantOverridesLegacy(b *testing.B) {
+	for _, tenants := range []int{1000, 100000} {
+		b.Run(fmt.Sprintf("tenants=%d", tenants), func(b *testing.B) {
+			var input strings.Builder
+			input.WriteString("overrides:\n")
+			for i := range tenants {
+				fmt.Fprintf(&input, "  tenant-%d:\n    ingestion_rate_limit_bytes: 100\n    ingestion_burst_size_bytes: 200\n    max_bytes_per_trace: 300\n    metrics_generator_processors: [service-graphs, span-metrics]\n    block_retention: 24h\n", i)
+			}
+			data := []byte(input.String())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, err := UnmarshalPerTenantOverrides(data)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestPerTenantOverridesProfilesExtensions(t *testing.T) {
 	resetRegistryForTesting(t)
 	get := RegisterExtension(&testExtension{})
@@ -295,3 +316,68 @@ func TestConfigDefaultsRejectProfile(t *testing.T) {
 	err := yaml.UnmarshalStrict([]byte("defaults:\n  profile: standard\n"), &cfg)
 	require.ErrorContains(t, err, `defaults can't set "profile"`)
 }
+
+// An entry with profile and other keys must fail with the same error on every decode.
+// Extension keys are processed in map order, which is random, so repeat each case.
+func TestProfileKeyWithOtherKeysErrorIsStable(t *testing.T) {
+	resetRegistryForTesting(t)
+	RegisterExtension(&testExtension{})
+
+	const (
+		iterations     = 200
+		defaultsErr    = `defaults can't set "profile": profiles apply only to tenant entries in the per-tenant overrides file`
+		profileDefErr  = `profile definitions can't set "profile": profiles can't reference other profiles`
+		tenantErrStart = `a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported: yaml: unmarshal errors:` + "\n  line 2: field "
+		tenantErrEnd   = ` not found in type struct { Profile string "yaml:\"profile\"" }`
+	)
+
+	extras := []struct {
+		name  string
+		field string // first key of extra, reported by the tenant entry error
+		extra string
+	}{
+		{name: "typed field", field: "ingestion", extra: "ingestion: {rate_limit_bytes: 1}"},
+		{name: "legacy key", field: "max_traces_per_user", extra: "max_traces_per_user: 1"},
+		{name: "extension legacy key", field: "test_extension_field_a", extra: "test_extension_field_a: x"},
+		{name: "extension", field: "test_extension", extra: "test_extension: {field_a: x}"},
+		{name: "invalid extension", field: "test_extension", extra: `test_extension: {field_a: ""}`},
+		{name: "unknown key", field: "foo", extra: "foo: 1"},
+	}
+
+	for _, tc := range extras {
+		t.Run("tenant/"+tc.name, func(t *testing.T) {
+			input := []byte(fmt.Sprintf("overrides:\n  tenant: {profile: standard, %s}\n", tc.extra))
+			for range iterations {
+				_, err := UnmarshalPerTenantOverrides(input)
+				require.EqualError(t, err, tenantErrStart+tc.field+tenantErrEnd)
+			}
+		})
+		t.Run("defaults/"+tc.name, func(t *testing.T) {
+			input := []byte(fmt.Sprintf("defaults: {profile: standard, %s}\n", tc.extra))
+			for range iterations {
+				var cfg Config
+				err := yaml.UnmarshalStrict(input, &cfg)
+				require.EqualError(t, err, defaultsErr)
+			}
+		})
+		t.Run("profile definition/"+tc.name, func(t *testing.T) {
+			input := []byte(fmt.Sprintf("profiles:\n  standard: {profile: other, %s}\noverrides:\n  tenant: {profile: standard}\n", tc.extra))
+			for range iterations {
+				_, err := UnmarshalPerTenantOverrides(input)
+				require.EqualError(t, err, profileDefErr)
+			}
+		})
+	}
+}
+
+func TestRegisterExtensionRejectsProfileLegacyKey(t *testing.T) {
+	resetRegistryForTesting(t)
+	require.PanicsWithValue(t, `overrides: extension "test_extension" legacy key "profile" is reserved for profile references; choose a different legacy key`, func() {
+		RegisterExtension(&profileLegacyKeyExtension{})
+	})
+}
+
+// profileLegacyKeyExtension reuses testExtension but declares the key reserved for profile references as a legacy key.
+type profileLegacyKeyExtension struct{ testExtension }
+
+func (*profileLegacyKeyExtension) LegacyKeys() []string { return []string{"profile"} }
