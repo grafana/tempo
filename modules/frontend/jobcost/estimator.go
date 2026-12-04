@@ -102,10 +102,12 @@ func (e *Estimator) Block(op Op, _ string, base uint64) Cost {
 	if c == nil {
 		return Cost{}
 	}
+	f, source := c.factorAndSource()
 	return Cost{
 		Kind:     KindBlock,
+		Source:   source,
 		Base:     base,
-		Estimate: uint64(float64(base) * c.factor()),
+		Estimate: uint64(float64(base) * f),
 	}
 }
 

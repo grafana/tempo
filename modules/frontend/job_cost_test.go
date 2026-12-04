@@ -40,21 +40,21 @@ func TestBlockJobCost(t *testing.T) {
 			name:      "whole block",
 			estimator: newTestEstimator(),
 			pages:     100,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Base: 1000, Estimate: 10},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1000, Estimate: 10},
 		},
 		{
 			name:      "part of the block",
 			estimator: newTestEstimator(),
 			startPage: 10,
 			pages:     20,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Base: 200, Estimate: 2},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 2},
 		},
 		{
 			name:      "last job is cut off at the end of the block",
 			estimator: newTestEstimator(),
 			startPage: 90,
 			pages:     40,
-			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Base: 100, Estimate: 1},
+			expected:  jobcost.Cost{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 100, Estimate: 1},
 		},
 		{
 			name:      "no estimator",
@@ -74,10 +74,12 @@ func TestBlockJobCost(t *testing.T) {
 // costedResponse is a job response that carries the cost of its job, like the responses of the pipeline.
 type costedResponse struct {
 	slosTestResponse
-	cost jobcost.Cost
+	cost   jobcost.Cost
+	tenant string
 }
 
 func (r costedResponse) Cost() jobcost.Cost { return r.cost }
+func (r costedResponse) Tenant() string     { return r.tenant }
 
 func cacheHitResponse(cost jobcost.Cost) costedResponse {
 	return costedResponse{
@@ -133,6 +135,102 @@ func TestJobReporter(t *testing.T) {
 	require.InDelta(t, 2, liveRatio.GetSampleSum(), 1e-9)
 }
 
+func TestJobReporterTenantBytes(t *testing.T) {
+	block := func(source jobcost.Source, estimate uint64) jobcost.Cost {
+		return jobcost.Cost{Kind: jobcost.KindBlock, Source: source, Base: 1000, Estimate: estimate}
+	}
+	liveStore := jobcost.Cost{Kind: jobcost.KindLiveStore, Estimate: 20}
+
+	type job struct {
+		tenant    string
+		cost      jobcost.Cost
+		inspected uint64
+		cached    bool
+	}
+	type bytes struct{ estimated, inspected float64 }
+
+	tests := []struct {
+		name string
+		jobs []job
+		// per tenant and kind, and block jobs per factor source
+		wantBytes     map[[2]string]bytes
+		wantBlockJobs map[string]float64
+	}{
+		{
+			name: "block and live store jobs of one tenant",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 100},
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 5},
+				{tenant: "a", cost: liveStore, inspected: 40},
+			},
+			wantBytes: map[[2]string]bytes{
+				{"a", "block"}:      {estimated: 20, inspected: 105},
+				{"a", "live_store"}: {estimated: 20, inspected: 40},
+			},
+			wantBlockJobs: map[string]float64{"shared": 2},
+		},
+		{
+			name: "jobs that read nothing and jobs with an estimate of zero are counted",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceInitial, 10)},
+				{tenant: "a", cost: block(jobcost.SourceInitial, 0), inspected: 3},
+			},
+			wantBytes:     map[[2]string]bytes{{"a", "block"}: {estimated: 10, inspected: 3}},
+			wantBlockJobs: map[string]float64{"initial": 2},
+		},
+		{
+			name: "the jobs of a multi-tenant query count for their own tenant",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 1},
+				{tenant: "b", cost: block(jobcost.SourceSharedBounded, 30), inspected: 2},
+			},
+			wantBytes: map[[2]string]bytes{
+				{"a", "block"}: {estimated: 10, inspected: 1},
+				{"b", "block"}: {estimated: 30, inspected: 2},
+			},
+			wantBlockJobs: map[string]float64{"shared": 1, "shared_bounded": 1},
+		},
+		{
+			name: "cached jobs and jobs without a kind are not counted",
+			jobs: []job{
+				{tenant: "a", cost: block(jobcost.SourceShared, 10), inspected: 100, cached: true},
+				{tenant: "a", cost: jobcost.Cost{Estimate: 5}, inspected: 7},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			estimator := newTestEstimator()
+			metrics := newTestJobCostMetrics(estimator, reg)
+			reporter := newJobReporter(jobcost.OpSearch, estimator, metrics)
+
+			c := combiner.NewSearchMetricsCombiner(reporter.option(context.Background(), "a|b"))
+			for _, j := range tc.jobs {
+				resp := costedResponse{cost: j.cost, tenant: j.tenant}
+				if j.cached {
+					resp = cacheHitResponse(j.cost)
+					resp.tenant = j.tenant
+				}
+				c.Combine(&tempopb.SearchMetrics{InspectedBytes: j.inspected}, resp)
+			}
+
+			require.Equal(t, len(tc.wantBytes), testutil.CollectAndCount(metrics.estimatedBytes))
+			require.Equal(t, len(tc.wantBytes), testutil.CollectAndCount(metrics.inspectedBytes))
+			for k, want := range tc.wantBytes {
+				require.InDelta(t, want.estimated, testutil.ToFloat64(metrics.estimatedBytes.WithLabelValues(k[0], "search", k[1])), 0, "%v", k)
+				require.InDelta(t, want.inspected, testutil.ToFloat64(metrics.inspectedBytes.WithLabelValues(k[0], "search", k[1])), 0, "%v", k)
+			}
+
+			require.Equal(t, len(tc.wantBlockJobs), testutil.CollectAndCount(metrics.blockJobs))
+			for source, want := range tc.wantBlockJobs {
+				require.InDelta(t, want, testutil.ToFloat64(metrics.blockJobs.WithLabelValues("search", source)), 0, source)
+			}
+		})
+	}
+}
+
 func TestJobReporterKinds(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	estimator := newTestEstimator()
@@ -142,17 +240,17 @@ func TestJobReporterKinds(t *testing.T) {
 	// the series of every kind with an estimate exist before the first job is reported
 	for _, kind := range []string{"block", "live_store"} {
 		labels := map[string]string{"op": "metadata", "kind": kind}
-		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", labels).GetHistogram().GetSampleCount())
+		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", labels).GetHistogram().GetSampleCount())
 	}
 
 	// a kind without metrics only observes the job
-	reporter.observeJob(10, jobcost.Cost{Kind: jobcost.Kind(99), Estimate: 5})
-	reporter.observeJob(10, jobcost.Cost{Kind: jobcost.KindNone, Estimate: 5})
+	reporter.observeJob("tenant", 10, jobcost.Cost{Kind: jobcost.Kind(99), Estimate: 5})
+	reporter.observeJob("tenant", 10, jobcost.Cost{Kind: jobcost.KindNone, Estimate: 5})
 
 	require.Equal(t, uint64(2), histogramOf(t, metrics.jobInspected.WithLabelValues("metadata")).GetSampleCount())
 	for _, kind := range []string{"block", "live_store"} {
 		labels := map[string]string{"op": "metadata", "kind": kind}
-		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", labels).GetHistogram().GetSampleCount())
+		require.Zero(t, metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", labels).GetHistogram().GetSampleCount())
 	}
 }
 
@@ -167,7 +265,7 @@ func TestJobReporterCalibratesTheEstimator(t *testing.T) {
 	c := combiner.NewSearchMetricsCombiner(reporter.option(context.Background(), "tenant-a"))
 	initial := estimator.Factor(jobcost.OpSearch)
 	require.InDelta(t, 0.01, initial, 1e-12)
-	require.InDelta(t, initial, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-12)
+	require.InDelta(t, initial, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
 
 	// jobs that do not say how much a block job reads do not calibrate the estimator
 	for range 2 * 100 {
@@ -183,11 +281,11 @@ func TestJobReporterCalibratesTheEstimator(t *testing.T) {
 		c.Combine(&tempopb.SearchMetrics{InspectedBytes: 50}, costedResponse{cost: estimator.Block(jobcost.OpSearch, "tenant", 1000)})
 	}
 	require.InDelta(t, 0.05, estimator.Factor(jobcost.OpSearch), 1e-9)
-	require.InDelta(t, 0.05, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-9)
+	require.InDelta(t, 0.05, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-9)
 
 	// the other ops are not affected
 	require.InDelta(t, 0.01, estimator.Factor(jobcost.OpMetrics), 1e-12)
-	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "metrics"), 1e-12)
+	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "metrics"), 1e-12)
 }
 
 func TestJobCostFactorMetrics(t *testing.T) {
@@ -217,18 +315,18 @@ func TestJobCostFactorMetrics(t *testing.T) {
 
 	// the factors of the ops that read a share of the bytes of the blocks and the bytes per block of trace by id
 	// have different units and are separate metrics
-	require.ElementsMatch(t, []string{"search", "metadata", "metrics"}, opsOf("tempo_query_frontend_job_cost_factor"))
-	require.Equal(t, []string{"traces"}, opsOf("tempo_query_frontend_job_cost_bytes_per_block"))
+	require.ElementsMatch(t, []string{"search", "metadata", "metrics"}, opsOf("tempo_query_frontend_job_cost_shared_factor"))
+	require.Equal(t, []string{"traces"}, opsOf("tempo_query_frontend_job_cost_shared_bytes_per_block"))
 
-	require.InDelta(t, 128*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_bytes_per_block", "traces"), 1e-9)
+	require.InDelta(t, 128*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_bytes_per_block", "traces"), 1e-9)
 
 	// the bytes per block follow the calibration
 	reporter := newJobReporter(jobcost.OpTraceByID, estimator, metrics)
 	for range 2 * 100 {
-		reporter.observeJob(3*100*1024, estimator.Block(jobcost.OpTraceByID, "tenant", 3))
+		reporter.observeJob("tenant", 3*100*1024, estimator.Block(jobcost.OpTraceByID, "tenant", 3))
 	}
-	require.InDelta(t, 100*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_bytes_per_block", "traces"), 1e-6)
-	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_factor", "search"), 1e-12)
+	require.InDelta(t, 100*1024, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_bytes_per_block", "traces"), 1e-6)
+	require.InDelta(t, 0.01, gaugeValue(t, reg, "tempo_query_frontend_job_cost_shared_factor", "search"), 1e-12)
 }
 
 // newTestJobCostMetrics returns metrics that do not share the inspected bytes with the metrics of the frontend.
@@ -304,7 +402,7 @@ func TestFrontendTagsReportsJobCosts(t *testing.T) {
 
 	// one block job that covers the whole block and is estimated to read 1% of it, the job reads 1 byte
 	block := map[string]string{"op": "metadata", "kind": "block"}
-	ratio := metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", block).GetHistogram()
+	ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", block).GetHistogram()
 	require.Equal(t, uint64(1), ratio.GetSampleCount())
 	require.InDelta(t, 1.0/(defaultTargetBytesPerRequest/100), ratio.GetSampleSum(), 1e-9)
 
@@ -312,7 +410,7 @@ func TestFrontendTagsReportsJobCosts(t *testing.T) {
 	for _, op := range []string{traceByIDOp, searchOp, metricsOp} {
 		for _, kind := range []string{"block", "live_store"} {
 			labels := map[string]string{"op": op, "kind": kind}
-			ratio := metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", labels).GetHistogram()
+			ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", labels).GetHistogram()
 			require.Zero(t, ratio.GetSampleCount(), "op %s kind %s", op, kind)
 		}
 	}

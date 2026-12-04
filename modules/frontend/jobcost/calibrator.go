@@ -23,6 +23,7 @@ type calibrator struct {
 	factorMin, factorMax float64
 
 	factorBits atomic.Uint64 // float64 bits of the factor in use
+	source     atomic.Uint32 // Source of the factor in use, updated after factorBits
 
 	mu        sync.Mutex
 	sumActual float64
@@ -42,6 +43,7 @@ func newCalibrator(initial, factorMin, factorMax float64, enabled bool) *calibra
 		initial = min(max(initial, factorMin), factorMax)
 	}
 	c.factorBits.Store(math.Float64bits(initial))
+	c.source.Store(uint32(SourceInitial))
 	return c
 }
 
@@ -49,6 +51,12 @@ func newCalibrator(initial, factorMin, factorMax float64, enabled bool) *calibra
 // Once calibrated, it is sumActual/sumBase limited to [factorMin, factorMax].
 func (c *calibrator) factor() float64 {
 	return math.Float64frombits(c.factorBits.Load())
+}
+
+// factorAndSource returns the factor in use and where it comes from. Both are read without a lock, so right after
+// calibration starts or leaves the bounds the source can lag one estimate behind the factor.
+func (c *calibrator) factorAndSource() (float64, Source) {
+	return c.factor(), Source(c.source.Load())
 }
 
 // observe adds a finished job. Jobs that read nothing are valid samples, jobs without a Base are ignored.
@@ -68,6 +76,12 @@ func (c *calibrator) observe(base, actual uint64) {
 		return
 	}
 
-	f := min(max(c.sumActual/c.sumBase, c.factorMin), c.factorMax)
+	ratio := c.sumActual / c.sumBase
+	f := min(max(ratio, c.factorMin), c.factorMax)
 	c.factorBits.Store(math.Float64bits(f))
+	if f == ratio {
+		c.source.Store(uint32(SourceShared))
+	} else {
+		c.source.Store(uint32(SourceSharedBounded))
+	}
 }

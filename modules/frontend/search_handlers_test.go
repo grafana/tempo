@@ -385,7 +385,7 @@ func TestFrontendSearchReportsJobCosts(t *testing.T) {
 
 	// every job covers 100 MiB of a block and is estimated to read 1% of it
 	block := map[string]string{"op": "search", "kind": "block"}
-	ratio := metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", block).GetHistogram()
+	ratio := metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", block).GetHistogram()
 	require.Equal(t, uint64(8), ratio.GetSampleCount())
 	require.InDelta(t, 8.0/(defaultTargetBytesPerRequest/100), ratio.GetSampleSum(), 1e-9)
 
@@ -393,12 +393,12 @@ func TestFrontendSearchReportsJobCosts(t *testing.T) {
 	search(&tempopb.SearchRequest{Query: "{resource.service.name = `test`}"})
 
 	liveStore := map[string]string{"op": "search", "kind": "live_store"}
-	ratio = metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", liveStore).GetHistogram()
+	ratio = metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", liveStore).GetHistogram()
 	require.Equal(t, uint64(1), ratio.GetSampleCount())
 	require.InDelta(t, 1.0/262144, ratio.GetSampleSum(), 1e-12)
 
 	// the ingester job did not add to the block jobs
-	ratio = metricValue(t, reg, "tempo_query_frontend_job_actual_to_estimated_bytes_ratio", block).GetHistogram()
+	ratio = metricValue(t, reg, "tempo_query_frontend_job_cost_actual_to_estimated_ratio", block).GetHistogram()
 	require.Equal(t, uint64(8), ratio.GetSampleCount())
 }
 

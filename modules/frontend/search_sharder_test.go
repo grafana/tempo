@@ -1749,11 +1749,11 @@ func TestBuildBackendRequestsCost(t *testing.T) {
 	}
 
 	require.ElementsMatch(t, []jobcost.Cost{
-		{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
-		{Kind: jobcost.KindBlock, Base: 100, Estimate: 1},
-		{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
-		{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
-		{Kind: jobcost.KindBlock, Base: 200, Estimate: 2},
+		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 900, Estimate: 9},
+		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 100, Estimate: 1},
+		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 900, Estimate: 9},
+		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 900, Estimate: 9},
+		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 2},
 	}, actual)
 }
 
