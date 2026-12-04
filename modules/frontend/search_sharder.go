@@ -410,7 +410,7 @@ func buildBackendRequests(ctx context.Context, tenantID string, parent pipeline.
 		key := searchJobCacheKey(tenantID, queryHash, startTime, endTime, m, startPage, pages)
 		pipelineR.SetCacheKey(key)
 		pipelineR.SetResponseData(firstShardIdx + shard)
-		pipelineR.SetCost(blockJobCost(estimator, jobcost.OpSearch, m, startPage, pages))
+		pipelineR.SetCost(blockJobCost(estimator, tenantID, jobcost.OpSearch, m, startPage, pages))
 
 		select {
 		case reqCh <- pipelineR:

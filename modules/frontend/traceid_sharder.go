@@ -203,7 +203,7 @@ func (s *asyncTraceSharder) buildShardedRequests(parent pipeline.Request, traceB
 		if err != nil {
 			return nil, err
 		}
-		req.SetCost(s.estimator.Block(jobcost.OpTraceByID, uint64(len(shardBlocks.Blocks))))
+		req.SetCost(s.estimator.Block(userID, jobcost.OpTraceByID, uint64(len(shardBlocks.Blocks))))
 		reqs = append(reqs, req)
 	}
 
