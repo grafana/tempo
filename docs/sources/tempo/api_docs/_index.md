@@ -719,6 +719,11 @@ Parameters:
 - `exemplars = (integer)`
   Optional. Defines the maximum number of exemplars for the query. It's trimmed to `max_exemplars` if it exceeds it.
 
+Spans are selected by their start time.
+Tempo aligns the query range to `step` boundaries, so the first data point can include spans that started shortly before `start`.
+A span is included when it starts within the range, and it's aggregated into the step that contains its start time.
+The `end` time is inclusive.
+
 The API is available in the query frontend service in
 a microservices deployment, or the Tempo endpoint in a monolithic mode deployment.
 
@@ -749,6 +754,9 @@ Parameters:
   Optional. Along with `start` define the time range. Providing both `start` and `end` includes blocks for the specified time range only.
 - `since = (duration string)`
   Optional. Can be used instead of `start` and `end` to define the time range in relative values. For example, `since=15m` queries the last 15 minutes. Default is last 1 hour.
+
+Like the range version, spans are selected by their start time.
+A span is included when it starts within the query time range, and the `end` time is inclusive.
 
 The API is available in the query frontend service in
 a microservices deployment, or the Tempo endpoint in a monolithic mode deployment.

@@ -44,6 +44,26 @@ the [TraceQL metrics API](https://grafana.com/docs/tempo/<TEMPO_VERSION>/api_doc
 
 ![Metrics visualization in Grafana](/media/docs/tempo/metrics-explore-sapmle-v2.7.png)
 
+## Time ranges and span start times
+
+TraceQL metrics queries select individual spans, not whole traces.
+For range queries, Tempo aligns the query time range to `step` boundaries before evaluating the query.
+The first step begins before `start`, so the first data point can include spans that started shortly before `start`.
+
+Within the aligned range, Tempo uses each span's start time to decide whether the span belongs to the query and which step it counts toward:
+
+- A span is included when it starts within the range.
+  The `end` time is inclusive, so a span that starts exactly at `end` is included in the last step.
+- Each included span is aggregated into the step that contains its start time.
+  A data point at time `T` represents the step that ends at `T` and covers start times in `(T - step, T]`.
+- A span that starts before the range isn't counted, even if it was still running during the range.
+  A span that starts inside the range but ends outside it is counted.
+
+For queries with structural operators, Tempo applies the start time check to the spans that match the final result of the query.
+For example, in `{ A } >> { B } | rate()`, the `{ B }` spans must start within the range, while the `{ A }` spans can start before it.
+
+This behavior differs from a trace query, which selects whole traces whose start and end times overlap the query range and then evaluates the query against those traces.
+
 ## RED metrics, TraceQL, and PromQL
 
 RED is an acronym for three types of metrics:
