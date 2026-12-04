@@ -2,17 +2,20 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/gogo/protobuf/proto"
 	"github.com/grafana/dskit/user"
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
 	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
+	"github.com/grafana/tempo/v3/pkg/blockboundary"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/prometheus/client_golang/prometheus"
@@ -435,5 +438,224 @@ func TestFrontendTagsReportsJobCosts(t *testing.T) {
 	for _, op := range []string{traceByIDOp, searchOp, metricsOp} {
 		count, _ := ratioOf(t, reg, map[string]string{"op": op})
 		require.Zero(t, count, op)
+	}
+}
+
+// The block jobs of a tenant are estimated with its own factor from its 5th query on. The sharder starts each query
+// once per tenant, also for each tenant of a multi-tenant query.
+func TestFrontendTagsUsesTenantJobCost(t *testing.T) {
+	reg := prometheus.NewRegistry()
+
+	// 5 blocks of one job each
+	rdr := &mockReader{}
+	for i := range 5 {
+		rdr.metas = append(rdr.metas, &backend.BlockMeta{
+			StartTime:    time.Unix(15, 0),
+			EndTime:      time.Unix(16, 0),
+			Size_:        defaultTargetBytesPerRequest,
+			TotalRecords: 1,
+			BlockID:      backend.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)),
+		})
+	}
+	f := frontendWithSettingsAndRegisterer(t, &mockRoundTripper{
+		responseFn: func() proto.Message {
+			return &tempopb.SearchTagsV2Response{Metrics: &tempopb.MetadataMetrics{InspectedBytes: 1}}
+		},
+	}, rdr, nil, nil, nil, reg)
+
+	query := func(orgID string) {
+		req := httptest.NewRequest("GET", "/api/v2/search/tags?start=10&end=20&scope=resource", nil)
+		req = req.WithContext(user.InjectOrgID(req.Context(), orgID))
+		resp := httptest.NewRecorder()
+		f.SearchTagsV2Handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusOK, resp.Code)
+	}
+
+	// counter sums the series of name that have all of labels, 0 if there are none
+	counter := func(name string, labels map[string]string) float64 {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+
+		var sum float64
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+			for _, m := range family.GetMetric() {
+				matches := true
+				for _, l := range m.GetLabel() {
+					if v, ok := labels[l.GetName()]; ok && v != l.GetValue() {
+						matches = false
+					}
+				}
+				if matches {
+					sum += m.GetCounter().GetValue()
+				}
+			}
+		}
+		return sum
+	}
+	jobs := func(factor string) float64 {
+		count, _ := ratioOf(t, reg, map[string]string{"op": "metadata", "factor": factor})
+		return float64(count)
+	}
+	estimated := func(tenant string) float64 {
+		return counter("tempo_query_frontend_job_cost_estimated_bytes_total", map[string]string{"tenant": tenant, "op": "metadata"})
+	}
+
+	// 4 queries of both tenants: each has 20 jobs, but too few queries
+	for range 4 {
+		query("a|b")
+	}
+	require.Equal(t, 40.0, jobs("initial"))
+	require.Zero(t, jobs("tenant")+jobs("tenant_bounded"))
+
+	// the 5th query of a tenant uses its factor. The jobs read 1 byte each, so the factor is limited to a tenth of
+	// the shared factor, which is still the initial one.
+	for i, tenant := range []string{"a", "b"} {
+		before := estimated(tenant)
+		query(tenant)
+		require.Equal(t, float64(5*(i+1)), jobs("tenant_bounded"))
+		require.InDelta(t, 5*0.005*defaultTargetBytesPerRequest, estimated(tenant)-before, 5)
+	}
+
+	// a new tenant gets the shared factor
+	query("c")
+	require.Equal(t, 45.0, jobs("initial"))
+	require.InDelta(t, 5*0.05*defaultTargetBytesPerRequest, estimated("c"), 5)
+}
+
+// Each sharder starts a query for the estimator once per query that has blocks to read and reports its jobs.
+func TestShardersStartQuery(t *testing.T) {
+	const tenant = "test"
+	now := time.Now()
+	block := &backend.BlockMeta{
+		BlockID:           backend.MustParse("00000000-0000-0000-0000-000000000001"),
+		Size_:             1000,
+		TotalRecords:      100,
+		StartTime:         now.Add(-2 * time.Hour),
+		EndTime:           now.Add(-time.Hour),
+		ReplicationFactor: backend.MetricsGeneratorReplicationFactor, // metrics only read RF1 blocks
+	}
+	parent := func(ctx context.Context) pipeline.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		return pipeline.NewHTTPRequest(r.WithContext(user.InjectOrgID(ctx, tenant)))
+	}
+	drain := func(reqCh <-chan pipeline.Request) {
+		for range reqCh {
+		}
+	}
+	start, end := now.Add(-3*time.Hour), now
+
+	tests := []struct {
+		name string
+		op   jobcost.Op
+		run  func(t *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader)
+	}{
+		{
+			name: "search",
+			op:   jobcost.OpSearch,
+			run: func(_ *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := &asyncSearchSharder{
+					cfg:       SearchSharderConfig{TargetBytesPerRequest: 1000, MostRecentShards: defaultMostRecentShards, QueryBackendAfter: 15 * time.Minute},
+					reader:    reader,
+					estimator: e,
+				}
+				reqCh := make(chan pipeline.Request)
+				searchReq := &tempopb.SearchRequest{Query: "{}", Start: uint32(start.Unix()), End: uint32(end.Unix())}
+				s.backendRequests(ctx, tenant, parent(ctx), searchReq, &combiner.SearchJobResponse{}, reqCh, func(error) {})
+				drain(reqCh)
+			},
+		},
+		{
+			name: "metadata",
+			op:   jobcost.OpMetadata,
+			run: func(_ *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := searchTagSharder{
+					cfg:       SearchSharderConfig{TargetBytesPerRequest: 1000, QueryBackendAfter: 15 * time.Minute},
+					reader:    reader,
+					estimator: e,
+					logger:    log.NewNopLogger(),
+				}
+				reqCh := make(chan pipeline.Request)
+				s.backendRequests(ctx, tenant, parent(ctx), &fakeReq{startValue: uint32(start.Unix()), endValue: uint32(end.Unix())}, reqCh, func(error) {})
+				drain(reqCh)
+			},
+		},
+		{
+			name: "metrics",
+			op:   jobcost.OpMetrics,
+			run: func(_ *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := &queryRangeSharder{
+					cfg:       QueryRangeSharderConfig{StreamingShards: defaultMostRecentShards},
+					reader:    reader,
+					estimator: e,
+					logger:    log.NewNopLogger(),
+				}
+				reqCh := make(chan pipeline.Request)
+				req := tempopb.QueryRangeRequest{Query: "{} | rate()", Start: uint64(start.UnixNano()), End: uint64(end.UnixNano()), Step: uint64(time.Minute)}
+				s.backendRequests(ctx, tenant, parent(ctx), req, now.Add(-15*time.Minute), 1000, reqCh, &combiner.QueryRangeJobResponse{})
+				drain(reqCh)
+			},
+		},
+		{
+			name: "trace by id",
+			op:   jobcost.OpTraceByID,
+			run: func(t *testing.T, ctx context.Context, e *jobcost.Estimator, reader *mockReader) {
+				s := &asyncTraceSharder{
+					cfg:             &TraceByIDConfig{QueryShards: 3},
+					reader:          reader,
+					blockBoundaries: blockboundary.CreateBlockBoundaries(2),
+					estimator:       e,
+				}
+				_, err := s.buildShardedRequests(parent(ctx), &tempopb.TraceByIDRequest{})
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		for _, variant := range []struct {
+			name       string
+			blocks     bool
+			unreported bool
+			tenant     bool
+		}{
+			{name: "with blocks", blocks: true, tenant: true},
+			{name: "without blocks"},
+			{name: "with unreported jobs", blocks: true, unreported: true},
+		} {
+			t.Run(tc.name+" "+variant.name, func(t *testing.T) {
+				// two queries short of using the tenant factor
+				e := jobcost.NewEstimator(jobcost.DefaultConfig())
+				for range 3 {
+					e.StartQuery(tenant, tc.op)
+				}
+				// the jobs read what the shared factor estimates, so the tenant factor is within its limits
+				for range 10 {
+					e.Observe(tenant, tc.op, jobcost.Cost{Kind: jobcost.KindBlock, Base: 1000}, uint64(1000*e.Factor(tc.op)))
+				}
+
+				reader := &mockReader{}
+				if variant.blocks {
+					reader.metas = []*backend.BlockMeta{block}
+				}
+				ctx := t.Context()
+				if variant.unreported {
+					ctx = withUnreportedJobs(ctx)
+				}
+
+				// the first query is not enough, so the sharder starts it only once
+				tc.run(t, ctx, e, reader)
+				require.Equal(t, jobcost.SourceInitial, e.Block(tenant, tc.op, 1000).Source)
+
+				tc.run(t, ctx, e, reader)
+				want := jobcost.SourceInitial
+				if variant.tenant {
+					want = jobcost.SourceTenant
+				}
+				require.Equal(t, want, e.Block(tenant, tc.op, 1000).Source)
+			})
+		}
 	}
 }

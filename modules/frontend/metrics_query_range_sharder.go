@@ -217,6 +217,7 @@ func (s *queryRangeSharder) backendRequests(ctx context.Context, tenantID string
 		close(reqCh)
 		return
 	}
+	startJobCostQuery(ctx, s.estimator, tenantID, jobcost.OpMetrics)
 
 	// calculate metrics to return to the caller
 	jobMetadata.TotalBlocks = len(blocks)

@@ -72,6 +72,11 @@ const (
 	SourceShared
 	// SourceSharedBounded is the factor calibrated with the jobs of all tenants, limited by its bounds.
 	SourceSharedBounded
+	// SourceTenant is the factor calibrated with the jobs of the tenant of the job.
+	SourceTenant
+	// SourceTenantBounded is the factor calibrated with the jobs of the tenant of the job, limited to a range
+	// around the shared factor or by its bounds.
+	SourceTenantBounded
 )
 
 // String returns the label of the source used on query-frontend metrics.
@@ -83,6 +88,10 @@ func (s Source) String() string {
 		return "shared"
 	case SourceSharedBounded:
 		return "shared_bounded"
+	case SourceTenant:
+		return "tenant"
+	case SourceTenantBounded:
+		return "tenant_bounded"
 	default:
 		return "none"
 	}
