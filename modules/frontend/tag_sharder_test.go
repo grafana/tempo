@@ -576,8 +576,8 @@ func TestTagsRequestsCost(t *testing.T) {
 		}
 
 		require.Equal(t, []jobcost.Cost{
-			{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
-			{Kind: jobcost.KindBlock, Base: 100, Estimate: 1},
+			{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 900, Estimate: 9},
+			{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 100, Estimate: 1},
 		}, actual)
 	})
 

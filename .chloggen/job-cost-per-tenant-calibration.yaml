@@ -1,0 +1,11 @@
+change_type: enhancement
+
+component: query-frontend
+
+note: Report the estimated and inspected bytes of block jobs per tenant with `tempo_query_frontend_job_cost_estimated_bytes_total` and `tempo_query_frontend_job_cost_inspected_bytes_total`, and add the label `factor` with the factor of block job estimates to `tempo_query_frontend_job_cost_inspected_to_estimated_ratio`
+
+issues: []
+
+subtext:
+
+user: stoewer

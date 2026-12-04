@@ -128,13 +128,31 @@ Refer to [Tune search performance](https://grafana.com/docs/tempo/<TEMPO_VERSION
 | `tempo_query_frontend_queue_length` | Current queue depth per tenant |
 | `tempo_query_frontend_executing_jobs` | Jobs currently executing on queriers, per tenant and operation |
 | `tempo_query_frontend_job_inspected_bytes` | Histogram of the bytes inspected by each querier job that responded with metrics, per operation, excluding cached job responses |
-| `tempo_query_frontend_job_actual_to_estimated_bytes_ratio` | Histogram of the bytes a job inspected divided by the bytes it was estimated to read, per operation and `kind`, for jobs with an estimate greater than zero |
-| `tempo_query_frontend_job_cost_factor` | Share of the bytes of the block range a job covers that it is estimated to read, per operation. Not reported for trace by ID |
-| `tempo_query_frontend_job_cost_bytes_per_block` | Bytes a trace by ID job is estimated to read per block it looks into, always with `op="traces"` |
+| `tempo_query_frontend_job_cost_inspected_to_estimated_ratio` | Histogram of the bytes a job inspected divided by the bytes it was estimated to read, per operation, `kind` and the `factor` the estimate of a block job was made with: `initial`, `shared` or `shared_bounded`, and `none` for live-store jobs. Excludes cached job responses and jobs with an estimate of zero. Every job counts the same, so its median can differ from 1 even if the jobs read as many bytes in total as estimated |
+| `tempo_query_frontend_job_cost_estimated_bytes_total` | Bytes querier jobs that read blocks were estimated to read, per tenant and operation, excluding cached job responses |
+| `tempo_query_frontend_job_cost_inspected_bytes_total` | Bytes inspected by the same jobs as `tempo_query_frontend_job_cost_estimated_bytes_total`, per tenant and operation. Divide the two to get the quality of the estimates of a tenant |
+| `tempo_query_frontend_job_cost_shared_factor` | Share of the bytes of the block range a job covers that it is estimated to read, calibrated with the jobs of all tenants, per operation. Not reported for trace by ID |
+| `tempo_query_frontend_job_cost_shared_bytes_per_block` | Bytes a trace by ID job is estimated to read per block it looks into, calibrated with the jobs of all tenants, always with `op="traces"` |
 | `tempo_query_frontend_query_budget_rejected_queries_total` | Queries rejected because the query budget of a tenant was in debt, per tenant, operation and `mode`. With `mode="dry_run"` the queries were admitted anyway |
 | `tempo_query_frontend_query_budget_charged_total` | Query budget units charged to a tenant, per operation: the estimates of the jobs sent to the queriers and the bytes block jobs read above their estimate |
 | `tempo_query_frontend_query_budget_refunded_total` | Query budget units given back to a tenant, per operation: the bytes block jobs read below their estimate and the estimates of jobs that failed before a querier took them |
 | `tempo_query_frontend_query_budget_balance` | Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back, or only counted as rejected with `mode="dry_run"` |
+
+To compare the bytes the block jobs of each tenant read with their estimates, divide the two counters. A result above 1 means the jobs read more than estimated:
+
+```promql
+sum by (tenant) (rate(tempo_query_frontend_job_cost_inspected_bytes_total[1h]))
+/
+sum by (tenant) (rate(tempo_query_frontend_job_cost_estimated_bytes_total[1h]))
+```
+
+The share of block jobs that were estimated with a factor at the `min_factor` or `max_factor` limit:
+
+```promql
+sum by (op) (rate(tempo_query_frontend_job_cost_inspected_to_estimated_ratio_count{factor="shared_bounded"}[1h]))
+/
+sum by (op) (rate(tempo_query_frontend_job_cost_inspected_to_estimated_ratio_count{kind="block"}[1h]))
+```
 
 ## Related resources
 

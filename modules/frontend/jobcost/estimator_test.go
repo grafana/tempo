@@ -19,6 +19,11 @@ func TestOpAndKindStrings(t *testing.T) {
 	require.Equal(t, "none", KindNone.String())
 	require.Equal(t, "block", KindBlock.String())
 	require.Equal(t, "live_store", KindLiveStore.String())
+
+	require.Equal(t, "none", SourceNone.String())
+	require.Equal(t, "initial", SourceInitial.String())
+	require.Equal(t, "shared", SourceShared.String())
+	require.Equal(t, "shared_bounded", SourceSharedBounded.String())
 }
 
 func TestEstimatorBlock(t *testing.T) {
@@ -28,12 +33,12 @@ func TestEstimatorBlock(t *testing.T) {
 		base uint64
 		want Cost
 	}{
-		{"trace by id is the bytes per block", OpTraceByID, 10, Cost{Kind: KindBlock, Base: 10, Estimate: 10 * 128 * 1024}},
-		{"search is a share of the block bytes", OpSearch, 1_000_000, Cost{Kind: KindBlock, Base: 1_000_000, Estimate: 10_000}},
-		{"metadata is a share of the block bytes", OpMetadata, 1_000_000, Cost{Kind: KindBlock, Base: 1_000_000, Estimate: 10_000}},
-		{"metrics is a share of the block bytes", OpMetrics, 1_000_000, Cost{Kind: KindBlock, Base: 1_000_000, Estimate: 10_000}},
-		{"no base has no bytes", OpSearch, 0, Cost{Kind: KindBlock}},
-		{"large base does not overflow", OpSearch, 1 << 60, Cost{Kind: KindBlock, Base: 1 << 60, Estimate: uint64(float64(1<<60) * 0.01)}},
+		{"trace by id is the bytes per block", OpTraceByID, 10, Cost{Kind: KindBlock, Source: SourceInitial, Base: 10, Estimate: 10 * 128 * 1024}},
+		{"search is a share of the block bytes", OpSearch, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 10_000}},
+		{"metadata is a share of the block bytes", OpMetadata, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 10_000}},
+		{"metrics is a share of the block bytes", OpMetrics, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 10_000}},
+		{"no base has no bytes", OpSearch, 0, Cost{Kind: KindBlock, Source: SourceInitial}},
+		{"large base does not overflow", OpSearch, 1 << 60, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1 << 60, Estimate: uint64(float64(1<<60) * 0.01)}},
 		{"unknown op has no cost", numOps, 1_000_000, Cost{}},
 	}
 
@@ -165,6 +170,35 @@ func TestEstimatorCalibration(t *testing.T) {
 			require.Zero(t, e.Factor(numOps))
 		})
 	}
+}
+
+func TestEstimatorSource(t *testing.T) {
+	tests := []struct {
+		name   string
+		cfg    Config
+		jobs   int
+		actual uint64 // bytes each job of 1,000,000 base bytes reads
+		want   Source
+	}{
+		{name: "initial before calibration", cfg: DefaultConfig(), jobs: minSamples - 1, actual: 50_000, want: SourceInitial},
+		{name: "shared once calibrated", cfg: DefaultConfig(), jobs: minSamples, actual: 50_000, want: SourceShared},
+		{name: "bounded above the maximum", cfg: DefaultConfig(), jobs: minSamples, actual: 900_000, want: SourceSharedBounded},
+		{name: "bounded below the minimum", cfg: DefaultConfig(), jobs: minSamples, actual: 0, want: SourceSharedBounded},
+		{name: "initial with calibration disabled", cfg: Config{}, jobs: 3 * minSamples, actual: 50_000, want: SourceInitial},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEstimator(tc.cfg)
+			for range tc.jobs {
+				e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, tc.actual)
+			}
+			require.Equal(t, tc.want, e.Block("tenant", OpSearch, 1_000_000).Source)
+		})
+	}
+
+	// live store jobs have no factor
+	require.Equal(t, SourceNone, NewEstimator(DefaultConfig()).LiveStore().Source)
 }
 
 func TestEstimatorCalibrationFollowsChanges(t *testing.T) {

@@ -519,8 +519,8 @@ func TestBuildShardedRequestsCost(t *testing.T) {
 			blocks: []*backend.BlockMeta{lowBlock, highBlock, highBlock},
 			expected: []jobcost.Cost{
 				ingester,
-				{Kind: jobcost.KindBlock, Base: 1, Estimate: bytesPerBlock},
-				{Kind: jobcost.KindBlock, Base: 2, Estimate: 2 * bytesPerBlock},
+				{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1, Estimate: bytesPerBlock},
+				{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 2, Estimate: 2 * bytesPerBlock},
 			},
 		},
 		{
@@ -528,8 +528,8 @@ func TestBuildShardedRequestsCost(t *testing.T) {
 			blocks: []*backend.BlockMeta{lowBlock},
 			expected: []jobcost.Cost{
 				ingester,
-				{Kind: jobcost.KindBlock, Base: 1, Estimate: bytesPerBlock},
-				{Kind: jobcost.KindBlock},
+				{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1, Estimate: bytesPerBlock},
+				{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial},
 			},
 		},
 		{
@@ -539,8 +539,8 @@ func TestBuildShardedRequestsCost(t *testing.T) {
 			expected: []jobcost.Cost{
 				ingester,
 				{},
-				{Kind: jobcost.KindBlock, Base: 1, Estimate: bytesPerBlock},
-				{Kind: jobcost.KindBlock, Base: 1, Estimate: bytesPerBlock},
+				{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1, Estimate: bytesPerBlock},
+				{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 1, Estimate: bytesPerBlock},
 			},
 		},
 	}

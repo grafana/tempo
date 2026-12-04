@@ -12,6 +12,7 @@ const (
 	metricLabelTenant = "tenant"
 	metricLabelOp     = "op"
 	metricLabelKind   = "kind"
+	metricLabelFactor = "factor"
 	metricLabelResult = "result"
 )
 
