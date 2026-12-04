@@ -24,14 +24,15 @@ Some of the operator features are:
 
 The source of the Tempo Operator can be found at [grafana-community/tempo-operator](https://github.com/grafana-community/tempo-operator).
 
-The Tempo Operator is community maintained and is not an officially supported Grafana Labs product.
+The Tempo Operator is community maintained and isn't an officially supported Grafana Labs product.
 
 {{< admonition type="note" >}}
 The Tempo Operator moved from `grafana/tempo-operator` to `grafana-community/tempo-operator` on December 1, 2026.
 GitHub redirects the old repository URL, so existing links and install commands keep working.
-If you use the old image path `ghcr.io/grafana/tempo-operator`, it stops receiving new releases, check the [repository](https://github.com/grafana-community/tempo-operator) for the new image path.
+The old image path, `ghcr.io/grafana/tempo-operator`, doesn't receive new releases.
+If you use it, check the [repository](https://github.com/grafana-community/tempo-operator) for the new image path.
 
-For more details about move, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
+For more details about the move, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
 {{< /admonition >}}
 
 ## Installation
