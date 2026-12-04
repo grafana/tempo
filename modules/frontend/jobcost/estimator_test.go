@@ -34,11 +34,11 @@ func TestEstimatorBlock(t *testing.T) {
 		want Cost
 	}{
 		{"trace by id is the bytes per block", OpTraceByID, 10, Cost{Kind: KindBlock, Source: SourceInitial, Base: 10, Estimate: 10 * 128 * 1024}},
-		{"search is a share of the block bytes", OpSearch, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 10_000}},
-		{"metadata is a share of the block bytes", OpMetadata, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 10_000}},
-		{"metrics is a share of the block bytes", OpMetrics, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 10_000}},
+		{"search is a share of the block bytes", OpSearch, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 100_000}},
+		{"metadata is a share of the block bytes", OpMetadata, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 50_000}},
+		{"metrics is a share of the block bytes", OpMetrics, 1_000_000, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1_000_000, Estimate: 100_000}},
 		{"no base has no bytes", OpSearch, 0, Cost{Kind: KindBlock, Source: SourceInitial}},
-		{"large base does not overflow", OpSearch, 1 << 60, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1 << 60, Estimate: uint64(float64(1<<60) * 0.01)}},
+		{"large base does not overflow", OpSearch, 1 << 60, Cost{Kind: KindBlock, Source: SourceInitial, Base: 1 << 60, Estimate: uint64(float64(1<<60) * 0.1)}},
 		{"unknown op has no cost", numOps, 1_000_000, Cost{}},
 	}
 
@@ -79,7 +79,7 @@ func TestEstimatorCalibration(t *testing.T) {
 			name:    "initial factor until enough jobs finished",
 			cfg:     DefaultConfig(),
 			observe: func(e *Estimator) { observe(e, OpSearch, KindBlock, minSamples-1, 1_000_000, 500_000) },
-			want:    map[Op]float64{OpSearch: 0.01},
+			want:    map[Op]float64{OpSearch: initialFactors[OpSearch]},
 		},
 		{
 			name:    "calibrated with exactly the minimum number of jobs",
@@ -115,13 +115,19 @@ func TestEstimatorCalibration(t *testing.T) {
 			want:    map[Op]float64{OpSearch: defaultMinFactor},
 		},
 		{
+			name:    "factor can exceed 1",
+			cfg:     DefaultConfig(),
+			observe: func(e *Estimator) { observe(e, OpSearch, KindBlock, 2*minSamples, 1_000_000, 2_000_000) },
+			want:    map[Op]float64{OpSearch: 2},
+		},
+		{
 			name:    "factor is limited upwards",
 			cfg:     DefaultConfig(),
-			observe: func(e *Estimator) { observe(e, OpSearch, KindBlock, 2*minSamples, 1_000_000, 900_000) },
+			observe: func(e *Estimator) { observe(e, OpSearch, KindBlock, 2*minSamples, 1_000_000, 20_000_000) },
 			want:    map[Op]float64{OpSearch: defaultMaxFactor},
 		},
 		{
-			name: "factor can exceed 1 and ops are independent",
+			name: "trace by id is calibrated per block and ops are independent",
 			cfg:  DefaultConfig(),
 			observe: func(e *Estimator) {
 				// 10 blocks per job, each read costs 256 KiB
@@ -133,25 +139,25 @@ func TestEstimatorCalibration(t *testing.T) {
 			name:    "disabled calibration keeps the initial factor",
 			cfg:     Config{Calibration: CalibrationConfig{Enabled: false}},
 			observe: func(e *Estimator) { observe(e, OpSearch, KindBlock, 5*minSamples, 1_000_000, 50_000) },
-			want:    map[Op]float64{OpSearch: 0.01},
+			want:    map[Op]float64{OpSearch: initialFactors[OpSearch]},
 		},
 		{
 			name:    "jobs without base are ignored",
 			cfg:     DefaultConfig(),
 			observe: func(e *Estimator) { observe(e, OpSearch, KindBlock, 5*minSamples, 0, 50_000) },
-			want:    map[Op]float64{OpSearch: 0.01},
+			want:    map[Op]float64{OpSearch: initialFactors[OpSearch]},
 		},
 		{
 			name:    "live store jobs do not calibrate",
 			cfg:     DefaultConfig(),
 			observe: func(e *Estimator) { observe(e, OpSearch, KindLiveStore, 5*minSamples, 1_000_000, 50_000) },
-			want:    map[Op]float64{OpSearch: 0.01},
+			want:    map[Op]float64{OpSearch: initialFactors[OpSearch]},
 		},
 		{
 			name:    "unknown op is ignored",
 			cfg:     DefaultConfig(),
 			observe: func(e *Estimator) { observe(e, numOps, KindBlock, 5*minSamples, 1_000_000, 50_000) },
-			want:    map[Op]float64{OpSearch: 0.01},
+			want:    map[Op]float64{OpSearch: initialFactors[OpSearch]},
 		},
 	}
 
@@ -182,7 +188,7 @@ func TestEstimatorSource(t *testing.T) {
 	}{
 		{name: "initial before calibration", cfg: DefaultConfig(), jobs: minSamples - 1, actual: 50_000, want: SourceInitial},
 		{name: "shared once calibrated", cfg: DefaultConfig(), jobs: minSamples, actual: 50_000, want: SourceShared},
-		{name: "bounded above the maximum", cfg: DefaultConfig(), jobs: minSamples, actual: 900_000, want: SourceSharedBounded},
+		{name: "bounded above the maximum", cfg: DefaultConfig(), jobs: minSamples, actual: 20_000_000, want: SourceSharedBounded},
 		{name: "bounded below the minimum", cfg: DefaultConfig(), jobs: minSamples, actual: 0, want: SourceSharedBounded},
 		{name: "initial with calibration disabled", cfg: Config{}, jobs: 3 * minSamples, actual: 50_000, want: SourceInitial},
 	}
@@ -220,7 +226,7 @@ func TestEstimatorCalibrationFollowsChanges(t *testing.T) {
 func TestEstimatorUsesCalibratedFactor(t *testing.T) {
 	e := NewEstimator(DefaultConfig())
 	cost := e.Block("tenant", OpSearch, 1_000_000)
-	require.Equal(t, uint64(10_000), cost.Estimate)
+	require.Equal(t, uint64(100_000), cost.Estimate)
 
 	for range 3 * minSamples {
 		e.Observe(OpSearch, cost, 50_000)
@@ -282,6 +288,8 @@ live_store_cost: 100
 	require.Equal(t, CalibrationConfig{Enabled: false, MinFactor: 0.002, MaxFactor: 0.9}, cfg.Calibration)
 	require.Equal(t, uint64(100), cfg.LiveStoreCost)
 
+	require.Equal(t, CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: 10}, DefaultConfig().Calibration)
+
 	// the flat key of earlier versions is not accepted
 	require.Error(t, yaml.UnmarshalStrict([]byte("calibration_enabled: true\n"), &cfg))
 }
@@ -301,8 +309,10 @@ func TestConfigValidate(t *testing.T) {
 		{name: "max is zero", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.001}, wantErr: true},
 		{name: "min is negative", cfg: CalibrationConfig{Enabled: true, MinFactor: -1, MaxFactor: 0.1}, wantErr: true},
 		{name: "min is greater than max", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.5, MaxFactor: 0.1}, wantErr: true},
-		{name: "max is greater than 1", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: 1.5}, wantErr: true},
-		{name: "min is greater than 1", cfg: CalibrationConfig{Enabled: true, MinFactor: 2, MaxFactor: 3}, wantErr: true},
+		{name: "factors above 1", cfg: CalibrationConfig{Enabled: true, MinFactor: 2, MaxFactor: 3}},
+		{name: "max at the limit", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: 100}},
+		{name: "max above the limit", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: 101}, wantErr: true},
+		{name: "min above the limit", cfg: CalibrationConfig{Enabled: true, MinFactor: 200, MaxFactor: 300}, wantErr: true},
 		{name: "max is infinite", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: math.Inf(1)}, wantErr: true},
 		{name: "max is not a number", cfg: CalibrationConfig{Enabled: true, MinFactor: 0.001, MaxFactor: math.NaN()}, wantErr: true},
 		{name: "min is not a number", cfg: CalibrationConfig{Enabled: true, MinFactor: math.NaN(), MaxFactor: 0.1}, wantErr: true},
@@ -322,26 +332,26 @@ func TestConfigValidate(t *testing.T) {
 
 func TestEstimatorCalibrationBounds(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Calibration.MinFactor = 0.02
-	cfg.Calibration.MaxFactor = 0.9
+	cfg.Calibration.MinFactor = 0.2
+	cfg.Calibration.MaxFactor = 2
 
 	t.Run("factor is limited by the configured range", func(t *testing.T) {
 		e := NewEstimator(cfg)
 		for range 3 * minSamples {
-			e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, 800_000) // reads 80%, above the default maximum
-			e.Observe(OpMetrics, Cost{Kind: KindBlock, Base: 1_000_000}, 1_000)  // reads 0.1%, below the minimum
+			e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, 1_500_000) // reads 1.5 times the base
+			e.Observe(OpMetrics, Cost{Kind: KindBlock, Base: 1_000_000}, 1_000)    // reads 0.1%, below the minimum
 			e.Observe(OpMetadata, Cost{Kind: KindBlock, Base: 1_000_000}, 5_000_000)
 		}
 
-		require.InDelta(t, 0.8, e.Factor(OpSearch), 1e-9)
-		require.InDelta(t, 0.02, e.Factor(OpMetrics), 1e-12)
-		require.InDelta(t, 0.9, e.Factor(OpMetadata), 1e-12)
+		require.InDelta(t, 1.5, e.Factor(OpSearch), 1e-9)
+		require.InDelta(t, 0.2, e.Factor(OpMetrics), 1e-12)
+		require.InDelta(t, 2, e.Factor(OpMetadata), 1e-12)
 	})
 
 	t.Run("initial factor is moved into the range", func(t *testing.T) {
 		e := NewEstimator(cfg)
 		for _, op := range []Op{OpSearch, OpMetadata, OpMetrics} {
-			require.InDelta(t, 0.02, e.Factor(op), 1e-12, op.String())
+			require.InDelta(t, 0.2, e.Factor(op), 1e-12, op.String())
 		}
 
 		c := cfg
@@ -354,7 +364,7 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 	})
 
 	t.Run("disabled calibration keeps the initial factor", func(t *testing.T) {
-		for _, bounds := range [][2]float64{{0.02, 0.9}, {0.0001, 0.005}} {
+		for _, bounds := range [][2]float64{{0.2, 2}, {0.0001, 0.005}} {
 			c := cfg
 			c.Calibration.Enabled = false
 			c.Calibration.MinFactor, c.Calibration.MaxFactor = bounds[0], bounds[1]
@@ -367,7 +377,7 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 			}
 
 			for _, op := range []Op{OpSearch, OpMetadata, OpMetrics} {
-				require.InDelta(t, 0.01, e.Factor(op), 1e-12, "%s with bounds %v", op, bounds)
+				require.InDelta(t, initialFactors[op], e.Factor(op), 1e-12, "%s with bounds %v", op, bounds)
 			}
 		}
 	})
@@ -389,10 +399,10 @@ func TestEstimatorCalibrationBounds(t *testing.T) {
 			{Enabled: true, MinFactor: 0.001, MaxFactor: math.Inf(1)},
 		} {
 			e := NewEstimator(Config{Calibration: c})
-			require.InDelta(t, 0.01, e.Factor(OpSearch), 1e-12)
+			require.InDelta(t, initialFactors[OpSearch], e.Factor(OpSearch), 1e-12)
 
 			for range 3 * minSamples {
-				e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, 900_000)
+				e.Observe(OpSearch, Cost{Kind: KindBlock, Base: 1_000_000}, 20_000_000)
 			}
 			require.InDelta(t, defaultMaxFactor, e.Factor(OpSearch), 1e-12)
 		}

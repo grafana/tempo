@@ -1307,7 +1307,7 @@ query_frontend:
             # Limits of the share of the bytes of a block that search, metadata and metrics jobs are estimated
             # to read. Must satisfy 0 < min_factor <= max_factor <= 1. Raise max_factor for small blocks.
             [min_factor: <float> | default = 0.001]
-            [max_factor: <float> | default = 0.1]
+            [max_factor: <float> | default = 10]
 
         # Fixed estimate in bytes for jobs that read recent data from the live stores.
         # Set to 0 to not estimate these jobs.

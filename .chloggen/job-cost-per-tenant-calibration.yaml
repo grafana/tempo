@@ -2,10 +2,11 @@ change_type: enhancement
 
 component: query-frontend
 
-note: Report the estimated and inspected bytes of block jobs per tenant with `tempo_query_frontend_job_cost_estimated_bytes_total` and `tempo_query_frontend_job_cost_inspected_bytes_total`, and add the label `factor` with the factor of block job estimates to `tempo_query_frontend_job_cost_inspected_to_estimated_ratio`
+note: Improve the job cost estimates of the query-frontend. Raise the initial factors and the default `query_frontend.job_cost.calibration.max_factor` to 10, and report the estimated and inspected bytes of block jobs per tenant with `tempo_query_frontend_job_cost_estimated_bytes_total` and `tempo_query_frontend_job_cost_inspected_bytes_total`, and add the label `factor` with the factor of block job estimates to `tempo_query_frontend_job_cost_inspected_to_estimated_ratio`
 
 issues: []
 
-subtext:
+subtext: |
+  The initial factors of search and metrics jobs are 0.1, of metadata jobs 0.05, up from 0.01. With calibration disabled the estimates of these jobs rise by the same amount. `max_factor` accepts values up to 100; configurations that set `max_factor` explicitly keep their limit.
 
 user: stoewer
