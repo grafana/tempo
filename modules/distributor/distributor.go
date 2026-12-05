@@ -887,14 +887,21 @@ func requestsByTraceID(batches []*v1.ResourceSpans, userID string, spanCount, ma
 }
 
 // truncateUTF8 truncates s to at most maxBytes bytes without splitting a multi-byte UTF-8 character.
+// A character is at most utf8.UTFMax bytes long, so the cut moves back at most utf8.UTFMax-1 bytes
+// to reach a character start. If it does not reach one, s is not valid UTF-8 at the cut, and s is
+// cut at maxBytes instead of being shortened further.
 func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
-		maxBytes--
+	cut := maxBytes
+	for i := 0; i < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(s[cut]); i++ {
+		cut--
 	}
-	return s[:maxBytes]
+	if !utf8.RuneStart(s[cut]) {
+		return s[:maxBytes]
+	}
+	return s[:cut]
 }
 
 // processAttributes finds and truncates attribute keys/values that exceed maxAttrSize.

@@ -8,7 +8,7 @@ change_type: bug_fix
 component: distributor
 
 # A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
-note: Truncate oversized attribute keys and values on a UTF-8 character boundary, so truncation no longer produces invalid UTF-8.
+note: Fix traces becoming unqueryable when an oversized multi-byte attribute key or value was truncated in the middle of a character.
 
 # (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
 # .chloggen/README.md.

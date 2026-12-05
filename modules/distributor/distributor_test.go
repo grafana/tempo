@@ -1329,6 +1329,12 @@ func TestProcessAttributesUTF8Safe(t *testing.T) {
 		{name: "cut inside 3-byte rune", input: "a世界", max: 3, expected: "a"},
 		{name: "cut inside 4-byte rune", input: "ab\U0001F600", max: 4, expected: "ab"},
 		{name: "max smaller than first rune", input: "\U0001F600", max: 2, expected: ""},
+		{name: "cut on last byte of 4-byte rune", input: "a\U0001F600", max: 4, expected: "a"},
+		{name: "4-byte rune ends exactly at limit", input: "abcdef\U0001F600x", max: 10, expected: "abcdef\U0001F600"},
+		{name: "invalid run longer than a rune", input: "abcdef" + strings.Repeat("\x80", 5), max: 9, expected: "abcdef\x80\x80\x80"},
+		// Already-invalid UTF-8: a run of continuation bytes must not empty the attribute.
+		{name: "invalid run of continuation bytes", input: strings.Repeat("\x80", 100), max: 10, expected: strings.Repeat("\x80", 10)},
+		{name: "ascii then invalid continuation run", input: "abc" + strings.Repeat("\x80", 50), max: 10, expected: "abc" + strings.Repeat("\x80", 7)},
 	}
 
 	for _, tc := range tests {
