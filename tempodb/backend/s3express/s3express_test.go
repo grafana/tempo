@@ -174,6 +174,18 @@ func testVersioned(t *testing.T, cfg *Config) {
 	require.ErrorIs(t, err, backend.ErrDoesNotExist)
 }
 
+// TestVersionedConditionalWrites tests that versioned requests use conditional writes when the
+// bucket honours them.
+func TestVersionedConditionalWrites(t *testing.T) {
+	bucket, server := newFakeBucket(t)
+	bucket.update(func(b *fakeBucket) { b.conditional = true })
+
+	testVersioned(t, fakeConfig(server))
+
+	// the bucket refused the probe and the second write of testVersioned, and honoured the first
+	assert.Equal(t, 1, bucket.conditionalPuts())
+}
+
 func TestNewConfirmsBucket(t *testing.T) {
 	tests := []struct {
 		name           string
