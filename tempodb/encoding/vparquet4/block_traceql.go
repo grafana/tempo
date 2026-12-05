@@ -1,12 +1,14 @@
 package vparquet4
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -310,11 +312,11 @@ func (s *span) DescendantOf(lhs, rhs []traceql.Span, falseForAll, invert, union 
 	// entry til the end of the slice.
 	// it might be even better to clone the lhs slice. sort one by left and one by right and search the one that
 	// requires less seeking after the search. this would be faster but cloning the slice would be costly in mem
-	sortFn := func(i, j int) bool { return lhs[i].(*span).nestedSetLeft > lhs[j].(*span).nestedSetLeft } // sort asc b/c we are interested in lhs nestedSetLeft > rhs nestedSetLeft
+	sortFn := func(a, b traceql.Span) int { return cmp.Compare(b.(*span).nestedSetLeft, a.(*span).nestedSetLeft) } // sort asc b/c we are interested in lhs nestedSetLeft > rhs nestedSetLeft
 	if invert {
-		sortFn = func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft } // sort desc b/c we want the inverse relationship. see descendantOf func
+		sortFn = func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) } // sort desc b/c we want the inverse relationship. see descendantOf func
 	}
-	sort.Slice(lhs, sortFn)
+	slices.SortFunc(lhs, sortFn)
 
 	descendantOf := func(a, b *span) bool {
 		if a.nestedSetLeft == 0 ||
@@ -372,9 +374,9 @@ func (s *span) DescendantOf(lhs, rhs []traceql.Span, falseForAll, invert, union 
 //   - go back to rhs iteration and repeat until slices are exhausted
 func descendantOfUnion(lhs, rhs []traceql.Span, invert bool, buffer []traceql.Span) []traceql.Span {
 	// union is harder b/c we have to find all matches on both the left and rhs
-	sort.Slice(lhs, func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft })
+	slices.SortFunc(lhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
 	if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
-		sort.Slice(rhs, func(i, j int) bool { return rhs[i].(*span).nestedSetLeft < rhs[j].(*span).nestedSetLeft })
+		slices.SortFunc(rhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
 	}
 
 	isAfter := func(a, b *span) bool {
@@ -455,9 +457,9 @@ func (s *span) SiblingOf(lhs, rhs []traceql.Span, falseForAll, union bool, buffe
 
 	if union {
 		// union is more difficult b/c we have to find all matches on both the left and rhs
-		sort.Slice(lhs, func(i, j int) bool { return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent })
+		slices.SortFunc(lhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) })
 		if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
-			sort.Slice(rhs, func(i, j int) bool { return rhs[i].(*span).nestedSetParent < rhs[j].(*span).nestedSetParent })
+			slices.SortFunc(rhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) })
 		}
 
 		siblingOf := func(a, b *span) bool {
@@ -474,8 +476,8 @@ func (s *span) SiblingOf(lhs, rhs []traceql.Span, falseForAll, union bool, buffe
 	}
 
 	// this is easy. we're just looking for anything on the lhs side with the same nested set parent as the rhs
-	sort.Slice(lhs, func(i, j int) bool {
-		return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent
+	slices.SortFunc(lhs, func(a, b traceql.Span) int {
+		return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent)
 	})
 
 	siblingOf := func(a, b *span) bool {
@@ -542,17 +544,17 @@ func (s *span) ChildOf(lhs, rhs []traceql.Span, falseForAll, invert, union bool,
 			parents, children = children, parents
 		}
 
-		sort.Slice(parents, func(i, j int) bool { return parents[i].(*span).nestedSetLeft < parents[j].(*span).nestedSetLeft })
-		sort.Slice(children, func(i, j int) bool { return children[i].(*span).nestedSetParent < children[j].(*span).nestedSetParent })
+		slices.SortFunc(parents, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
+		slices.SortFunc(children, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) })
 
 		return nestedSetOneManyLoop(parents, children, isValid, childOf, isAfter, falseForAll, invert, union, buffer)
 	}
 
 	// we will search the LHS by either nestedSetLeft or nestedSetParent. if we are doing child we sort by nestedSetLeft
 	// so we can quickly find children. if the invert flag is set we are looking for parents and so we sort appropriately
-	sortFn := func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft }
+	sortFn := func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) }
 	if invert {
-		sortFn = func(i, j int) bool { return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent }
+		sortFn = func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) }
 	}
 
 	childOf := func(a, b *span) bool {
@@ -561,7 +563,7 @@ func (s *span) ChildOf(lhs, rhs []traceql.Span, falseForAll, invert, union bool,
 			b.nestedSetParent != 0
 	}
 
-	sort.Slice(lhs, sortFn)
+	slices.SortFunc(lhs, sortFn)
 	for _, r := range rhs {
 		findFn := func(i int) bool { return lhs[i].(*span).nestedSetLeft >= r.(*span).nestedSetParent }
 		if invert {
@@ -1270,8 +1272,8 @@ func (i *bridgeIterator) Next() (*parquetquery.IteratorResult, error) {
 			}
 		}
 
-		sort.Slice(i.nextSpans, func(j, k int) bool {
-			return parquetquery.CompareRowNumbers(DefinitionLevelResourceSpansILSSpan, i.nextSpans[j].rowNum, i.nextSpans[k].rowNum) == -1
+		slices.SortFunc(i.nextSpans, func(a, b *span) int {
+			return parquetquery.CompareRowNumbers(DefinitionLevelResourceSpansILSSpan, a.rowNum, b.rowNum)
 		})
 
 		// found something!
