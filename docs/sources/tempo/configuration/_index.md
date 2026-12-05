@@ -871,7 +871,8 @@ metrics_generator:
             # Custom labeling mapping to rename attributes or combine multiple attributes into a single label.
             # Use dimension_mappings to rename a single attribute to a custom label name or combine multiple attributes into a composite label.
             dimension_mappings: <list of label mappings>
-                # The new label name (will be sanitized for Prometheus compatibility)
+                # The new label name (will be sanitized for Prometheus compatibility).
+                # If none of the source_labels are set on a span, the attribute with this name is used.
               - [name: <string>]
                 # List of attribute names to map. Can be a single attribute (for renaming) or multiple attributes (for combining)
                 [source_labels: <list of strings>]

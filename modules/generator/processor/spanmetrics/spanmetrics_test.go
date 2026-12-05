@@ -1589,6 +1589,68 @@ func TestSpanMetricsDimensionMappingMissingLabels(t *testing.T) {
 	assert.Equal(t, 10.0, testRegistry.Query("traces_spanmetrics_latency_sum", lbls))
 }
 
+func TestSpanMetricsDimensionMappingFallsBackToName(t *testing.T) {
+	testRegistry := registry.NewTestRegistry()
+	filteredSpansCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "filtered", "span-metrics")
+	invalidUTF8SpanLabelsCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "invalid_utf8", "span-metrics")
+
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", nil)
+	cfg.HistogramBuckets = []float64{0.5, 1}
+	cfg.IntrinsicDimensions.SpanKind = false
+	cfg.IntrinsicDimensions.StatusMessage = true
+	cfg.DimensionMappings = []sharedconfig.DimensionMappings{
+		{
+			Name:        "http.response.status_code",
+			SourceLabel: []string{"http.status_code"},
+		},
+	}
+
+	p, err := New(cfg, testRegistry, filteredSpansCounter, invalidUTF8SpanLabelsCounter)
+	require.NoError(t, err)
+	defer p.Shutdown(context.Background())
+
+	batchWith := func(attrs map[string]string) *trace_v1.ResourceSpans {
+		batch := test.MakeBatch(10, nil)
+		for _, ss := range batch.ScopeSpans {
+			for _, s := range ss.Spans {
+				for k, v := range attrs {
+					s.Attributes = append(s.Attributes, &common_v1.KeyValue{
+						Key:   k,
+						Value: &common_v1.AnyValue{Value: &common_v1.AnyValue_StringValue{StringValue: v}},
+					})
+				}
+			}
+		}
+		return batch
+	}
+
+	p.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: []*trace_v1.ResourceSpans{
+		// old convention only: mapped from the source label
+		batchWith(map[string]string{"http.status_code": "200"}),
+		// new convention only: no source label, so the attribute named by the mapping is used
+		batchWith(map[string]string{"http.response.status_code": "200"}),
+		// both: the source label wins and the values are not joined
+		batchWith(map[string]string{"http.status_code": "404", "http.response.status_code": "500"}),
+	}})
+
+	lbls := func(code string) labels.Labels {
+		return labels.FromMap(map[string]string{
+			"service":                   "test-service",
+			"span_name":                 "test",
+			"status_code":               "STATUS_CODE_OK",
+			"status_message":            "OK",
+			"http_response_status_code": code,
+		})
+	}
+
+	assert.Equal(t, 20.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls("200")))
+	assert.Equal(t, 20.0, testRegistry.Query("traces_spanmetrics_latency_count", lbls("200")))
+	assert.Equal(t, 10.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls("404")))
+	assert.Equal(t, 0.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls("500")))
+	assert.Equal(t, 0.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls("404500")))
+}
+
 func TestSpanMetricsNegativeLatency(t *testing.T) {
 	testRegistry := registry.NewTestRegistry()
 	filteredSpansCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "filtered", "span-metrics")
