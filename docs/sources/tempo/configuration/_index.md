@@ -2507,16 +2507,17 @@ overrides:
       # Per-user ingestion rate limit (bytes) used in ingestion.
       # Honored by both global and local strategies. With global, this value
       # is divided across healthy distributors.
-      # Results in errors like
-      #   RATE_LIMITED: ingestion rate limit (30000000 bytes) exceeded while
-      #   adding 10 bytes
+      # Results in retryable errors (gRPC ResourceExhausted, HTTP 429) like
+      #   RATE_LIMITED: ingestion rate limit (local: 30000000 bytes/s, global: 0 bytes/s,
+      #   burst: 30000000 bytes) exceeded while adding 10 bytes for user <TENANT>
       [rate_limit_bytes: <int> | default = 30000000 (30MB) ]
 
       # Burst size (bytes) used in ingestion.
-      # Results in errors like
-      #   RATE_LIMITED: ingestion rate limit (30000000 bytes) exceeded while
-      #   adding 10 bytes
       # Ignores rate strategy and is always local.
+      # A single batch larger than this value can never be accepted, so the distributor
+      # rejects it with a non-retryable error (gRPC InvalidArgument, HTTP 400) like
+      #   RATE_LIMITED: batch size (40000000 bytes) exceeds ingestion limit (local: 30000000 bytes/s,
+      #   global: 0 bytes/s, burst: 30000000 bytes) while adding 40000000 bytes for user <TENANT>
       [burst_size_bytes: <int> | default = 30000000 (30MB) ]
 
       # Maximum number of active traces per user, per live-store instance.
@@ -2549,6 +2550,7 @@ overrides:
       [artificial_delay: <duration> | default = 0ms]
 
       # When enabled, the distributor includes retry information in rate-limit responses.
+      # Batches larger than burst_size_bytes never include retry information.
       [retry_info_enabled: <bool> | default = true]
 
       # How far into the future a span's start or end time may be, compared to the
