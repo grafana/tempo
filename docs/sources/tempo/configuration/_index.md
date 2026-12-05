@@ -920,6 +920,8 @@ metrics_generator:
 
         # Interval after which a series is considered stale and will be deleted from the registry.
         # Once a metrics series is deleted, it won't be emitted anymore, keeping active series low.
+        # The metrics-generator checks for stale series every 5 minutes and writes a stale marker
+        # to remote write for each series it deletes.
         [stale_duration: <duration> | default = 15m]
 
         # A list of labels that will be added to all generated metrics.
