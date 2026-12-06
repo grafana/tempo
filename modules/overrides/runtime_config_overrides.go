@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/drone/envsubst"
@@ -66,18 +68,30 @@ func (o *perTenantOverrides) UnmarshalYAML(unmarshal func(interface{}) error) er
 		if rawConfig.TenantLimits != nil {
 			limits = make(map[string]*Overrides, len(rawConfig.TenantLimits))
 		}
+		// Collect errors by tenant and report the first tenant in sorted order, so the
+		// error doesn't depend on map iteration order when several tenants are invalid.
+		var tenantErrs map[string]error
 		for tenant, entry := range rawConfig.TenantLimits {
+			if entry.err != nil {
+				tenantErrs = addTenantError(tenantErrs, tenant, entry.err)
+				continue
+			}
 			if entry.profile == "" {
 				limits[tenant] = entry.overrides
 				continue
 			}
 			profile, ok := rawConfig.Profiles[entry.profile]
 			if !ok {
-				return fmt.Errorf("tenant %q references unknown profile %q", tenant, entry.profile)
+				tenantErrs = addTenantError(tenantErrs, tenant, fmt.Errorf("references unknown profile %q", entry.profile))
+				continue
 			}
 			// Profiles are immutable and shared by all their tenants. Resolve each
 			// reload independently so readers can keep using the previous snapshot.
 			limits[tenant] = profile
+		}
+		if len(tenantErrs) > 0 {
+			tenant := slices.Min(slices.Collect(maps.Keys(tenantErrs)))
+			return fmt.Errorf("tenant %q %w", tenant, tenantErrs[tenant])
 		}
 		*o = perTenantOverrides{
 			TenantLimits: limits,
@@ -122,6 +136,9 @@ func (p *keyPresence) UnmarshalYAML(func(any) error) error {
 type runtimeOverride struct {
 	profile   string
 	overrides *Overrides
+	// err is an invalid profile reference. perTenantOverrides reports it with the tenant ID,
+	// which isn't known here.
+	err error
 }
 
 func (l *runtimeOverride) UnmarshalYAML(unmarshal func(interface{}) error) error {
@@ -136,17 +153,60 @@ func (l *runtimeOverride) UnmarshalYAML(unmarshal func(interface{}) error) error
 	}
 	l.overrides = nil
 
+	// Valid references decode into this struct, so the common case stays a single extra decode.
+	// It fails on other keys or a non-scalar value: the slower path below explains why.
 	var ref struct {
 		Profile string `yaml:"profile"`
 	}
 	if err := unmarshal(&ref); err != nil {
-		return fmt.Errorf("a tenant entry with %q can't set other fields, field-level overrides on top of a profile aren't supported: %w", profileKey, err)
+		l.err = invalidProfileReference(unmarshal, err)
+		return nil
 	}
 	if ref.Profile == "" {
-		return fmt.Errorf("profile name must not be empty")
+		l.err = fmt.Errorf("has an empty %q value: profile name must not be empty", profileKey)
+		return nil
 	}
 	l.profile = ref.Profile
 	return nil
+}
+
+// invalidProfileReference describes why a profile reference failed to decode into a name. It
+// decodes the keys in file order, so the error can name the other fields the entry sets.
+func invalidProfileReference(unmarshal func(interface{}) error, refErr error) error {
+	var entry yaml.MapSlice
+	if err := unmarshal(&entry); err != nil {
+		return err
+	}
+	var value any
+	var otherKeys []string
+	for _, item := range entry {
+		key := fmt.Sprint(item.Key)
+		if key == profileKey {
+			value = item.Value
+			continue
+		}
+		otherKeys = append(otherKeys, strconv.Quote(key))
+	}
+	if len(otherKeys) > 0 {
+		return fmt.Errorf("sets %s in addition to %q: a tenant entry with %q can't set other fields, field-level overrides on top of a profile aren't supported",
+			strings.Join(otherKeys, ", "), profileKey, profileKey)
+	}
+	switch value.(type) {
+	case []any:
+		return fmt.Errorf("has an invalid %q value: must be a profile name, not a list", profileKey)
+	case yaml.MapSlice, map[any]any:
+		return fmt.Errorf("has an invalid %q value: must be a profile name, not a map", profileKey)
+	}
+	return fmt.Errorf("has an invalid %q value: %w", profileKey, refErr)
+}
+
+// addTenantError records err for tenant, allocating errs on first use.
+func addTenantError(errs map[string]error, tenant string, err error) map[string]error {
+	if errs == nil {
+		errs = map[string]error{}
+	}
+	errs[tenant] = err
+	return errs
 }
 
 // UnmarshalPerTenantOverrides parses a per-tenant overrides file, handling both legacy

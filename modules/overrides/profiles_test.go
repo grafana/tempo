@@ -62,10 +62,12 @@ func TestPerTenantOverridesProfilesInvalid(t *testing.T) {
 		yaml string
 		err  string
 	}{
-		{"unknown profile", "overrides:\n  tenant:\n    profile: missing", `unknown profile "missing"`},
-		{"empty reference", "overrides:\n  tenant:\n    profile: ''", "profile name must not be empty"},
-		{"null reference", "overrides:\n  tenant:\n    profile:", "profile name must not be empty"},
-		{"non-string reference", "overrides:\n  tenant:\n    profile: {a: 1}", "profile"},
+		{"unknown profile", "overrides:\n  tenant:\n    profile: missing", `tenant "tenant" references unknown profile "missing"`},
+		{"empty reference", "overrides:\n  tenant:\n    profile: ''", `tenant "tenant" has an empty "profile" value: profile name must not be empty`},
+		{"null reference", "overrides:\n  tenant:\n    profile:", `tenant "tenant" has an empty "profile" value: profile name must not be empty`},
+		{"map reference", "overrides:\n  tenant:\n    profile: {a: 1}", `tenant "tenant" has an invalid "profile" value: must be a profile name, not a map`},
+		{"list reference", "overrides:\n  tenant:\n    profile: [a]", `tenant "tenant" has an invalid "profile" value: must be a profile name, not a list`},
+		{"several invalid tenants", "overrides:\n  tenant-c:\n    profile: missing\n  tenant-a:\n    profile: ''\n  tenant-b:\n    profile: [a]", `tenant "tenant-a" has an empty "profile" value: profile name must not be empty`},
 		{"string shorthand", "profiles:\n  standard: {}\noverrides:\n  tenant: standard", "cannot unmarshal"},
 		{"null profile", "profiles:\n  standard: null\noverrides:\n  tenant:\n    profile: standard", `profile "standard" must not be null`},
 		{"empty profile name", "profiles:\n  '': {}", "profile name must not be empty"},
@@ -78,9 +80,10 @@ func TestPerTenantOverridesProfilesInvalid(t *testing.T) {
 		{"legacy tenant with scoped profiles", "profiles:\n  standard: {}\noverrides:\n  tenant:\n    max_traces_per_user: 1", "profiles aren't supported in the legacy overrides format"},
 		{"profile inheritance", "profiles:\n  standard: other", "cannot unmarshal"},
 		{"profile in profile", "profiles:\n  base: {}\n  standard:\n    profile: base", "profiles can't reference other profiles"},
-		{"profile with other fields", "profiles:\n  standard: {}\noverrides:\n  tenant:\n    profile: standard\n    global:\n      max_bytes_per_trace: 1", `a tenant entry with "profile" can't set other fields`},
-		{"profile with field-level override first", "profiles:\n  standard: {}\noverrides:\n  tenant:\n    global:\n      max_bytes_per_trace: 1\n    profile: standard", `a tenant entry with "profile" can't set other fields`},
-		{"wildcard profile with other fields", "profiles:\n  standard: {}\noverrides:\n  '*':\n    profile: standard\n    ingestion:\n      rate_limit_bytes: 1", `a tenant entry with "profile" can't set other fields`},
+		{"profile with other fields", "profiles:\n  standard: {}\noverrides:\n  tenant:\n    profile: standard\n    global:\n      max_bytes_per_trace: 1", `tenant "tenant" sets "global" in addition to "profile": a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported`},
+		{"profile with field-level override first", "profiles:\n  standard: {}\noverrides:\n  tenant:\n    global:\n      max_bytes_per_trace: 1\n    profile: standard", `tenant "tenant" sets "global" in addition to "profile": a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported`},
+		{"wildcard profile with other fields", "profiles:\n  standard: {}\noverrides:\n  '*':\n    profile: standard\n    ingestion:\n      rate_limit_bytes: 1", `tenant "*" sets "ingestion" in addition to "profile": a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported`},
+		{"profile with several other fields", "profiles:\n  standard: {}\noverrides:\n  tenant:\n    ingestion:\n      rate_limit_bytes: 1\n    profile: [a]\n    typo: 1", `tenant "tenant" sets "ingestion", "typo" in addition to "profile": a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,13 +330,13 @@ func TestProfileKeyWithOtherKeysErrorIsStable(t *testing.T) {
 		iterations     = 200
 		defaultsErr    = `defaults can't set "profile": profiles apply only to tenant entries in the per-tenant overrides file`
 		profileDefErr  = `profile definitions can't set "profile": profiles can't reference other profiles`
-		tenantErrStart = `a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported: yaml: unmarshal errors:` + "\n  line 2: field "
-		tenantErrEnd   = ` not found in type struct { Profile string "yaml:\"profile\"" }`
+		tenantErrStart = `tenant "tenant" sets "`
+		tenantErrEnd   = `" in addition to "profile": a tenant entry with "profile" can't set other fields, field-level overrides on top of a profile aren't supported`
 	)
 
 	extras := []struct {
 		name  string
-		field string // first key of extra, reported by the tenant entry error
+		field string // the key extra sets, named by the tenant entry error
 		extra string
 	}{
 		{name: "typed field", field: "ingestion", extra: "ingestion: {rate_limit_bytes: 1}"},
@@ -381,3 +384,9 @@ func TestRegisterExtensionRejectsProfileLegacyKey(t *testing.T) {
 type profileLegacyKeyExtension struct{ testExtension }
 
 func (*profileLegacyKeyExtension) LegacyKeys() []string { return []string{"profile"} }
+
+func TestPerTenantOverridesProfileScalarName(t *testing.T) {
+	limits, err := UnmarshalPerTenantOverrides([]byte("profiles:\n  '123':\n    global:\n      max_bytes_per_trace: 7\noverrides:\n  tenant:\n    profile: 123\n"))
+	require.NoError(t, err)
+	require.Equal(t, 7, limits["tenant"].Global.MaxBytesPerTrace)
+}

@@ -3030,6 +3030,8 @@ so it must also include every value that tenant needs.
 Changing a profile updates all assigned tenants on the next successful runtime reload.
 An unknown profile reference or invalid profile rejects the reload,
 and Tempo continues to use the last valid configuration.
+At startup there is no previous configuration to keep,
+so the same errors fail the overrides module and Tempo doesn't start.
 The runtime configuration status endpoint and tenant status page
 show each tenant's resolved override values.
 These status responses expand shared profiles into individual tenant blocks.
