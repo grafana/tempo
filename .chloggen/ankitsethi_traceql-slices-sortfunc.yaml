@@ -8,7 +8,7 @@ change_type: enhancement
 component: traceql
 
 # A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
-note: Reduce CPU and allocations in TraceQL structural operators (such as `>>`, `>` and `~`) and when combining traces by ID.
+note: Reduce CPU and allocations in TraceQL structural operators (such as `>>`, `>` and `~`), when combining traces by ID, and in query-range response sorting, histogram quantile results, live-trace cutting, and ingester search result merging.
 
 # (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
 # .chloggen/README.md.

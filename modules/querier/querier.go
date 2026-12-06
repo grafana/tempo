@@ -1,12 +1,13 @@
 package querier
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/go-kit/log/level"
@@ -937,8 +938,8 @@ func (q *Querier) postProcessIngesterSearchResults(req *tempopb.SearchRequest, r
 	}
 
 	// Sort and limit results
-	sort.Slice(response.Traces, func(i, j int) bool {
-		return response.Traces[i].StartTimeUnixNano > response.Traces[j].StartTimeUnixNano
+	slices.SortFunc(response.Traces, func(a, b *tempopb.TraceSearchMetadata) int {
+		return cmp.Compare(b.StartTimeUnixNano, a.StartTimeUnixNano)
 	})
 	if req.Limit != 0 && int(req.Limit) < len(response.Traces) {
 		response.Traces = response.Traces[:req.Limit]
