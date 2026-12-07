@@ -170,6 +170,7 @@ func (s *tenantStore) Flush(ctx context.Context, r tempodb.Reader, w tempodb.Wri
 		writer = backend.NewWriter(l)
 		iter   = newLiveTracesIter(s.liveTraces)
 	)
+	defer iter.Close()
 
 	level.Info(s.logger).Log(
 		"msg", "Flushing block",
