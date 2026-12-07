@@ -307,6 +307,52 @@ func TestLazyHeadBlockPreservesCutSchedule(t *testing.T) {
 	require.NoError(t, services.StopAndAwaitTerminated(t.Context(), ls))
 }
 
+func TestInstanceKeepsBlockOfOldSpansAfterDeleteOldBlocks(t *testing.T) {
+	inst, ls := defaultInstance(t)
+	require.IsType(t, kafkaCompleteBlockLifecycle{}, inst.completeBlockLifecycle)
+
+	// Spans that ended hours ago, ingested now.
+	id := test.ValidTraceID(nil)
+	trace := test.MakeTrace(2, id)
+	spanStart := time.Now().Add(-3 * time.Hour)
+	for _, rs := range trace.ResourceSpans {
+		for _, ss := range rs.ScopeSpans {
+			for _, s := range ss.Spans {
+				s.StartTimeUnixNano = uint64(spanStart.UnixNano())
+				s.EndTimeUnixNano = uint64(spanStart.Add(time.Second).UnixNano())
+			}
+		}
+	}
+	pushTrace(t.Context(), t, inst, trace, id)
+
+	drained, err := inst.cutIdleTraces(t.Context(), true)
+	require.NoError(t, err)
+	require.True(t, drained)
+	blockID, err := inst.cutBlocks(t.Context(), true)
+	require.NoError(t, err)
+	require.NotEqual(t, uuid.Nil, blockID)
+
+	walBlock, ok := inst.blocks.Load().walBlocks[blockID]
+	require.True(t, ok)
+	require.NoError(t, inst.deleteOldBlocks())
+	require.Contains(t, inst.blocks.Load().walBlocks, blockID)
+	requireTraceInLiveStore(t, ls, id, trace)
+	walMeta := walBlock.BlockMeta()
+	require.False(t, walMeta.EndTime.Before(walMeta.StartTime), "wal block end %s is before start %s", walMeta.EndTime, walMeta.StartTime)
+
+	completeBlock, err := inst.completeBlock(t.Context(), blockID)
+	require.NoError(t, err)
+	require.NotNil(t, completeBlock)
+
+	require.NoError(t, inst.deleteOldBlocks())
+	require.Contains(t, inst.blocks.Load().completeBlocks, blockID)
+	requireTraceInLiveStore(t, ls, id, trace)
+	completeMeta := completeBlock.BlockMeta()
+	require.False(t, completeMeta.EndTime.Before(completeMeta.StartTime), "complete block end %s is before start %s", completeMeta.EndTime, completeMeta.StartTime)
+
+	require.NoError(t, services.StopAndAwaitTerminated(t.Context(), ls))
+}
+
 func BenchmarkInstanceCreation(b *testing.B) {
 	inst, ls := defaultInstance(b)
 	b.ReportAllocs()
