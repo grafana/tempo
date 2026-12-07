@@ -15,7 +15,7 @@ note: Reduce CPU and memory usage when combining traces and computing histogram 
 issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
-subtext:
+subtext: Replaces sort.Slice with slices.SortFunc
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: ankit--sethi
