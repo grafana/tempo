@@ -309,7 +309,11 @@ func (p *Poller) pollTenantAndCreateIndex(
 	if !builder {
 		metricTenantIndexBuilder.WithLabelValues(tenantID).Set(0)
 
-		i, err := p.reader.TenantIndex(derivedCtx, tenantID)
+		var i *backend.TenantIndex
+		err := p.retryThrottled(derivedCtx, operationReadIndex, func(ctx context.Context) (err error) {
+			i, err = p.reader.TenantIndex(ctx, tenantID)
+			return err
+		})
 		err = p.tenantIndexPollError(i, err)
 		if err == nil {
 			// success! return the retrieved index
@@ -370,7 +374,9 @@ func (p *Poller) pollTenantAndCreateIndex(
 
 	// everything is happy, write this tenant index
 	level.Info(p.logger).Log("msg", "writing tenant index", "tenant", tenantID, "metas", len(blocklist), "compactedMetas", len(compactedBlocklist), "noCompact", len(noCompactBlocklist))
-	err = p.writer.WriteTenantIndex(ctx, tenantID, blocklist, compactedBlocklist, noCompactBlocklist)
+	err = p.retryThrottled(ctx, operationWriteIndex, func(ctx context.Context) error {
+		return p.writer.WriteTenantIndex(ctx, tenantID, blocklist, compactedBlocklist, noCompactBlocklist)
+	})
 	if err != nil {
 		metricTenantIndexErrors.WithLabelValues(tenantID).Inc()
 		level.Error(p.logger).Log("msg", "failed to write tenant index", "tenant", tenantID, "err", err)
@@ -575,12 +581,18 @@ func (p *Poller) pollBlock(
 	var compactedBlockMeta *backend.CompactedBlockMeta
 
 	if !compacted {
-		blockMeta, err = p.reader.BlockMeta(derivedCtx, blockID, tenantID)
+		err = p.retryThrottled(derivedCtx, operationReadMeta, func(ctx context.Context) (err error) {
+			blockMeta, err = p.reader.BlockMeta(ctx, blockID, tenantID)
+			return err
+		})
 	}
 	// if the normal meta doesn't exist maybe it's compacted.
 	if errors.Is(err, backend.ErrDoesNotExist) || compacted {
 		blockMeta = nil
-		compactedBlockMeta, err = p.compactor.CompactedBlockMeta(blockID, tenantID)
+		err = p.retryThrottled(derivedCtx, operationReadMeta, func(context.Context) (err error) {
+			compactedBlockMeta, err = p.compactor.CompactedBlockMeta(blockID, tenantID)
+			return err
+		})
 	}
 
 	// blocks in intermediate states may not have a compacted or normal block meta.

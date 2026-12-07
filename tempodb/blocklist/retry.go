@@ -13,6 +13,10 @@ import (
 const (
 	outcomeRecovered = "recovered"
 	outcomeExhausted = "exhausted"
+
+	operationReadIndex  = "read_index"
+	operationWriteIndex = "write_index"
+	operationReadMeta   = "read_meta"
 )
 
 // retryThrottled runs fn, and retries it with backoff while it fails with
