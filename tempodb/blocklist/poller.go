@@ -77,6 +77,11 @@ var (
 		Name:      "blocklist_throttle_retries_total",
 		Help:      "Poller calls that hit a throttled backend and were retried. outcome=recovered succeeded after at least one retry, outcome=exhausted gave up.",
 	}, []string{"operation", "outcome"})
+	metricFallbackSkipped = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "tempodb",
+		Name:      "blocklist_fallback_skipped_total",
+		Help:      "Times a tenant index read was still throttled after retries and the poller kept its existing blocklist instead of falling back to a full poll.",
+	}, []string{"tenant"})
 	metricCorruptBlockMeta = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "tempodb",
 		Name:      "blocklist_corrupt_block_meta_total",
@@ -240,6 +245,12 @@ func (p *Poller) Do(parentCtx context.Context, previous *List) (_ PerTenant, _ P
 					break
 				}
 
+				// A throttled backend is already over its limit and the poller has
+				// spent its own retries; an immediate second attempt only adds load.
+				if errors.Is(err, backend.ErrThrottled) {
+					break
+				}
+
 				consecutiveErrorsRemaining--
 			}
 
@@ -306,15 +317,21 @@ func (p *Poller) pollTenantAndCreateIndex(
 	// are we a tenant index builder?
 	builder := p.tenantIndexBuilder(tenantID)
 	span.SetAttributes(attribute.Bool("tenant_index_builder", builder))
+	// readIdx is an index this call already read successfully, so the seed
+	// below does not read it a second time.
+	var readIdx *backend.TenantIndex
 	if !builder {
 		metricTenantIndexBuilder.WithLabelValues(tenantID).Set(0)
 
 		var i *backend.TenantIndex
-		err := p.retryThrottled(derivedCtx, operationReadIndex, func(ctx context.Context) (err error) {
+		readErr := p.retryThrottled(derivedCtx, operationReadIndex, func(ctx context.Context) (err error) {
 			i, err = p.reader.TenantIndex(ctx, tenantID)
 			return err
 		})
-		err = p.tenantIndexPollError(i, err)
+		err := p.tenantIndexPollError(i, readErr)
+		if readErr == nil {
+			readIdx = i
+		}
 		if err == nil {
 			// success! return the retrieved index
 			metricTenantIndexAgeSeconds.WithLabelValues(tenantID).Set(float64(time.Since(i.CreatedAt) / time.Second))
@@ -331,6 +348,16 @@ func (p *Poller) pollTenantAndCreateIndex(
 		// there was an error, return the error if we're not supposed to fallback to polling
 		if !p.cfg.PollFallback {
 			return nil, nil, nil, fmt.Errorf("failed to pull tenant index and no fallback configured: %w", err)
+		}
+
+		// Still throttled after retries. A full poll would add load to the bucket
+		// that is rejecting us, so a pod that already has a blocklist for this
+		// tenant keeps it and tries again next cycle. A pod with none still falls
+		// back, otherwise the tenant would be empty and its traces unfindable.
+		if errors.Is(readErr, backend.ErrThrottled) && (len(previous.Metas(tenantID)) > 0 || len(previous.CompactedMetas(tenantID)) > 0) {
+			metricFallbackSkipped.WithLabelValues(tenantID).Inc()
+			level.Warn(p.logger).Log("msg", "tenant index read still throttled; keeping existing blocklist instead of falling back to polling", "tenant", tenantID, "err", readErr)
+			return previous.Metas(tenantID), previous.CompactedMetas(tenantID), previous.NoCompact(tenantID), nil
 		}
 
 		// polling fallback is true, log the error and continue in this method to completely poll the backend
@@ -350,7 +377,15 @@ func (p *Poller) pollTenantAndCreateIndex(
 	seed := previous
 	seeded := false
 	if len(previous.Metas(tenantID)) == 0 && len(previous.CompactedMetas(tenantID)) == 0 {
-		if i, err := p.reader.TenantIndex(derivedCtx, tenantID); err == nil {
+		i := readIdx
+		if i == nil {
+			// a throttled or failed read leaves i nil and we fall through to a full poll
+			_ = p.retryThrottled(derivedCtx, operationReadIndex, func(ctx context.Context) (err error) {
+				i, err = p.reader.TenantIndex(ctx, tenantID)
+				return err
+			})
+		}
+		if i != nil {
 			level.Info(p.logger).Log("msg", "seeding cold tenant index build from last published index",
 				"tenant", tenantID, "metas", len(i.Meta), "compactedMetas", len(i.CompactedMeta), "createdAt", i.CreatedAt)
 
@@ -380,6 +415,9 @@ func (p *Poller) pollTenantAndCreateIndex(
 	if err != nil {
 		metricTenantIndexErrors.WithLabelValues(tenantID).Inc()
 		level.Error(p.logger).Log("msg", "failed to write tenant index", "tenant", tenantID, "err", err)
+		// Return the failure so the builder does not report a fresh index that
+		// was never stored; the age gauge keeps growing until a write succeeds.
+		return nil, nil, nil, fmt.Errorf("failed to write tenant index: %w", err)
 	}
 
 	if len(blocklist) == 0 && len(compactedBlocklist) == 0 {
