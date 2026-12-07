@@ -697,6 +697,10 @@ storage:
         blocklist_poll_jitter_ms: 0
         blocklist_poll_tolerate_consecutive_errors: 1
         blocklist_poll_tolerate_tenant_failures: 1
+        blocklist_poll_throttle_max_retries: 3
+        blocklist_poll_throttle_min_backoff: 1s
+        blocklist_poll_throttle_max_backoff: 15s
+        blocklist_poll_throttle_attempt_timeout: 1m0s
         empty_tenant_deletion_enabled: false
         empty_tenant_deletion_age: 0s
         backend: ""

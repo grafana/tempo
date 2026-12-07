@@ -28,7 +28,7 @@ const (
 // runs out of time while the caller's context is still live is treated as throttled,
 // because that is how a read stuck in the storage client's own retry loop surfaces.
 func (p *Poller) retryThrottled(ctx context.Context, operation string, fn func(context.Context) error) error {
-	attempts := max(p.cfg.ThrottleMaxAttempts, 1)
+	attempts := max(p.cfg.ThrottleMaxRetries, 0) + 1
 	bo := backoff.New(ctx, backoff.Config{
 		MinBackoff: p.cfg.ThrottleMinBackoff,
 		MaxBackoff: p.cfg.ThrottleMaxBackoff,

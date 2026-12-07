@@ -29,9 +29,9 @@ func retryCount(op, outcome string) float64 {
 
 func TestRetryThrottled(t *testing.T) {
 	fast := PollerConfig{
-		ThrottleMaxAttempts: 4,
-		ThrottleMinBackoff:  time.Millisecond,
-		ThrottleMaxBackoff:  2 * time.Millisecond,
+		ThrottleMaxRetries: 3,
+		ThrottleMinBackoff: time.Millisecond,
+		ThrottleMaxBackoff: 2 * time.Millisecond,
 	}
 
 	t.Run("success on first attempt is not a retry", func(t *testing.T) {
@@ -107,7 +107,7 @@ func TestRetryThrottled(t *testing.T) {
 	})
 
 	t.Run("cancellation during backoff returns promptly", func(t *testing.T) {
-		slow := PollerConfig{ThrottleMaxAttempts: 10, ThrottleMinBackoff: time.Minute, ThrottleMaxBackoff: time.Minute}
+		slow := PollerConfig{ThrottleMaxRetries: 9, ThrottleMinBackoff: time.Minute, ThrottleMaxBackoff: time.Minute}
 		ctx, cancel := context.WithCancel(context.Background())
 		calls := 0
 		start := time.Now()

@@ -19,7 +19,7 @@ func throttlePollerConfig() *PollerConfig {
 		PollConcurrency:       testPollConcurrency,
 		TenantPollConcurrency: testTenantPollConcurrency,
 		TenantIndexBuilders:   testBuilders,
-		ThrottleMaxAttempts:   4,
+		ThrottleMaxRetries:    3,
 		ThrottleMinBackoff:    time.Millisecond,
 		ThrottleMaxBackoff:    2 * time.Millisecond,
 	}
@@ -180,7 +180,7 @@ func TestPollerThrottledTenantNoImmediateSecondAttempt(t *testing.T) {
 	cfg := throttlePollerConfig()
 	cfg.TolerateConsecutiveErrors = 3
 	cfg.TolerateTenantFailures = 5
-	cfg.ThrottleMaxAttempts = 1
+	cfg.ThrottleMaxRetries = 0
 
 	calls := 0
 	w := &backend.MockWriter{WriteTenantIndexFn: func(context.Context, string) error {

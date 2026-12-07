@@ -122,11 +122,11 @@ type PollerConfig struct {
 	EmptyTenantDeletionEnabled bool
 
 	// Throttle handling. A backend that is shedding load returns backend.ErrThrottled.
-	// Calls that fail that way are retried with backoff, up to ThrottleMaxAttempts in
-	// total. Values of 0 or 1 disable retries.
-	ThrottleMaxAttempts int
-	ThrottleMinBackoff  time.Duration
-	ThrottleMaxBackoff  time.Duration
+	// Calls that fail that way are retried with backoff, up to ThrottleMaxRetries times
+	// after the first attempt. 0 disables retries.
+	ThrottleMaxRetries int
+	ThrottleMinBackoff time.Duration
+	ThrottleMaxBackoff time.Duration
 	// ThrottleAttemptTimeout bounds a single attempt. A throttled read inside the storage
 	// client can otherwise retry until the caller's context ends, which for the poller is
 	// never. 0 means no per-attempt deadline.

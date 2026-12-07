@@ -2019,6 +2019,27 @@ storage:
         # Default 1
         [blocklist_poll_tolerate_tenant_failures: <int>]
 
+        # When the backend answers with a throttling error (for example HTTP 429),
+        # the poller retries the index read, index write and per-block meta reads
+        # with exponential backoff and jitter before giving up on that call.
+        # This is the number of retries after the first attempt. 0 disables retries.
+        # If a tenant index read is still throttled after the retries and this
+        # process already has a blocklist for the tenant, it keeps that blocklist
+        # instead of falling back to a full poll.
+        # Default 3
+        [blocklist_poll_throttle_max_retries: <int>]
+
+        # Backoff between throttled retries starts at the minimum and doubles up to the maximum.
+        # Default 1s
+        [blocklist_poll_throttle_min_backoff: <duration>]
+        # Default 15s
+        [blocklist_poll_throttle_max_backoff: <duration>]
+
+        # Deadline for a single attempt. A read throttled inside the storage client
+        # can otherwise be retried until the poll is abandoned. 0 disables the deadline.
+        # Default 1m
+        [blocklist_poll_throttle_attempt_timeout: <duration>]
+
         # Used to tune how quickly the poller will delete any remaining backend
         # objects found in the tenant path.  This functionality requires enabling
         # below.

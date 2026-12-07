@@ -29,6 +29,10 @@ func (cfg *Config) RegisterFlagsAndApplyDefaults(prefix string, f *flag.FlagSet)
 	cfg.Trace.BlocklistPollTenantIndexBuilders = tempodb.DefaultTenantIndexBuilders
 	cfg.Trace.BlocklistPollTolerateConsecutiveErrors = tempodb.DefaultTolerateConsecutiveErrors
 	cfg.Trace.BlocklistPollTolerateTenantFailures = tempodb.DefaultTolerateTenantFailures
+	cfg.Trace.BlocklistPollThrottleMaxRetries = tempodb.DefaultBlocklistPollThrottleMaxRetries
+	cfg.Trace.BlocklistPollThrottleMinBackoff = tempodb.DefaultBlocklistPollThrottleMinBackoff
+	cfg.Trace.BlocklistPollThrottleMaxBackoff = tempodb.DefaultBlocklistPollThrottleMaxBackoff
+	cfg.Trace.BlocklistPollThrottleAttemptTimeout = tempodb.DefaultBlocklistPollThrottleAttemptTimeout
 
 	f.StringVar(&cfg.Trace.Backend, util.PrefixConfig(prefix, "trace.backend"), "", "Trace backend (s3, s3express, azure, gcs, local)")
 	f.DurationVar(&cfg.Trace.BlocklistPoll, util.PrefixConfig(prefix, "trace.blocklist_poll"), tempodb.DefaultBlocklistPoll, "Period at which to run the maintenance cycle.")
