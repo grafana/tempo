@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"hash"
 	"hash/fnv"
-	"sort"
+	"slices"
 )
 
 // This file contains types that need to be referenced by both the ./encoding and ./encoding/vX packages.
@@ -65,8 +65,8 @@ func (m *IDMap[T]) EntriesSortedByID() []IDMapEntry[T] {
 	for _, e := range m.m {
 		entries = append(entries, e)
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return bytes.Compare(entries[i].ID, entries[j].ID) == -1
+	slices.SortFunc(entries, func(a, b IDMapEntry[T]) int {
+		return bytes.Compare(a.ID, b.ID)
 	})
 
 	return entries
