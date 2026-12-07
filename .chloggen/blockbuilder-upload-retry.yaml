@@ -1,0 +1,5 @@
+change_type: enhancement
+component: block-builder
+note: Retry a throttled block upload with bounded backoff from the block already built locally, and back off between failed consume cycles instead of restarting immediately.
+issues: []
+user: zalegrala
