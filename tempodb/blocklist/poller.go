@@ -72,6 +72,11 @@ var (
 		Name:      "blocklist_tenant_index_errors_total",
 		Help:      "Total number of times an error occurred while retrieving or building the tenant index.",
 	}, []string{"tenant"})
+	metricThrottleRetries = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "tempodb",
+		Name:      "blocklist_throttle_retries_total",
+		Help:      "Poller calls that hit a throttled backend and were retried. outcome=recovered succeeded after at least one retry, outcome=exhausted gave up.",
+	}, []string{"operation", "outcome"})
 	metricCorruptBlockMeta = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "tempodb",
 		Name:      "blocklist_corrupt_block_meta_total",
@@ -110,6 +115,17 @@ type PollerConfig struct {
 	TolerateTenantFailures     int
 	EmptyTenantDeletionAge     time.Duration
 	EmptyTenantDeletionEnabled bool
+
+	// Throttle handling. A backend that is shedding load returns backend.ErrThrottled.
+	// Calls that fail that way are retried with backoff, up to ThrottleMaxAttempts in
+	// total. Values of 0 or 1 disable retries.
+	ThrottleMaxAttempts int
+	ThrottleMinBackoff  time.Duration
+	ThrottleMaxBackoff  time.Duration
+	// ThrottleAttemptTimeout bounds a single attempt. A throttled read inside the storage
+	// client can otherwise retry until the caller's context ends, which for the poller is
+	// never. 0 means no per-attempt deadline.
+	ThrottleAttemptTimeout time.Duration
 }
 
 // JobSharder is used to determine if a particular job is owned by this process
