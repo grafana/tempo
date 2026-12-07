@@ -328,12 +328,14 @@ func (p *Poller) pollTenantAndCreateIndex(
 	// own local cache, when present, is always at least as fresh as the last
 	// index we published, so only fall back to this when it's actually empty.
 	seed := previous
+	seeded := false
 	if len(previous.Metas(tenantID)) == 0 && len(previous.CompactedMetas(tenantID)) == 0 {
 		if i, err := p.reader.TenantIndex(derivedCtx, tenantID); err == nil {
 			level.Info(p.logger).Log("msg", "seeding cold tenant index build from last published index",
 				"tenant", tenantID, "metas", len(i.Meta), "compactedMetas", len(i.CompactedMeta), "createdAt", i.CreatedAt)
 
 			seed = New()
+			seeded = true
 			// no-compact flags are re-derived from the bucket listing in pollTenantBlocks
 			seed.ApplyPollResults(PerTenant{tenantID: i.Meta}, PerTenantCompacted{tenantID: i.CompactedMeta}, PerTenantNoCompact{})
 		}
@@ -345,7 +347,7 @@ func (p *Poller) pollTenantAndCreateIndex(
 	defer func() {
 		metricTenantIndexBuildDuration.WithLabelValues(tenantID).Observe(time.Since(buildStart).Seconds())
 	}()
-	blocklist, compactedBlocklist, noCompactBlocklist, err := p.pollTenantBlocks(derivedCtx, tenantID, seed)
+	blocklist, compactedBlocklist, noCompactBlocklist, err := p.pollTenantBlocksFrom(derivedCtx, tenantID, seed, !seeded)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to poll tenant blocks: %w", err)
 	}
@@ -374,6 +376,19 @@ func (p *Poller) pollTenantBlocks(
 	ctx context.Context,
 	tenantID string,
 	previous *List,
+) ([]*backend.BlockMeta, []*backend.CompactedBlockMeta, []backend.UUID, error) {
+	return p.pollTenantBlocksFrom(ctx, tenantID, previous, true)
+}
+
+// pollTenantBlocksFrom polls the tenant's blocks, reusing metas from previous for blocks it
+// already knows. previousIsRecent says whether previous is this process's own state from the
+// last poll (true), or a seed such as a published tenant index that may be arbitrarily old
+// (false).
+func (p *Poller) pollTenantBlocksFrom(
+	ctx context.Context,
+	tenantID string,
+	previous *List,
+	previousIsRecent bool,
 ) (_ []*backend.BlockMeta, _ []*backend.CompactedBlockMeta, _ []backend.UUID, err error) {
 	derivedCtx, span := tracer.Start(ctx, "Poller.pollTenantBlocks")
 	defer tracing.EndSpan(span, &err)
@@ -427,7 +442,9 @@ func (p *Poller) pollTenantBlocks(
 		// for CompactedTime — it's within one polling interval of the actual compaction time,
 		// which is acceptable for current consumers of CompactedTime, including deletion cutoffs
 		// in retention.go and deciding whether compacted blocks are included in backend searches.
-		if v, ok := mm[backend.UUID(blockID)]; ok {
+		// That only holds when previous is our own state from the last poll. A seed such as a
+		// published tenant index can be much older, so fetch the real compacted meta instead.
+		if v, ok := mm[backend.UUID(blockID)]; ok && previousIsRecent {
 			newCompactedBlocklist = append(newCompactedBlocklist, &backend.CompactedBlockMeta{
 				BlockMeta:     *v,
 				CompactedTime: time.Now(),

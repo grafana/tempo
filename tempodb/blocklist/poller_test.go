@@ -392,6 +392,46 @@ func TestTenantIndexBuilderColdSeed(t *testing.T) {
 	}
 }
 
+// A seeded cold build must not synthesize CompactedTime for a block that the published
+// index had as live. The index can be arbitrarily old, so time.Now() would be wrong by up
+// to the index's age. The real compacted meta is fetched instead.
+func TestTenantIndexBuilderColdSeedKeepsCompactedTime(t *testing.T) {
+	blockID := backend.MustParse("00000000-0000-0000-0000-000000000001")
+	compactedAt := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+
+	// compacted in the bucket, but still live in the last published index
+	compacted := PerTenantCompacted{
+		"test": []*backend.CompactedBlockMeta{
+			{BlockMeta: backend.BlockMeta{BlockID: blockID}, CompactedTime: compactedAt},
+		},
+	}
+
+	r := newMockReader(PerTenant{}, compacted, false)
+	r.(*backend.MockReader).TenantIndexFn = func(context.Context, string) (*backend.TenantIndex, error) {
+		return &backend.TenantIndex{
+			CreatedAt: time.Now().Add(-2 * time.Hour),
+			Meta:      []*backend.BlockMeta{{BlockID: blockID}},
+		}, nil
+	}
+	c := newMockCompactor(compacted, false)
+
+	poller := NewPoller(&PollerConfig{
+		PollConcurrency:       testPollConcurrency,
+		TenantPollConcurrency: testTenantPollConcurrency,
+		PollFallback:          testPollFallback,
+		TenantIndexBuilders:   testBuilders,
+	}, &mockJobSharder{owns: true}, r, c, &backend.MockWriter{}, log.NewNopLogger())
+
+	_, compactedMetas, _, err := poller.Do(context.Background(), newBlocklist(PerTenant{}, PerTenantCompacted{}))
+	require.NoError(t, err)
+
+	require.Len(t, compactedMetas["test"], 1)
+	assert.True(t, compactedMetas["test"][0].CompactedTime.Equal(compactedAt),
+		"CompactedTime should be the real one (%s), got %s", compactedAt, compactedMetas["test"][0].CompactedTime)
+	assert.Equal(t, 1, c.(*backend.MockCompactor).CompactedBlockMetaCalls["test"][uuid.UUID(blockID)],
+		"the real compacted meta should be fetched")
+}
+
 func TestPollBlock(t *testing.T) {
 	one := backend.MustParse("00000000-0000-0000-0000-000000000001")
 
