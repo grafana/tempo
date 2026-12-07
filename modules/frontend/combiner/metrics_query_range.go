@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"sort"
 
 	"github.com/grafana/tempo/v3/modules/frontend/shardtracker"
 	"github.com/grafana/tempo/v3/pkg/api"
@@ -269,8 +268,8 @@ func sortResponse(res *tempopb.QueryRangeResponse) {
 		slices.SortFunc(series.Samples, func(a, b tempopb.Sample) int {
 			return cmp.Compare(a.TimestampMs, b.TimestampMs)
 		})
-		sort.Slice(series.Exemplars, func(i, j int) bool {
-			return series.Exemplars[i].TimestampMs < series.Exemplars[j].TimestampMs
+		slices.SortFunc(series.Exemplars, func(a, b tempopb.Exemplar) int {
+			return cmp.Compare(a.TimestampMs, b.TimestampMs)
 		})
 	}
 }
