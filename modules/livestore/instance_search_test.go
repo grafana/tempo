@@ -340,7 +340,7 @@ func TestSearchTagValuesV2CacheKeyIncludesLimits(t *testing.T) {
 func TestSearchTagValuesV2CacheKeyEmptyAttributeName(t *testing.T) {
 	const limit = 500000
 	unfiltered := searchTagValuesV2CacheKey(&tempopb.SearchTagValuesRequest{TagName: "span.foo"}, limit, "p")
-	for _, q := range []string{`{ span."" = "z" }`, `{ resource."" = "z" }`} {
+	for _, q := range []string{`{ span."" = "z" }`, `{ resource."" = "z" }`, `{ ."" = "z" }`} {
 		filtered := searchTagValuesV2CacheKey(&tempopb.SearchTagValuesRequest{TagName: "span.foo", Query: q}, limit, "p")
 		require.NotEqual(t, unfiltered, filtered, "query %s must not share the unfiltered cache key", q)
 	}
