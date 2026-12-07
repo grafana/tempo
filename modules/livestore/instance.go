@@ -483,6 +483,11 @@ func (i *instance) writeHeadBlock(id []byte, liveTrace *livetraces.LiveTrace[*v1
 	if startSeconds < minStart {
 		startSeconds = minStart
 	}
+	// this can happen with old spans added to Tempo. deleteOldBlocks ages blocks by end time,
+	// so raise end to the clamped start rather than leave it in the past
+	if endSeconds < startSeconds {
+		endSeconds = startSeconds
+	}
 	if endSeconds > maxEnd {
 		endSeconds = maxEnd
 	}
