@@ -12,7 +12,8 @@ issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  GCS 429 and GOAWAY ENHANCE_YOUR_CALM responses are now reported as a normalized throttle error.
+  GCS (429, GOAWAY ENHANCE_YOUR_CALM), S3 (429, SlowDown and related codes) and Azure (429, ServerBusy, account ingress/egress limits)
+  responses are now reported as a normalized throttle error.
   New settings: `blocklist_poll_throttle_max_retries` (default 3), `blocklist_poll_throttle_min_backoff` (1s),
   `blocklist_poll_throttle_max_backoff` (15s) and `blocklist_poll_throttle_attempt_timeout` (1m).
   New metrics: `tempodb_blocklist_throttle_retries_total` and `tempodb_blocklist_fallback_skipped_total`.
