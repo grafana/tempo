@@ -1207,6 +1207,9 @@ overrides:
   "t1:env=prod:source=x":
     ingestion:
       rate_limit_bytes: 400
+  "t1:env=dev":
+    ingestion:
+      rate_limit_bytes: 600
   "*":
     ingestion:
       rate_limit_bytes: 500
@@ -1234,6 +1237,7 @@ overrides:
 		{name: "metadata without override inherits the tenant", overrides: withWildcard, limitsKey: "t1:source=y", wantRate: 200, wantBurst: 20},
 		{name: "placeholder and tenant metadata overlays", overrides: withWildcard, limitsKey: "t1:source=x", wantRate: 300, wantBurst: 30},
 		{name: "full key wins over single pair overlays", overrides: withWildcard, limitsKey: "t1:env=prod:source=x", wantRate: 400, wantBurst: 30},
+		{name: "tenant metadata overlays win over later placeholders", overrides: withWildcard, limitsKey: "t1:env=dev:source=x", wantRate: 600, wantBurst: 30},
 		{name: "wildcard is the base for unknown tenants", overrides: withWildcard, limitsKey: "t2:source=y", wantRate: 500, wantBurst: 50},
 		{name: "placeholder overlays the wildcard base", overrides: withWildcard, limitsKey: "t2:source=x", wantRate: 300, wantBurst: 50},
 		{name: "malformed metadata falls back to the tenant", overrides: withWildcard, limitsKey: "t1:garbage", wantRate: 200, wantBurst: 20},

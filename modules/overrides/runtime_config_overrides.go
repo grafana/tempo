@@ -868,7 +868,8 @@ func (o *runtimeConfigOverridesManager) getOverridesForUser(userID string) *Over
 
 // getOverridesForLimitsKey returns the overrides for a tenant ID with optional metadata ("tenant:key=value").
 // With metadata, a copy of the tenant's overrides (see getOverridesForUser) gets the ingestion rate limits
-// overlaid from the entries ":key=value" and "tenant:key=value" for each pair, then from the full key.
+// overlaid from the entry ":key=value" of every pair, then from "tenant:key=value" of every pair, then from
+// the full key, so a tenant-specific entry always wins over a placeholder.
 // Later entries win and only non-zero fields apply, see mergeIngestionLimits. "*:key=value" is not supported.
 func (o *runtimeConfigOverridesManager) getOverridesForLimitsKey(limitsKey string) *Overrides {
 	tenantOverrides := o.tenantOverrides()
@@ -884,6 +885,8 @@ func (o *runtimeConfigOverridesManager) getOverridesForLimitsKey(limitsKey strin
 	dst := copyOverridesForMerge(o.getOverridesForUser(tenantID))
 	for kv := range md.Divide() {
 		dst = mergeIngestionLimits(dst, tenantOverrides.forUser(kv.Encode()))
+	}
+	for kv := range md.Divide() {
 		dst = mergeIngestionLimits(dst, tenantOverrides.forUser(kv.WithTenant(tenantID)))
 	}
 	return mergeIngestionLimits(dst, tenantOverrides.forUser(limitsKey))
