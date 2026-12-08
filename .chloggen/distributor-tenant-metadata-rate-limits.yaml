@@ -19,9 +19,7 @@ subtext: |
   Per-tenant override entries keyed `":key=value"`, `"tenant:key=value"` or the full value overlay
   `ingestion.rate_limit_bytes` and `ingestion.burst_size_bytes` on the tenant's limits, and every
   distinct value gets its own token bucket. Data, queries, metrics and all other limits keep using
-  the tenant ID alone. Org IDs with malformed metadata, such as `tenant:garbage`, are now rejected
-  with `InvalidArgument` instead of being accepted as `tenant`. Rate limiters unused for 24 hours
-  are now removed from memory.
+  the tenant ID alone. Rate limiters unused for 24 hours are now removed from memory.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: CmdrSharp
