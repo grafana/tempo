@@ -283,6 +283,6 @@ services:
       - distributor
 
   memcached:
-    image: memcached:1.6@sha256:a395a1bcf5e0e2b0fa4a0142e12b4e24a2320ba4b7c6ffa8655a1a86e8f29dee
+    image: memcached:1.6@sha256:bb8bea16b4cd536df6d0953ee213ab00efcc9a054b3119992a7f57ba13aa91ff
     ports:
       - "11211:11211"
