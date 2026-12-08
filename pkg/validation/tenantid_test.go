@@ -66,6 +66,7 @@ func TestExtractValidTenantIDs(t *testing.T) {
 		{name: "tenant with metadata", orgID: "test:source=foo", want: "test"},
 		{name: "multiple tenants", orgID: "b|a", want: "b|a"},
 		{name: "multiple tenants with metadata", orgID: "b:source=foo|a:env=prod", want: "b|a"},
+		{name: "malformed metadata is ignored", orgID: "test:garbage", want: "test"},
 		{name: "invalid tenant", orgID: "a|b/c", wantErr: true},
 		{name: "empty tenant", orgID: "", wantErr: true},
 		{name: "empty tenant among tenants", orgID: "a||b", wantErr: true},

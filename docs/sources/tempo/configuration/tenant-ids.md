@@ -44,7 +44,8 @@ For example, `common:source=team-a` and `common:env=prod:source=team-a` are vali
 
 Metadata keys and values can only include alphanumeric characters (`0-9`, `a-z`, `A-Z`), hyphens (`-`), and underscores (`_`).
 The metadata, including the separators, can be at most 64 bytes long.
-Requests with malformed metadata are rejected.
+The distributor rejects writes with malformed metadata, such as `common:garbage`.
+Queries ignore the metadata, even when it's malformed.
 
 Tempo stores, queries, and reports data by the tenant ID alone.
 Spans written with `common:source=team-a` are stored under `common`, are returned by queries for `common`,
