@@ -8,7 +8,7 @@ change_type: bug_fix
 component: live-store
 
 # A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
-note: Stop deleting a live-store block that holds only old spans at the next cleanup. Trace by ID could not find those traces until the backend block was polled.
+note: Stop deleting a live-store block that holds only old spans at the next cleanup. Trace by ID could not find those traces until the backend block was polled, and in single-binary mode not at all when the cleanup ran before the block was completed.
 
 # (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
 # .chloggen/README.md.
