@@ -21,6 +21,7 @@ import (
 	kitlog "github.com/go-kit/log"
 	"github.com/gogo/status"
 	"github.com/golang/protobuf/proto" // nolint: all  //ProtoReflect
+	"github.com/grafana/dskit/flagext"
 	dslog "github.com/grafana/dskit/log"
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/services"
@@ -112,7 +113,25 @@ func TestRequestsByTraceID(t *testing.T) {
 					},
 				},
 			},
-			expectedErr: status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit, received 8 bits"),
+			expectedErr: status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit and not all zero, received 8 bits"),
+		},
+		{
+			name: "zero trace id",
+			batches: []*v1.ResourceSpans{
+				{
+					ScopeSpans: []*v1.ScopeSpans{
+						{
+							Spans: []*v1.Span{
+								{
+									TraceId: make([]byte, 16),
+									SpanId:  spanID,
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErr: status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit and not all zero, received 128 bits"),
 		},
 		{
 			name: "empty trace id",
@@ -129,7 +148,7 @@ func TestRequestsByTraceID(t *testing.T) {
 					},
 				},
 			},
-			expectedErr: status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit, received 0 bits"),
+			expectedErr: status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit and not all zero, received 0 bits"),
 		},
 		{
 			name: "one span",
@@ -563,6 +582,99 @@ func TestRequestsByTraceID(t *testing.T) {
 			},
 			expectedIDs: [][]byte{
 				traceIDB,
+			},
+			expectedStarts: []uint32{30},
+			expectedEnds:   []uint32{60},
+		},
+		{
+			name: "one trace - same scope name and version, different scope attributes",
+			batches: []*v1.ResourceSpans{
+				{
+					ScopeSpans: []*v1.ScopeSpans{
+						{
+							Scope: &v1_common.InstrumentationScope{
+								Name:       "test",
+								Version:    "1.0",
+								Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "alpha")},
+							},
+							Spans: []*v1.Span{
+								{
+									TraceId:           traceIDA,
+									Name:              "spanA",
+									SpanId:            spanID,
+									StartTimeUnixNano: uint64(30 * time.Second),
+									EndTimeUnixNano:   uint64(40 * time.Second),
+								},
+							},
+						},
+						{
+							Scope: &v1_common.InstrumentationScope{
+								Name:       "test",
+								Version:    "1.0",
+								Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "beta")},
+							},
+							Spans: []*v1.Span{
+								{
+									TraceId:           traceIDA,
+									Name:              "spanB",
+									SpanId:            spanID,
+									StartTimeUnixNano: uint64(50 * time.Second),
+									EndTimeUnixNano:   uint64(60 * time.Second),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedKeys: []uint32{util.TokenFor(util.FakeTenantID, traceIDA)},
+			expectedTraces: []*tempopb.Trace{
+				{
+					ResourceSpans: []*v1.ResourceSpans{
+						{
+							ScopeSpans: []*v1.ScopeSpans{
+								{
+									Scope: &v1_common.InstrumentationScope{
+										Name:       "test",
+										Version:    "1.0",
+										Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "alpha")},
+									},
+									Spans: []*v1.Span{
+										{
+											TraceId:           traceIDA,
+											Name:              "spanA",
+											SpanId:            spanID,
+											StartTimeUnixNano: uint64(30 * time.Second),
+											EndTimeUnixNano:   uint64(40 * time.Second),
+										},
+									},
+								},
+							},
+						},
+						{
+							ScopeSpans: []*v1.ScopeSpans{
+								{
+									Scope: &v1_common.InstrumentationScope{
+										Name:       "test",
+										Version:    "1.0",
+										Attributes: []*v1_common.KeyValue{makeAttribute("scope.label", "beta")},
+									},
+									Spans: []*v1.Span{
+										{
+											TraceId:           traceIDA,
+											Name:              "spanB",
+											SpanId:            spanID,
+											StartTimeUnixNano: uint64(50 * time.Second),
+											EndTimeUnixNano:   uint64(60 * time.Second),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedIDs: [][]byte{
+				traceIDA,
 			},
 			expectedStarts: []uint32{30},
 			expectedEnds:   []uint32{60},
@@ -1590,7 +1702,7 @@ func TestRateLimitRespected(t *testing.T) {
 	}
 	status, ok := status.FromError(err)
 	assert.True(t, ok)
-	assert.True(t, status.Code() == codes.ResourceExhausted, "Wrong status code")
+	assert.Equal(t, codes.InvalidArgument, status.Code(), "batch exceeds the burst capacity")
 }
 
 func TestPushTracesSkipMetricsGenerationIngestStorage(t *testing.T) {
@@ -1608,7 +1720,7 @@ func TestPushTracesSkipMetricsGenerationIngestStorage(t *testing.T) {
 	distributorCfg.PushSpansToKafka = true
 	distributorCfg.KafkaConfig = ingest.KafkaConfig{}
 	distributorCfg.KafkaConfig.RegisterFlags(&flag.FlagSet{})
-	distributorCfg.KafkaConfig.Address = kafka.ListenAddrs()[0]
+	distributorCfg.KafkaConfig.Address = flagext.StringSliceCSV{kafka.ListenAddrs()[0]}
 	distributorCfg.KafkaConfig.Topic = topic
 
 	d, err := New(
@@ -1700,7 +1812,7 @@ func TestPushTracesKafkaWriteErrorReturnsRetryableStatus(t *testing.T) {
 	distributorCfg.PushSpansToKafka = true
 	distributorCfg.KafkaConfig = ingest.KafkaConfig{}
 	distributorCfg.KafkaConfig.RegisterFlags(&flag.FlagSet{})
-	distributorCfg.KafkaConfig.Address = kafka.ListenAddrs()[0]
+	distributorCfg.KafkaConfig.Address = flagext.StringSliceCSV{kafka.ListenAddrs()[0]}
 	distributorCfg.KafkaConfig.Topic = topic
 	distributorCfg.KafkaConfig.WriteTimeout = time.Second
 
@@ -2122,7 +2234,7 @@ func TestCheckForRateLimits(t *testing.T) {
 			rateLimitBytes:  500,
 			burstLimitBytes: 500,
 			expectError:     "RATE_LIMITED: batch size (1100 bytes) exceeds ingestion limit (local: 500 bytes/s, global: 0 bytes/s, burst: 500 bytes) while adding 1100 bytes for user test-user. consider reducing batch size or increasing rate limit.",
-			errCode:         codes.ResourceExhausted,
+			errCode:         codes.InvalidArgument,
 		},
 		{
 			name:            "size over rate limit and burst limit",
@@ -2130,15 +2242,23 @@ func TestCheckForRateLimits(t *testing.T) {
 			rateLimitBytes:  500,
 			burstLimitBytes: 500,
 			expectError:     "RATE_LIMITED: batch size (1000 bytes) exceeds ingestion limit (local: 500 bytes/s, global: 0 bytes/s, burst: 500 bytes) while adding 1000 bytes for user test-user. consider reducing batch size or increasing rate limit.",
-			errCode:         codes.ResourceExhausted,
+			errCode:         codes.InvalidArgument,
+		},
+		{
+			name:            "size under rate limit but over burst limit",
+			tracesSize:      300,
+			rateLimitBytes:  500,
+			burstLimitBytes: 200,
+			expectError:     "RATE_LIMITED: batch size (300 bytes) exceeds ingestion limit (local: 500 bytes/s, global: 0 bytes/s, burst: 200 bytes) while adding 300 bytes for user test-user. consider reducing batch size or increasing rate limit.",
+			errCode:         codes.InvalidArgument,
 		},
 		{
 			name:            "size exactly at rate limit but over the burst limit",
 			tracesSize:      500,
 			rateLimitBytes:  500,
 			burstLimitBytes: 200,
-			expectError:     "RATE_LIMITED: ingestion rate limit (local: 500 bytes/s, global: 0 bytes/s, burst: 200 bytes) exceeded while adding 500 bytes for user test-user. consider increasing the limit or reducing ingestion rate.",
-			errCode:         codes.ResourceExhausted,
+			expectError:     "RATE_LIMITED: batch size (500 bytes) exceeds ingestion limit (local: 500 bytes/s, global: 0 bytes/s, burst: 200 bytes) while adding 500 bytes for user test-user. consider reducing batch size or increasing rate limit.",
+			errCode:         codes.InvalidArgument,
 		},
 	}
 
@@ -2645,4 +2765,35 @@ func TestPushTraces_CreationGracePeriod(t *testing.T) {
 			require.Equal(t, tc.wantDiscarded, discardedSpans(t, overrides.ReasonTooFarInFuture, tenant)-before)
 		})
 	}
+}
+
+// TestOversizedBatchIsNotRetryable reproduces issue #3831 without consuming any
+// tokens first: the bucket is full, so waiting cannot make this batch fit.
+func TestOversizedBatchIsNotRetryable(t *testing.T) {
+	d := prepare(t, overrides.Config{Defaults: overrides.Overrides{
+		Ingestion: overrides.IngestionOverrides{
+			RateStrategy:   overrides.LocalIngestionRateStrategy,
+			RateLimitBytes: 500,
+			BurstSizeBytes: 500,
+		},
+	}}, kitlog.NewNopLogger())
+
+	err := d.checkForRateLimits(501, 1, "issue-3831", "issue-3831")
+	require.Error(t, err)
+	t.Logf("501-byte batch, full 500-byte bucket: %v", err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err),
+		"a batch larger than the full bucket must be rejected permanently, not throttled")
+}
+
+func TestTemporaryIngestionRateLimitIsRetryable(t *testing.T) {
+	d := prepare(t, overrides.Config{Defaults: overrides.Overrides{
+		Ingestion: overrides.IngestionOverrides{
+			RateStrategy:   overrides.LocalIngestionRateStrategy,
+			RateLimitBytes: 1,
+			BurstSizeBytes: 500,
+		},
+	}}, kitlog.NewNopLogger())
+	require.NoError(t, d.checkForRateLimits(500, 1, "issue-3831", "issue-3831"))
+	err := d.checkForRateLimits(500, 1, "issue-3831", "issue-3831")
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 }

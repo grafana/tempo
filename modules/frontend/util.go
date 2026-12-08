@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
+	"github.com/grafana/tempo/v3/modules/frontend/querybudget"
 	"github.com/grafana/tempo/v3/pkg/validation"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"go.opentelemetry.io/otel/attribute"
@@ -34,6 +37,10 @@ func extractTenant(req *http.Request, logger log.Logger) (string, *http.Response
 
 func acceptAllBlocks(_ *backend.BlockMeta) bool { return true }
 
+func isRF1Block(m *backend.BlockMeta) bool {
+	return m.ReplicationFactor == backend.MetricsGeneratorReplicationFactor
+}
+
 // setQueryShapeSpanAttrs stamps the query-shape attributes on the given span.
 func setQueryShapeSpanAttrs(span trace.Span, qs pipeline.QueryShape) {
 	span.SetAttributes(
@@ -50,12 +57,20 @@ func setQueryShapeSpanAttrs(span trace.Span, qs pipeline.QueryShape) {
 
 // recordResult logs the response fields and mirrors them as span attributes.
 // Every entry in additionalMetrics is appended as a log key/value (keys sorted).
+// The estimated bytes of the jobs of the query are appended as estimated_bytes, if the context has a cell, and
+// query_budget if the query budget rejected the query or would have rejected it in dry run.
 // Pass nil when the response has no AdditionalMetrics.
 //
 //nolint:revive // logger first to match logWithShape's calling convention: recordResult(level.Info(logger), ctx, ...)
 func recordResult(logger log.Logger, ctx context.Context, additionalMetrics map[string]int64, fields ...any) {
 	for _, k := range slices.Sorted(maps.Keys(additionalMetrics)) {
 		fields = append(fields, k, additionalMetrics[k])
+	}
+	if estimatedBytes, ok := pipeline.EstimatedBytesFromContext(ctx); ok {
+		fields = append(fields, "estimated_bytes", estimatedBytes)
+	}
+	if d := pipeline.QueryBudgetDecisionFromContext(ctx); d.Outcome != querybudget.OutcomeAdmitted {
+		fields = append(fields, "query_budget", d.Outcome.String())
 	}
 	logWithShape(logger, ctx, fields...)
 	setSpanAttrsWithShape(ctx, fields...)
@@ -120,29 +135,62 @@ func spanAttr(key string, val any) (attribute.KeyValue, bool) {
 	}
 }
 
+type requestHeaderFieldsCtxKey struct{}
+
+func withRequestHeaderFields(ctx context.Context, fields []any) context.Context {
+	if len(fields) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, requestHeaderFieldsCtxKey{}, fields)
+}
+
+func requestHeaderFieldsFromContext(ctx context.Context) []any {
+	fields, _ := ctx.Value(requestHeaderFieldsCtxKey{}).([]any)
+	return fields
+}
+
 // logWithShape emits a per-query response log line with query-shape fields
-// appended when a shape is stamped on the context. The caller picks the level
+// appended when a shape is stamped on the context, followed by the request
+// header fields configured with log_query_request_headers. The caller picks the level
 // by wrapping the logger, e.g. logWithShape(level.Info(logger), ctx, ...).
 //
 //nolint:revive // logger comes first so callers can write logWithShape(level.Info(logger), ctx, ...).
 func logWithShape(logger log.Logger, ctx context.Context, fields ...any) {
-	qs, ok := pipeline.QueryShapeFromContext(ctx)
-	if !ok {
+	qs, hasShape := pipeline.QueryShapeFromContext(ctx)
+	headerFields := requestHeaderFieldsFromContext(ctx)
+	if !hasShape && len(headerFields) == 0 {
 		_ = logger.Log(fields...)
 		return
 	}
-	out := make([]any, 0, len(fields)+16)
+	out := make([]any, 0, len(fields)+16+len(headerFields))
 	out = append(out, fields...)
-	out = append(
-		out,
-		"query_type", qs.Type,
-		"query_weight", qs.Weight,
-		"query_sub_queries", qs.SubQueries,
-		"query_conditions", qs.Conditions,
-		"query_regex_conditions", qs.RegexConditions,
-		"query_has_or", qs.HasOr,
-		"query_needs_full_trace", qs.NeedsFullTrace,
-		"query_select_all", qs.SelectAll,
-	)
+	if hasShape {
+		out = append(
+			out,
+			"query_type", qs.Type,
+			"query_weight", qs.Weight,
+			"query_sub_queries", qs.SubQueries,
+			"query_conditions", qs.Conditions,
+			"query_regex_conditions", qs.RegexConditions,
+			"query_has_or", qs.HasOr,
+			"query_needs_full_trace", qs.NeedsFullTrace,
+			"query_select_all", qs.SelectAll,
+		)
+	}
+	out = append(out, headerFields...)
 	_ = logger.Log(out...)
+}
+
+// ceilSeconds rounds d up to whole seconds, or down where rounding up would overflow.
+func ceilSeconds(d time.Duration) time.Duration {
+	t := d.Truncate(time.Second)
+	if t < d && t <= math.MaxInt64-time.Second {
+		t += time.Second
+	}
+	return t
+}
+
+// unixNanoTime converts a request timestamp without wrapping past math.MaxInt64.
+func unixNanoTime(ns uint64) time.Time {
+	return time.Unix(int64(ns/uint64(time.Second)), int64(ns%uint64(time.Second)))
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/pkg/api"
@@ -48,6 +49,15 @@ func TestTagValueSearchRequestHashIncludesLimits(t *testing.T) {
 
 	require.NotEqual(t, base.hash(), withLimit.hash(), "hash must vary with MaxTagValues")
 	require.NotEqual(t, base.hash(), withStale.hash(), "hash must vary with StaleValueThreshold")
+}
+
+func TestTagsSearchRequestHashIncludesQuery(t *testing.T) {
+	newReq := func(q string) *tagsSearchRequest {
+		return &tagsSearchRequest{request: tempopb.SearchTagsRequest{Scope: "span", Query: q}}
+	}
+
+	require.NotEqual(t, newReq("{ span.foo = `a` }").hash(), newReq("{ span.foo = `b` }").hash(), "hash must vary with Query")
+	require.Equal(t, newReq("{ span.foo = `a` }").hash(), newReq("{span.foo=`a`}").hash(), "equivalent queries must share a hash")
 }
 
 type fakeReq struct {
@@ -89,7 +99,7 @@ func (r *fakeReq) buildSearchTagRequest(subR *http.Request) (*http.Request, erro
 }
 
 func (r *fakeReq) buildTagSearchBlockRequest(subR *http.Request, blockID string,
-	startPage int, pages int, _ *backend.BlockMeta,
+	startPage int, pages int, _ *backend.BlockMeta, _ string,
 ) (*http.Request, error) {
 	newReq := subR.Clone(subR.Context())
 	q := subR.URL.Query()
@@ -425,7 +435,7 @@ func TestTagsSearchSharderRoundTripBadRequest(t *testing.T) {
 		TargetBytesPerRequest: defaultTargetBytesPerRequest,
 		MostRecentShards:      defaultMostRecentShards,
 		MaxDuration:           5 * time.Minute,
-	}, parseTagsRequest, nil, log.NewNopLogger())
+	}, parseTagsRequest, nil, nil, log.NewNopLogger())
 	testRT := sharder.Wrap(next)
 
 	// no org id
@@ -460,11 +470,122 @@ func TestTagsSearchSharderRoundTripBadRequest(t *testing.T) {
 		TargetBytesPerRequest: defaultTargetBytesPerRequest,
 		MostRecentShards:      defaultMostRecentShards,
 		MaxDuration:           5 * time.Minute,
-	}, parseTagsRequest, nil, log.NewNopLogger())
+	}, parseTagsRequest, nil, nil, log.NewNopLogger())
 	testRT = sharder.Wrap(next)
 
 	req = httptest.NewRequest("GET", "/?start=1000&end=1500", nil)
 	req = req.WithContext(user.InjectOrgID(req.Context(), "blerg"))
 	resp, err = testRT.RoundTrip(pipeline.NewHTTPRequest(req))
 	testBadRequestFromResponses(t, resp, err, "range specified by start and end exceeds 1m0s. received start=1000 end=1500")
+}
+
+func TestTagsBackendRequestsForwardDedicatedColumns(t *testing.T) {
+	bm := backend.NewBlockMeta("test", uuid.New(), "vParquet5")
+	bm.StartTime = time.Unix(100, 0)
+	bm.EndTime = time.Unix(200, 0)
+	bm.Size_ = 1000
+	bm.TotalRecords = 1
+	bm.DedicatedColumns = backend.DefaultDedicatedColumns()
+
+	expected, err := bm.DedicatedColumns.ToTempopb()
+	require.NoError(t, err)
+
+	s := &searchTagSharder{
+		cfg:    SearchSharderConfig{},
+		reader: &mockReader{metas: []*backend.BlockMeta{bm}},
+	}
+
+	tests := []struct {
+		name    string
+		url     string
+		tagName string
+		parse   parseRequestFunction
+		// parseBlock is what the querier runs on the request it receives.
+		parseBlock func(*http.Request) ([]*tempopb.DedicatedColumn, error)
+	}{
+		{
+			name:  "tags v2",
+			url:   "/?start=100&end=200&scope=span",
+			parse: parseTagsRequest,
+			parseBlock: func(r *http.Request) ([]*tempopb.DedicatedColumn, error) {
+				req, err := api.ParseSearchTagsBlockRequest(r)
+				if err != nil {
+					return nil, err
+				}
+				return req.DedicatedColumns, nil
+			},
+		},
+		{
+			name:    "tag values v2",
+			url:     "/?start=100&end=200",
+			tagName: "span.http.request.method",
+			parse:   parseTagValuesRequestV2,
+			parseBlock: func(r *http.Request) ([]*tempopb.DedicatedColumn, error) {
+				req, err := api.ParseSearchTagValuesBlockRequestV2(mux.SetURLVars(r, map[string]string{api.MuxVarTagName: "span.http.request.method"}))
+				if err != nil {
+					return nil, err
+				}
+				return req.DedicatedColumns, nil
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", tc.url, nil)
+			if tc.tagName != "" {
+				r = mux.SetURLVars(r, map[string]string{api.MuxVarTagName: tc.tagName})
+			}
+			searchReq, err := tc.parse(r)
+			require.NoError(t, err)
+
+			reqCh := make(chan pipeline.Request)
+			s.backendRequests(context.TODO(), "test", pipeline.NewHTTPRequest(r), searchReq, reqCh, func(err error) {
+				require.NoError(t, err)
+			})
+
+			var n int
+			for pr := range reqCh {
+				n++
+				dc, err := tc.parseBlock(pr.HTTPRequest())
+				require.NoError(t, err)
+				require.Equal(t, expected, dc, "uri: %s", pr.HTTPRequest().RequestURI)
+			}
+			require.Positive(t, n)
+		})
+	}
+}
+
+func TestTagsRequestsCost(t *testing.T) {
+	s := &searchTagSharder{
+		cfg:       SearchSharderConfig{QueryBackendAfter: time.Minute},
+		estimator: newTestEstimator(),
+	}
+
+	t.Run("backend", func(t *testing.T) {
+		metas := []*backend.BlockMeta{
+			{Size_: 1000, TotalRecords: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000000")},
+		}
+
+		reqCh := make(chan pipeline.Request, 10)
+		r := httptest.NewRequest("GET", "/", nil)
+		s.buildBackendRequests(t.Context(), "test", pipeline.NewHTTPRequest(r), metas, 900, reqCh, func(error) {}, &fakeReq{})
+
+		var actual []jobcost.Cost
+		for req := range reqCh {
+			actual = append(actual, req.Cost())
+		}
+
+		require.Equal(t, []jobcost.Cost{
+			{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
+			{Kind: jobcost.KindBlock, Base: 100, Estimate: 1},
+		}, actual)
+	})
+
+	t.Run("ingester", func(t *testing.T) {
+		r := httptest.NewRequest("GET", "/", nil)
+		req, err := s.ingesterRequest("test", pipeline.NewHTTPRequest(r), &fakeReq{})
+		require.NoError(t, err)
+
+		require.Equal(t, jobcost.Cost{Kind: jobcost.KindLiveStore, Estimate: 1000}, req.Cost())
+	})
 }

@@ -62,7 +62,7 @@ func NewWriterClient(kafkaCfg KafkaConfig, maxInflightProduceRequests int, logge
 		// doesn't take longer than 1s to process them (if it takes longer, the client will buffer data and stop
 		// issuing new Produce requests until some previous ones complete).
 		kgo.DisableIdempotentWrite(),
-		kgo.ProducerLinger(50*time.Millisecond),
+		kgo.ProducerLinger(kafkaCfg.ProducerLinger),
 		kgo.MaxProduceRequestsInflightPerBroker(maxInflightProduceRequests),
 
 		// Unlimited number of Produce retries but a deadline on the max time a record can take to be delivered.
@@ -120,7 +120,7 @@ func commonKafkaClientOptions(cfg KafkaConfig, metrics *kprom.Metrics, logger lo
 
 	opts := []kgo.Opt{
 		kgo.ClientID(cfg.ClientID),
-		kgo.SeedBrokers(cfg.Address),
+		kgo.SeedBrokers([]string(cfg.Address)...),
 		kgo.DialTimeout(cfg.DialTimeout),
 
 		// A cluster metadata update is a request sent to a broker and getting back the map of partitions and
@@ -155,6 +155,8 @@ func commonKafkaClientOptions(cfg KafkaConfig, metrics *kprom.Metrics, logger lo
 			return 30 * time.Second
 		}),
 	}
+
+	opts = append(opts, apiVersionsMaxVersionOpts(cfg.APIVersionsMaxVersion)...)
 
 	// Enable rack-aware fetching (KIP-392) so consumers can fetch from the closest replica.
 	if cfg.ClientRack != "" {
@@ -234,11 +236,14 @@ func NewProducer(client *kgo.Client, maxBufferedBytes int64, reg prometheus.Regi
 		maxBufferedBytes: maxBufferedBytes,
 
 		// Metrics.
+		// The Kafka client (kprom) exports "buffered_produce_bytes", which is a gauge. A gauge is a snapshot taken
+		// at scrape time, but to alert on the peak we need higher accuracy, so we also track the distribution
+		// of this value, updated at a high frequency.
 		bufferedProduceBytes: promauto.With(reg).NewSummary(
 			prometheus.SummaryOpts{
 				Namespace:  "tempo",
 				Subsystem:  "distributor",
-				Name:       "buffered_produce_bytes",
+				Name:       "buffered_produce_bytes_distribution",
 				Help:       "The buffered produce records in bytes. Quantile buckets keep track of buffered records size over the last 60s.",
 				Objectives: map[float64]float64{0.5: 0.05, 0.99: 0.001, 1: 0.001},
 				MaxAge:     time.Minute,

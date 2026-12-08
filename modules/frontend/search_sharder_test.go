@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
 	"github.com/grafana/tempo/v3/modules/frontend/shardtracker"
 	"github.com/grafana/tempo/v3/modules/overrides"
@@ -263,7 +265,7 @@ func TestBuildBackendRequests(t *testing.T) {
 		iterFn := backendJobsFunc(tc.metas, tc.targetBytesPerRequest, defaultMostRecentShards, math.MaxUint32)
 
 		go func() {
-			buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, 0, iterFn, reqCh, cancelCause)
+			buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, 0, iterFn, nil, reqCh, cancelCause)
 		}()
 
 		actualURIs := []string{}
@@ -385,7 +387,7 @@ func TestBuildBackendRequestsShardNumbers(t *testing.T) {
 			iterFn := backendJobsFunc(tc.metas, tc.targetBytesPerRequest, defaultMostRecentShards, math.MaxUint32)
 
 			go func() {
-				buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, tc.firstShard, iterFn, reqCh, cancelCause)
+				buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, tc.firstShard, iterFn, nil, reqCh, cancelCause)
 			}()
 
 			actualShardNumbers := []int{}
@@ -860,7 +862,7 @@ func TestTotalJobsIncludesIngester(t *testing.T) {
 		TargetBytesPerRequest: defaultTargetBytesPerRequest,
 		MostRecentShards:      defaultMostRecentShards,
 		IngesterShards:        1,
-	}, nil, newJobsPerQueryHistogram(), log.NewNopLogger())
+	}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 	testRT := sharder.Wrap(next)
 
 	// query range straddles the QueryBackendAfter boundary so both backend and ingester are queried
@@ -907,7 +909,7 @@ func TestSearchSharderRoundTripBadRequest(t *testing.T) {
 		MostRecentShards:      defaultMostRecentShards,
 		MaxDuration:           5 * time.Minute,
 		MaxSpansPerSpanSet:    100,
-	}, nil, newJobsPerQueryHistogram(), log.NewNopLogger())
+	}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 	testRT := sharder.Wrap(next)
 
 	// no org id
@@ -947,7 +949,7 @@ func TestSearchSharderRoundTripBadRequest(t *testing.T) {
 		TargetBytesPerRequest: defaultTargetBytesPerRequest,
 		MostRecentShards:      defaultMostRecentShards,
 		MaxDuration:           5 * time.Minute,
-	}, nil, newJobsPerQueryHistogram(), log.NewNopLogger())
+	}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 	testRT = sharder.Wrap(next)
 
 	req = httptest.NewRequest("GET", "/?start=1000&end=1500", nil)
@@ -990,37 +992,6 @@ func TestAdjustLimit(t *testing.T) {
 	l, err = adjustLimit(25, 10, 20)
 	require.Equal(t, uint32(0), l)
 	require.EqualError(t, err, "limit 25 exceeds max limit 20")
-}
-
-func TestMaxDuration(t *testing.T) {
-	//
-	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.DefaultRegisterer)
-	require.NoError(t, err)
-	sharder := asyncSearchSharder{
-		cfg: SearchSharderConfig{
-			MaxDuration: 5 * time.Minute,
-		},
-		overrides: o,
-	}
-	actual := sharder.maxDuration("test")
-	assert.Equal(t, 5*time.Minute, actual)
-
-	o, err = overrides.NewOverrides(overrides.Config{
-		Defaults: overrides.Overrides{
-			Read: overrides.ReadOverrides{
-				MaxSearchDuration: model.Duration(10 * time.Minute),
-			},
-		},
-	}, nil, prometheus.DefaultRegisterer)
-	require.NoError(t, err)
-	sharder = asyncSearchSharder{
-		cfg: SearchSharderConfig{
-			MaxDuration: 5 * time.Minute,
-		},
-		overrides: o,
-	}
-	actual = sharder.maxDuration("test")
-	assert.Equal(t, 10*time.Minute, actual)
 }
 
 func newJobsPerQueryHistogram() *prometheus.HistogramVec {
@@ -1255,7 +1226,7 @@ func TestSearchSharderReturnsConsistentShards(t *testing.T) {
 				MostRecentShards:      mostRecentShards,
 				TargetBytesPerRequest: defaultTargetBytesPerRequest,
 				ConcurrentRequests:    5,
-			}, nil, newJobsPerQueryHistogram(), log.NewNopLogger())
+			}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 
 			// Create request with the test scenario time range
 			path := fmt.Sprintf("/?tags=service%%3Dapi&limit=100&start=%d&end=%d",
@@ -1274,11 +1245,13 @@ func TestSearchSharderReturnsConsistentShards(t *testing.T) {
 				})
 				require.NoError(t, err)
 
-				shardIdx := r.ResponseData()
-				return pipeline.NewHTTPToAsyncResponseWithRequestData(&http.Response{
-					Body:       io.NopCloser(strings.NewReader(resString)),
-					StatusCode: 200,
-				}, shardIdx), nil
+				return pipeline.NewAsyncResponse(shardResponse{
+					resp: &http.Response{
+						Body:       io.NopCloser(strings.NewReader(resString)),
+						StatusCode: 200,
+					},
+					shard: r.ResponseData(),
+				}), nil
 			})
 
 			testRT := sharder.Wrap(next)
@@ -1400,7 +1373,7 @@ func TestDefaultSpansPerSpanSet(t *testing.T) {
 				TargetBytesPerRequest:  defaultTargetBytesPerRequest,
 				DefaultSpansPerSpanSet: tc.configDefault,
 				MaxSpansPerSpanSet:     tc.maxSpansPerSpanSet,
-			}, nil, newJobsPerQueryHistogram(), log.NewNopLogger())
+			}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 			testRT := sharder.Wrap(next)
 
 			// Build request URL
@@ -1488,7 +1461,7 @@ func TestSkipASTTransformationsMerge(t *testing.T) {
 			sharder := newAsyncSearchSharder(&mockReader{}, o, SearchSharderConfig{
 				ConcurrentRequests:    defaultConcurrentRequests,
 				TargetBytesPerRequest: defaultTargetBytesPerRequest,
-			}, tc.globalSkip, newJobsPerQueryHistogram(), log.NewNopLogger())
+			}, tc.globalSkip, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
 			testRT := sharder.Wrap(next)
 
 			urlPath := "/"
@@ -1532,3 +1505,275 @@ func urisEqual(t *testing.T, expectedURIs, actualURIs []string) {
 		assert.Equal(t, e, a)
 	}
 }
+
+// nopNext stands in for the pipeline after the sharder, whose responses these tests ignore.
+var nopNext = pipeline.AsyncRoundTripperFunc[combiner.PipelineResponse](func(_ pipeline.Request) (pipeline.Responses[combiner.PipelineResponse], error) {
+	return nil, nil
+})
+
+func TestSearchSharderScannedBytesLimit(t *testing.T) {
+	metas := []*backend.BlockMeta{
+		{StartTime: time.Unix(3000, 0), EndTime: time.Unix(4000, 0), Size_: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000001")},
+		{StartTime: time.Unix(1000, 0), EndTime: time.Unix(2000, 0), Size_: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000002")},
+	}
+
+	tcs := []struct {
+		name            string
+		query           string
+		maxScannedBytes uint64
+		maxDuration     time.Duration
+		minDuration     time.Duration
+		overrides       overrides.ReadOverrides
+		wantErr         string
+		wantResult      string
+		wantLog         string
+		wantCalls       int
+	}{
+		{
+			name:        "limit off keeps the max_duration error and logs nothing",
+			query:       "/?start=1&end=8200",
+			maxDuration: time.Hour,
+			wantErr:     "range specified by start and end exceeds 1h0m0s. received start=1 end=8200",
+		},
+		{
+			name:            "over max_duration keeps its error and is logged",
+			query:           "/?start=1&end=8200",
+			maxScannedBytes: 150,
+			maxDuration:     time.Hour,
+			wantErr:         "range specified by start and end exceeds 1h0m0s. received start=1 end=8200",
+			wantResult:      queryRejectedMaxDuration,
+			wantCalls:       1,
+			wantLog: `level=info msg="scanned bytes limit" tenant=blerg op=search max_duration=3600 min_duration=0 max_scanned_bytes=150 requested_seconds=8199 estimated_scanned_bytes=200 estimated_range_seconds=0 result=rejected_max_duration
+`,
+		},
+		{
+			name:            "over max_scanned_bytes",
+			query:           "/?start=1&end=8200",
+			maxScannedBytes: 150,
+			maxDuration:     168 * time.Hour,
+			// min_duration applies above the 1h43m19s the bytes allow, so the config value must reach the decision.
+			minDuration: 2 * time.Hour,
+			wantErr:     "search query time range of 2h16m39s reads too much data, the allowed range for tenant blerg is 2h0m0s",
+			wantResult:  queryRejectedBytes,
+			wantCalls:   1,
+			wantLog: `level=info msg="scanned bytes limit" tenant=blerg op=search max_duration=604800 min_duration=7200 max_scanned_bytes=150 requested_seconds=8199 estimated_scanned_bytes=200 estimated_range_seconds=7200 result=rejected_scanned_bytes
+`,
+		},
+		{
+			name:            "allowed range is truncated to whole seconds in the error",
+			query:           "/?start=1&end=8200",
+			maxScannedBytes: 150,
+			maxDuration:     168 * time.Hour,
+			wantErr:         "search query time range of 2h16m39s reads too much data, the allowed range for tenant blerg is 1h43m19s",
+			wantResult:      queryRejectedBytes,
+			wantCalls:       1,
+			wantLog: `level=info msg="scanned bytes limit" tenant=blerg op=search max_duration=604800 min_duration=0 max_scanned_bytes=150 requested_seconds=8199 estimated_scanned_bytes=200 estimated_range_seconds=6199 result=rejected_scanned_bytes
+`,
+		},
+		{
+			name:            "spans per span set error comes before the range limits and is not logged",
+			query:           "/?start=1&end=8200&spss=200",
+			maxScannedBytes: 150,
+			maxDuration:     time.Hour,
+			wantErr:         "spans per span set exceeds 100. received 200",
+		},
+		{
+			// Each override must replace its config value, or the search fits the 10,000 byte limit.
+			name:            "overrides beat the config",
+			query:           "/?start=1&end=8200",
+			maxScannedBytes: 10_000,
+			maxDuration:     168 * time.Hour,
+			minDuration:     time.Hour,
+			overrides:       overrides.ReadOverrides{MaxSearchScannedBytes: 150, MinSearchDuration: model.Duration(2 * time.Hour)},
+			wantErr:         "search query time range of 2h16m39s reads too much data, the allowed range for tenant blerg is 2h0m0s",
+			wantResult:      queryRejectedBytes,
+			wantCalls:       1,
+			wantLog: `level=info msg="scanned bytes limit" tenant=blerg op=search max_duration=604800 min_duration=7200 max_scanned_bytes=150 requested_seconds=8199 estimated_scanned_bytes=200 estimated_range_seconds=7200 result=rejected_scanned_bytes
+`,
+		},
+		{
+			name:            "max_duration override beats the config",
+			query:           "/?start=1&end=8200",
+			maxScannedBytes: 150,
+			maxDuration:     168 * time.Hour,
+			overrides:       overrides.ReadOverrides{MaxSearchDuration: model.Duration(time.Hour)},
+			wantErr:         "range specified by start and end exceeds 1h0m0s. received start=1 end=8200",
+			wantResult:      queryRejectedMaxDuration,
+			wantCalls:       1,
+			wantLog: `level=info msg="scanned bytes limit" tenant=blerg op=search max_duration=3600 min_duration=0 max_scanned_bytes=150 requested_seconds=8199 estimated_scanned_bytes=200 estimated_range_seconds=0 result=rejected_max_duration
+`,
+		},
+		{
+			// The scanned bytes check and the backend scan each read the blocklist.
+			name:            "within max_scanned_bytes",
+			query:           "/?start=1&end=8200",
+			maxScannedBytes: 10_000,
+			maxDuration:     168 * time.Hour,
+			wantResult:      queryAllowed,
+			wantCalls:       2,
+			wantLog: `level=info msg="scanned bytes limit" tenant=blerg op=search max_duration=604800 min_duration=0 max_scanned_bytes=10000 requested_seconds=8199 estimated_scanned_bytes=200 estimated_range_seconds=0 result=allowed
+`,
+		},
+		{
+			// Without a start the search reads only the live-stores.
+			name:            "no start skips the check",
+			query:           "/?start=0&end=8200",
+			maxScannedBytes: 1,
+			maxDuration:     168 * time.Hour,
+		},
+		{
+			// Only the backend scan reads the blocklist.
+			name:            "within min_duration skips the check",
+			query:           "/?start=4600&end=8200",
+			maxScannedBytes: 1,
+			maxDuration:     168 * time.Hour,
+			minDuration:     time.Hour,
+			wantCalls:       1,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newTestOverrides(t, tc.overrides)
+			rdr := &countingMockReader{mockReader: mockReader{metas: metas}}
+			var buf bytes.Buffer
+			sharder := newAsyncSearchSharder(rdr, o, SearchSharderConfig{
+				ConcurrentRequests:    defaultConcurrentRequests,
+				TargetBytesPerRequest: defaultTargetBytesPerRequest,
+				MostRecentShards:      defaultMostRecentShards,
+				MaxSpansPerSpanSet:    100,
+				MaxDuration:           tc.maxDuration,
+				MinDuration:           tc.minDuration,
+				MaxScannedBytes:       tc.maxScannedBytes,
+			}, nil, newJobsPerQueryHistogram(), nil, log.NewLogfmtLogger(&buf))
+
+			req := httptest.NewRequest("GET", tc.query, nil)
+			// Unblocks the sharder's sender goroutine, since passing cases never read resp.
+			ctx, cancel := context.WithCancel(user.InjectOrgID(req.Context(), "blerg"))
+			t.Cleanup(cancel)
+			req = req.WithContext(ctx)
+			countBefore := queriesCount(searchOp, tc.wantResult, "true")
+			resp, err := sharder.Wrap(nopNext).RoundTrip(pipeline.NewHTTPRequest(req))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				testBadRequestFromResponses(t, resp, err, tc.wantErr)
+			}
+
+			require.Equal(t, tc.wantCalls, rdr.callCount())
+			require.Equal(t, tc.wantLog, buf.String())
+			if tc.wantResult != "" {
+				require.Equal(t, 1.0, queriesCount(searchOp, tc.wantResult, "true")-countBefore)
+			}
+		})
+	}
+}
+
+func TestSearchSharderCheckRangeSpan(t *testing.T) {
+	metas := []*backend.BlockMeta{
+		{StartTime: time.Unix(3000, 0), EndTime: time.Unix(4000, 0), Size_: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000001")},
+		{StartTime: time.Unix(1000, 0), EndTime: time.Unix(2000, 0), Size_: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000002")},
+	}
+	sharder := newAsyncSearchSharder(&mockReader{metas: metas}, newTestOverrides(t, overrides.ReadOverrides{}), SearchSharderConfig{
+		ConcurrentRequests:    defaultConcurrentRequests,
+		TargetBytesPerRequest: defaultTargetBytesPerRequest,
+		MostRecentShards:      defaultMostRecentShards,
+		MaxScannedBytes:       150,
+	}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
+	ctx, spans := recordCheckRangeSpans()
+	req := httptest.NewRequest("GET", "/?start=1&end=8200", nil).WithContext(user.InjectOrgID(ctx, "blerg"))
+
+	_, err := sharder.Wrap(nopNext).RoundTrip(pipeline.NewHTTPRequest(req))
+
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"blerg": queryRejectedBytes}, spans())
+}
+
+func TestSearchRangeLimiterCheckRange(t *testing.T) {
+	l := newSearchRangeLimiter(SearchSharderConfig{MaxScannedBytes: 250}, newTestOverrides(t, overrides.ReadOverrides{}), &mockReader{metas: hourlyMetricsBlocks(scannedBytesTestEnd)})
+
+	result, est := l.CheckRange("foo", l.TenantLimits("foo"), scannedBytesTestEnd.Add(-4*time.Hour), scannedBytesTestEnd)
+
+	require.Equal(t, queryRejectedBytes, result)
+	require.Equal(t, 2*time.Hour-time.Nanosecond, est.estimatedAllowedRange)
+}
+
+func TestSearchSharderScannedBytesLimitCutoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A half second past the boundary, so backendAfter's truncation to whole seconds shows in the allowed range.
+		time.Sleep(500 * time.Millisecond)
+		now := time.Now()
+		// One large block straddles backendAfter at now-30m. The 28m after it reach no backend block.
+		reader := &mockReader{metas: []*backend.BlockMeta{{
+			StartTime: now.Add(-40 * time.Minute),
+			EndTime:   now.Add(-time.Minute),
+			Size_:     1000,
+			BlockID:   backend.MustParse("00000000-0000-0000-0000-000000000001"),
+		}}}
+		sharder := newAsyncSearchSharder(reader, newTestOverrides(t, overrides.ReadOverrides{}), SearchSharderConfig{
+			ConcurrentRequests:    defaultConcurrentRequests,
+			TargetBytesPerRequest: defaultTargetBytesPerRequest,
+			MostRecentShards:      defaultMostRecentShards,
+			MaxDuration:           168 * time.Hour,
+			MaxScannedBytes:       500,
+			QueryBackendAfter:     30 * time.Minute,
+		}, nil, newJobsPerQueryHistogram(), nil, log.NewNopLogger())
+		req := httptest.NewRequest("GET", fmt.Sprintf("/?start=%d&end=%d", now.Add(-time.Hour).Unix(), now.Add(-2*time.Minute).Unix()), nil)
+		req = req.WithContext(user.InjectOrgID(req.Context(), "blerg"))
+		resp, err := sharder.Wrap(nopNext).RoundTrip(pipeline.NewHTTPRequest(req))
+		testBadRequestFromResponses(t, resp, err, "search query time range of 58m0s reads too much data, the allowed range for tenant blerg is 28m0s")
+	})
+}
+
+func TestBuildBackendRequestsCost(t *testing.T) {
+	// the last job of each block covers the rest of the block. the bytes per page differ between the blocks
+	metas := []*backend.BlockMeta{
+		{Size_: 1000, TotalRecords: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000000")},
+		{Size_: 2000, TotalRecords: 100, BlockID: backend.MustParse("00000000-0000-0000-0000-000000000001")},
+	}
+
+	req := httptest.NewRequest("GET", "/?k=test&v=test&start=10&end=20", nil)
+	searchReq, err := api.ParseSearchRequest(req)
+	require.NoError(t, err)
+
+	reqCh := make(chan pipeline.Request)
+	iterFn := backendJobsFunc(metas, 900, defaultMostRecentShards, math.MaxUint32)
+
+	go func() {
+		buildBackendRequests(t.Context(), "test", pipeline.NewHTTPRequest(req), searchReq, 0, iterFn, newTestEstimator(), reqCh, func(error) {})
+	}()
+
+	var actual []jobcost.Cost
+	for r := range reqCh {
+		actual = append(actual, r.Cost())
+	}
+
+	require.ElementsMatch(t, []jobcost.Cost{
+		{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
+		{Kind: jobcost.KindBlock, Base: 100, Estimate: 1},
+		{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
+		{Kind: jobcost.KindBlock, Base: 900, Estimate: 9},
+		{Kind: jobcost.KindBlock, Base: 200, Estimate: 2},
+	}, actual)
+}
+
+func TestBuildIngesterRequestCost(t *testing.T) {
+	req := httptest.NewRequest("GET", "/?q={}", nil)
+	searchReq, err := api.ParseSearchRequest(req)
+	require.NoError(t, err)
+
+	reqCh := make(chan pipeline.Request, 1)
+	require.NoError(t, buildIngesterRequest("test", pipeline.NewHTTPRequest(req), searchReq, newTestEstimator(), reqCh))
+
+	require.Equal(t, jobcost.Cost{Kind: jobcost.KindLiveStore, Estimate: 1000}, (<-reqCh).Cost())
+}
+
+// shardResponse is the response of a job that echoes the data of its request.
+type shardResponse struct {
+	resp  *http.Response
+	shard any
+}
+
+func (r shardResponse) HTTPResponse() *http.Response { return r.resp }
+func (r shardResponse) RequestData() any             { return r.shard }
+func (r shardResponse) IsMetadata() bool             { return false }

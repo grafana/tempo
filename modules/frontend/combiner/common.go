@@ -2,13 +2,17 @@ package combiner
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	tempo_io "github.com/grafana/tempo/v3/pkg/io"
@@ -19,8 +23,17 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/gogo/status"
 	"github.com/grafana/tempo/v3/pkg/api"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+var tracer = otel.Tracer("modules/frontend/combiner")
 
 type TResponse interface {
 	proto.Message
@@ -38,12 +51,13 @@ type genericCombiner[T TResponse] struct {
 
 	current T // todo: state mgmt is mixed between the combiner and the various implementations. put it in one spot.
 
-	new      func() T
-	combine  func(partial T, final T, resp PipelineResponse) error
-	metadata func(resp PipelineResponse, final T) error
-	finalize func(T) (T, error)
-	diff     func(T) (T, error)
-	quit     func(T) bool
+	new         func() T
+	combine     func(partial T, final T, resp PipelineResponse) error
+	metadata    func(resp PipelineResponse, final T) error
+	finalize    func(context.Context, T) (T, error)
+	diff        func(T) (T, error)
+	quit        func(T) bool
+	marshalJSON func(T) ([]byte, error)
 
 	// Segment one response into smaller ones, that fit within the given max size.
 	segment func(T, int) []T
@@ -51,6 +65,8 @@ type genericCombiner[T TResponse] struct {
 	// Used to determine the response code and when to stop
 	httpStatusCode int
 	httpRespBody   string
+	// the Retry-After header of the response that set an error status code
+	httpRetryAfter string
 	// Used to marshal the response when using an HTTP Combiner, it doesn't affect for a GRPC combiner.
 	httpMarshalingFormat api.MarshallingFormat
 }
@@ -59,6 +75,17 @@ type genericCombiner[T TResponse] struct {
 func initHTTPCombiner[T TResponse](c *genericCombiner[T], marshalingFormat api.MarshallingFormat) {
 	c.httpStatusCode = 200
 	c.httpMarshalingFormat = marshalingFormat
+	if c.marshalJSON == nil {
+		c.marshalJSON = defaultJSONMarshaler[T]
+	}
+}
+
+func defaultJSONMarshaler[T TResponse](response T) ([]byte, error) {
+	body, err := new(jsonpb.Marshaler).MarshalToString(response)
+	if err != nil {
+		return nil, err
+	}
+	return unsafeStringToBytes(body), nil
 }
 
 // AddResponse is used to add a http response to the combiner.
@@ -98,6 +125,7 @@ func (c *genericCombiner[T]) AddResponse(r PipelineResponse) error {
 			}
 			c.httpRespBody = string(bytesMsg)
 			c.httpStatusCode = res.StatusCode
+			c.httpRetryAfter = res.Header.Get(api.HeaderRetryAfter)
 			// don't return error. the error path is reserved for unexpected errors.
 			// http pipeline errors should be returned through the final response. (Complete/TypedComplete/TypedDiff)
 			return true, nil
@@ -156,7 +184,17 @@ func (c *genericCombiner[T]) AddTypedResponse(r T) error {
 // usable in grpc streaming/http response.
 // NOTE: returning error is reserved for unexpected errors, HTTP errors will be returned
 // in the response body. callers should check the http status code.
-func (c *genericCombiner[T]) HTTPFinal() (*http.Response, error) {
+func (c *genericCombiner[T]) HTTPFinal(ctx context.Context) (resp *http.Response, err error) {
+	ctx, span := tracer.Start(ctx, "combiner.HTTPFinal")
+	defer func() {
+		if err != nil {
+			span.SetStatus(otelcodes.Error, "response finalization failed")
+		} else if resp != nil && (resp.StatusCode == http.StatusOK || resp.Body == http.NoBody) {
+			span.SetAttributes(attribute.Int64("response_bytes", resp.ContentLength))
+		}
+		span.End()
+	}()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -165,7 +203,7 @@ func (c *genericCombiner[T]) HTTPFinal() (*http.Response, error) {
 		return httpErr, nil
 	}
 
-	final, err := c.finalize(c.current)
+	final, err := c.finalize(ctx, c.current)
 	if err != nil {
 		if errors.Is(err, ErrTraceHidden) {
 			c.httpStatusCode = http.StatusNotFound
@@ -178,7 +216,7 @@ func (c *genericCombiner[T]) HTTPFinal() (*http.Response, error) {
 		return nil, err
 	}
 
-	bodyBytes, contentType, err := c.internalMarshalAs(final)
+	bodyBytes, contentType, err := c.internalMarshalAs(ctx, final)
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling response body as %s: %w", c.httpMarshalingFormat, err)
 	}
@@ -193,7 +231,15 @@ func (c *genericCombiner[T]) HTTPFinal() (*http.Response, error) {
 	}, nil
 }
 
-func (c *genericCombiner[T]) GRPCFinal() (T, error) {
+func (c *genericCombiner[T]) GRPCFinal(ctx context.Context) (resp T, err error) {
+	ctx, span := tracer.Start(ctx, "combiner.GRPCFinal")
+	defer func() {
+		if err != nil {
+			span.SetStatus(otelcodes.Error, "response finalization failed")
+		}
+		span.End()
+	}()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -203,7 +249,7 @@ func (c *genericCombiner[T]) GRPCFinal() (T, error) {
 		return empty, grpcErr
 	}
 
-	final, err := c.finalize(c.current)
+	final, err := c.finalize(ctx, c.current)
 	if err != nil {
 		if errors.Is(err, ErrTraceHidden) {
 			return empty, status.Error(codes.NotFound, ErrTraceHidden.Error())
@@ -259,7 +305,7 @@ func (c *genericCombiner[T]) erroredResponse() (*http.Response, error) {
 	case http.StatusNotFound:
 		grpcErr = status.Error(codes.NotFound, c.httpRespBody)
 	case http.StatusTooManyRequests:
-		grpcErr = status.Error(codes.ResourceExhausted, c.httpRespBody)
+		grpcErr = resourceExhaustedError(c.httpRespBody, c.httpRetryAfter)
 	case http.StatusBadRequest:
 		grpcErr = status.Error(codes.InvalidArgument, c.httpRespBody)
 	case util.StatusClientClosedRequest:
@@ -275,10 +321,39 @@ func (c *genericCombiner[T]) erroredResponse() (*http.Response, error) {
 	httpResp := &http.Response{
 		StatusCode: c.httpStatusCode,
 		Status:     util.StatusText(c.httpStatusCode),
+		Header:     retryAfterHeader(c.httpRetryAfter),
 		Body:       io.NopCloser(strings.NewReader(c.httpRespBody)),
 	}
 
 	return httpResp, grpcErr
+}
+
+// retryAfterHeader returns the header of an error response, which only carries Retry-After if it is set.
+func retryAfterHeader(retryAfter string) http.Header {
+	h := http.Header{}
+	if retryAfter != "" {
+		h.Set(api.HeaderRetryAfter, retryAfter)
+	}
+	return h
+}
+
+// resourceExhaustedError returns the gRPC error of a 429 response. If retryAfter represents a number, it is
+// added as a RetryInfo detail, so gRPC clients know when to retry.
+func resourceExhaustedError(msg, retryAfter string) error {
+	secs, err := strconv.Atoi(retryAfter)
+	if err != nil || secs < 0 {
+		return status.Error(codes.ResourceExhausted, msg)
+	}
+
+	// capped at the longest time.Duration, so that huge values don't overflow
+	secs = min(secs, int(math.MaxInt64/time.Second))
+	st, err := grpcstatus.New(codes.ResourceExhausted, msg).WithDetails(&errdetails.RetryInfo{
+		RetryDelay: durationpb.New(time.Duration(secs) * time.Second),
+	})
+	if err != nil {
+		return status.Error(codes.ResourceExhausted, msg)
+	}
+	return st.Err()
 }
 
 func (c *genericCombiner[R]) StatusCode() int {
@@ -312,10 +387,31 @@ func (c *genericCombiner[R]) shouldQuit() bool {
 	return false
 }
 
-func (c *genericCombiner[T]) internalMarshalAs(final T) ([]byte, string, error) {
+func (c *genericCombiner[T]) internalMarshalAs(ctx context.Context, final T) ([]byte, string, error) {
 	var bodyBytes []byte
 	var contentType string
 	var err error
+
+	traceResponse, isTrace := any(final).(*tempopb.TraceByIDResponse)
+	if isTrace {
+		encoding := "json" // The LLM representation is also JSON encoded.
+		if c.httpMarshalingFormat == api.MarshallingFormatProtobuf {
+			encoding = "protobuf"
+		}
+		span := oteltrace.SpanFromContext(ctx)
+		span.SetAttributes(
+			attribute.String("format", encoding),
+			attribute.Int("span_count", countTraceSpans(traceResponse.Trace)),
+		)
+		span.AddEvent("trace.marshal.start")
+		defer func() {
+			if err != nil {
+				span.SetStatus(otelcodes.Error, "trace marshalling failed")
+			}
+			span.SetAttributes(attribute.Int("response_bytes", len(bodyBytes)))
+			span.AddEvent("trace.marshal.done")
+		}()
+	}
 
 	switch c.httpMarshalingFormat {
 	case api.MarshallingFormatProtobuf:
@@ -334,10 +430,8 @@ func (c *genericCombiner[T]) internalMarshalAs(final T) ([]byte, string, error) 
 	case api.MarshallingFormatJSON:
 		fallthrough
 	default:
-		var bodyString string
-		bodyString, err = new(jsonpb.Marshaler).MarshalToString(final)
 		contentType = string(api.MarshallingFormatJSON)
-		bodyBytes = unsafeStringToBytes(bodyString)
+		bodyBytes, err = c.marshalJSON(final)
 	}
 
 	return bodyBytes, contentType, err

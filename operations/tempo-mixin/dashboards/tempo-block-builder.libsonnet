@@ -137,9 +137,9 @@ dashboard_utils {
       .addRow(
         $.row('Partitions')
         .addPanel(
-          $.timeseriesPanel('Lag of records by partition') +
+          $.timeseriesPanel('Partition lag (records)') +
           $.panelDescription(
-            'Kafka lag by partition records',
+            'Partition lag (records)',
             'Overview of the lag by partition in records.',
           ) +
           $.queryPanel(
@@ -150,9 +150,9 @@ dashboard_utils {
           { fieldConfig+: { defaults+: { unit: 'short' } } },
         )
         .addPanel(
-          $.timeseriesPanel('Lag by partition (sec)') +
+          $.timeseriesPanel('Partition lag (seconds)') +
           $.panelDescription(
-            'Kafka lag by partition in seconds',
+            'Partition lag (seconds)',
             'Overview of the lag by partition in seconds.',
           ) +
           $.queryPanel(

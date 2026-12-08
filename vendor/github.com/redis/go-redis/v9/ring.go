@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9/auth"
 	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/hashtag"
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/internal/proto"
 )
@@ -48,6 +49,10 @@ type RingOptions struct {
 	// NewClient creates a shard client with provided options.
 	NewClient func(opt *Options) *Client
 
+	// himport is the ring-wide HIMPORT fieldset registry, set by NewRing and
+	// shared with every shard client (see himport.go, himport_cluster.go).
+	himport *himportRegistry
+
 	// ClientName will execute the `CLIENT SETNAME ClientName` command for each conn.
 	ClientName string
 
@@ -74,6 +79,8 @@ type RingOptions struct {
 	Protocol int
 	Username string
 	Password string
+	// AuthEmptyPassword: see Options.AuthEmptyPassword.
+	AuthEmptyPassword bool
 	// CredentialsProvider allows the username and password to be updated
 	// before reconnecting. It should return the current username and password.
 	CredentialsProvider func() (username string, password string)
@@ -120,14 +127,15 @@ type RingOptions struct {
 	// PoolFIFO uses FIFO mode for each node connection pool GET/PUT (default LIFO).
 	PoolFIFO bool
 
-	PoolSize              int
-	PoolTimeout           time.Duration
-	MinIdleConns          int
-	MaxIdleConns          int
-	MaxActiveConns        int
-	ConnMaxIdleTime       time.Duration
-	ConnMaxLifetime       time.Duration
-	ConnMaxLifetimeJitter time.Duration
+	PoolSize                    int
+	PoolTimeout                 time.Duration
+	MinIdleConns                int
+	MaxIdleConns                int
+	MaxActiveConns              int
+	ConnMaxIdleTime             time.Duration
+	ConnMaxLifetime             time.Duration
+	ConnMaxLifetimeJitter       time.Duration
+	ConnMaxLifetimeReapInterval time.Duration
 
 	// ReadBufferSize is the size of the bufio.Reader buffer for each connection.
 	// Larger buffers can improve performance for commands that return large responses.
@@ -142,6 +150,16 @@ type RingOptions struct {
 	//
 	// default: 32KiB (32768 bytes)
 	WriteBufferSize int
+
+	// PipelineReadBufferSize, PipelineWriteBufferSize, PipelinePoolSize and
+	// PipelineMinIdleConns configure the separate connection pool used for
+	// pipelining on each shard, with its own (typically larger) buffers. See the
+	// same-named fields on Options for details. Each shard client (a NewClient) creates this pool by
+	// default; set PipelinePoolSize < 0 to opt out (pipelines run on the main pool).
+	PipelineReadBufferSize  int
+	PipelineWriteBufferSize int
+	PipelinePoolSize        int
+	PipelineMinIdleConns    int
 
 	TLSConfig *tls.Config
 	Limiter   Limiter
@@ -163,6 +181,11 @@ type RingOptions struct {
 	// flag is a no-op. It is kept for backwards compatibility and will be removed
 	// in a future release.
 	UnstableResp3 bool
+
+	// OTelRecorder records this client's metrics instead of the global recorder
+	// installed by SetOTelRecorder. Every shard client and its pools are bound to it
+	// for their whole life. nil records to the global recorder.
+	OTelRecorder OTelRecorder
 }
 
 func (opt *RingOptions) init() {
@@ -184,23 +207,24 @@ func (opt *RingOptions) init() {
 		opt.NewConsistentHash = newRendezvous
 	}
 
-	switch opt.MaxRetries {
-	case -1:
+	// < 0, not == -1: the retry loop runs while attempt <= MaxRetries, so a
+	// value below -1 would skip the first attempt and report success.
+	if opt.MaxRetries < 0 {
 		opt.MaxRetries = 0
-	case 0:
+	} else if opt.MaxRetries == 0 {
 		opt.MaxRetries = 3
 	}
 	switch opt.MinRetryBackoff {
 	case -1:
 		opt.MinRetryBackoff = 0
 	case 0:
-		opt.MinRetryBackoff = 8 * time.Millisecond
+		opt.MinRetryBackoff = 10 * time.Millisecond
 	}
 	switch opt.MaxRetryBackoff {
 	case -1:
 		opt.MaxRetryBackoff = 0
 	case 0:
-		opt.MaxRetryBackoff = 512 * time.Millisecond
+		opt.MaxRetryBackoff = time.Second
 	}
 
 	if opt.ReadBufferSize == 0 {
@@ -213,13 +237,15 @@ func (opt *RingOptions) init() {
 
 func (opt *RingOptions) clientOptions() *Options {
 	return &Options{
-		ClientName: opt.ClientName,
-		Dialer:     opt.Dialer,
-		OnConnect:  opt.OnConnect,
+		ClientName:   opt.ClientName,
+		Dialer:       opt.Dialer,
+		OnConnect:    opt.OnConnect,
+		OTelRecorder: opt.OTelRecorder,
 
 		Protocol:                     opt.Protocol,
 		Username:                     opt.Username,
 		Password:                     opt.Password,
+		AuthEmptyPassword:            opt.AuthEmptyPassword,
 		CredentialsProvider:          opt.CredentialsProvider,
 		CredentialsProviderContext:   opt.CredentialsProviderContext,
 		StreamingCredentialsProvider: opt.StreamingCredentialsProvider,
@@ -235,17 +261,23 @@ func (opt *RingOptions) clientOptions() *Options {
 		WriteTimeout:          opt.WriteTimeout,
 		ContextTimeoutEnabled: opt.ContextTimeoutEnabled,
 
-		PoolFIFO:              opt.PoolFIFO,
-		PoolSize:              opt.PoolSize,
-		PoolTimeout:           opt.PoolTimeout,
-		MinIdleConns:          opt.MinIdleConns,
-		MaxIdleConns:          opt.MaxIdleConns,
-		MaxActiveConns:        opt.MaxActiveConns,
-		ConnMaxIdleTime:       opt.ConnMaxIdleTime,
-		ConnMaxLifetime:       opt.ConnMaxLifetime,
-		ConnMaxLifetimeJitter: opt.ConnMaxLifetimeJitter,
-		ReadBufferSize:        opt.ReadBufferSize,
-		WriteBufferSize:       opt.WriteBufferSize,
+		PoolFIFO:                    opt.PoolFIFO,
+		PoolSize:                    opt.PoolSize,
+		PoolTimeout:                 opt.PoolTimeout,
+		MinIdleConns:                opt.MinIdleConns,
+		MaxIdleConns:                opt.MaxIdleConns,
+		MaxActiveConns:              opt.MaxActiveConns,
+		ConnMaxIdleTime:             opt.ConnMaxIdleTime,
+		ConnMaxLifetime:             opt.ConnMaxLifetime,
+		ConnMaxLifetimeJitter:       opt.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval: opt.ConnMaxLifetimeReapInterval,
+		ReadBufferSize:              opt.ReadBufferSize,
+		WriteBufferSize:             opt.WriteBufferSize,
+
+		PipelineReadBufferSize:  opt.PipelineReadBufferSize,
+		PipelineWriteBufferSize: opt.PipelineWriteBufferSize,
+		PipelinePoolSize:        opt.PipelinePoolSize,
+		PipelineMinIdleConns:    opt.PipelineMinIdleConns,
 
 		TLSConfig: opt.TLSConfig,
 		Limiter:   opt.Limiter,
@@ -262,7 +294,7 @@ func (opt *RingOptions) clientOptions() *Options {
 
 type ringShard struct {
 	Client *Client
-	down   int32
+	down   atomic.Int32
 	addr   string
 }
 
@@ -270,10 +302,16 @@ func newRingShard(opt *RingOptions, addr string) *ringShard {
 	clopt := opt.clientOptions()
 	clopt.Addr = addr
 
-	return &ringShard{
+	shard := &ringShard{
 		Client: opt.NewClient(clopt),
 		addr:   addr,
 	}
+	// Share the ring-wide HIMPORT fieldset registry so any shard connection
+	// serving an HIMPORT SET can lazily replay the PREPARE.
+	if opt.himport != nil {
+		shard.Client.himport = opt.himport
+	}
+	return shard
 }
 
 func (shard *ringShard) String() string {
@@ -288,7 +326,7 @@ func (shard *ringShard) String() string {
 
 func (shard *ringShard) IsDown() bool {
 	const threshold = 3
-	return atomic.LoadInt32(&shard.down) >= threshold
+	return shard.down.Load() >= threshold
 }
 
 func (shard *ringShard) IsUp() bool {
@@ -299,7 +337,7 @@ func (shard *ringShard) IsUp() bool {
 func (shard *ringShard) Vote(up bool) bool {
 	if up {
 		changed := shard.IsDown()
-		atomic.StoreInt32(&shard.down, 0)
+		shard.down.Store(0)
 		return changed
 	}
 
@@ -307,7 +345,7 @@ func (shard *ringShard) Vote(up bool) bool {
 		return false
 	}
 
-	atomic.AddInt32(&shard.down, 1)
+	shard.down.Add(1)
 	return shard.IsDown()
 }
 
@@ -355,10 +393,10 @@ func (c *ringSharding) SetAddrs(addrs map[string]string) {
 	c.setAddrsMu.Lock()
 	defer c.setAddrsMu.Unlock()
 
-	cleanup := func(shards map[string]*ringShard) {
-		for addr, shard := range shards {
+	cleanup := func(shards []*ringShard) {
+		for _, shard := range shards {
 			if err := shard.Client.Close(); err != nil {
-				internal.Logger.Printf(context.Background(), "shard.Close %s failed: %s", addr, err)
+				internal.Logger.Printf(context.Background(), "shard.Close %s failed: %s", shard.addr, err)
 			}
 		}
 	}
@@ -369,9 +407,10 @@ func (c *ringSharding) SetAddrs(addrs map[string]string) {
 		return
 	}
 	existing := c.shards
+	onNewNode := c.onNewNode
 	c.mu.RUnlock()
 
-	shards, created, unused := c.newRingShards(addrs, existing)
+	shards, created, unused := c.newRingShards(addrs, existing, onNewNode)
 
 	c.mu.Lock()
 	if c.closed {
@@ -387,28 +426,29 @@ func (c *ringSharding) SetAddrs(addrs map[string]string) {
 }
 
 func (c *ringSharding) newRingShards(
-	addrs map[string]string, existing *ringShards,
-) (shards *ringShards, created, unused map[string]*ringShard) {
+	addrs map[string]string, existing *ringShards, onNewNode []func(rdb *Client),
+) (shards *ringShards, created, unused []*ringShard) {
 	shards = &ringShards{m: make(map[string]*ringShard, len(addrs))}
-	created = make(map[string]*ringShard) // indexed by addr
-	unused = make(map[string]*ringShard)  // indexed by addr
 
+	// Several shard names may share one address, so keep every existing
+	// shard per address instead of only the last one.
+	reusable := make(map[string][]*ringShard) // indexed by addr
 	if existing != nil {
 		for _, shard := range existing.list {
-			unused[shard.addr] = shard
+			reusable[shard.addr] = append(reusable[shard.addr], shard)
 		}
 	}
 
 	for name, addr := range addrs {
-		if shard, ok := unused[addr]; ok {
-			shards.m[name] = shard
-			delete(unused, addr)
+		if list := reusable[addr]; len(list) > 0 {
+			shards.m[name] = list[len(list)-1]
+			reusable[addr] = list[:len(list)-1]
 		} else {
 			shard := newRingShard(c.opt, addr)
 			shards.m[name] = shard
-			created[addr] = shard
+			created = append(created, shard)
 
-			for _, fn := range c.onNewNode {
+			for _, fn := range onNewNode {
 				fn(shard.Client)
 			}
 		}
@@ -416,6 +456,9 @@ func (c *ringSharding) newRingShards(
 
 	for _, shard := range shards.m {
 		shards.list = append(shards.list, shard)
+	}
+	for _, list := range reusable {
+		unused = append(unused, list...)
 	}
 
 	return
@@ -593,6 +636,7 @@ type Ring struct {
 	hooksMixin
 
 	opt               *RingOptions
+	rec               otel.Recorder // see clientRecorder; shard clients carry their own
 	sharding          *ringSharding
 	cmdsInfoCache     *cmdsInfoCache
 	heartbeatCancelFn context.CancelFunc
@@ -604,18 +648,30 @@ func NewRing(opt *RingOptions) *Ring {
 	if opt == nil {
 		panic("redis: NewRing nil options")
 	}
+	// Shallow-copy the options: the ring-wide HIMPORT registry is carried
+	// through them to shard construction, and reusing one caller-owned
+	// RingOptions across several rings must not make the rings share (or
+	// clobber each other's) registry.
+	customFactory := opt.NewClient != nil
+	optCopy := *opt
+	opt = &optCopy
 	opt.init()
+	// The registry must exist before the first shard is created; shards
+	// adopt it in newRingShard.
+	opt.himport = newHImportRegistry()
 
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 
 	ring := Ring{
 		opt:               opt,
+		rec:               scopedRecorder(opt.OTelRecorder),
 		sharding:          newRingSharding(opt),
 		heartbeatCancelFn: hbCancel,
 	}
 
 	ring.cmdsInfoCache = newCmdsInfoCache(ring.cmdsInfo)
 	ring.cmdable = ring.Process
+	ring.captureCacheIntent = customFactory
 
 	ring.initHooks(hooks{
 		process: ring.process,
@@ -657,13 +713,45 @@ func (c *Ring) PoolStats() *PoolStats {
 	// note: `c.List()` return a shadow copy of `[]*ringShard`.
 	shards := c.sharding.List()
 	var acc PoolStats
+	var pipe pool.Stats
+	havePipe := false
 	for _, shard := range shards {
 		s := shard.Client.connPool.Stats()
 		acc.Hits += s.Hits
 		acc.Misses += s.Misses
 		acc.Timeouts += s.Timeouts
+		acc.WaitCount += s.WaitCount
+		acc.Unusable += s.Unusable
+		acc.WaitDurationNs += s.WaitDurationNs
 		acc.TotalConns += s.TotalConns
 		acc.IdleConns += s.IdleConns
+		acc.StaleConns += s.StaleConns
+		acc.PendingRequests += s.PendingRequests
+
+		pub := shard.Client.pubSubPool.Stats()
+		acc.PubSubStats.Created += pub.Created
+		acc.PubSubStats.Untracked += pub.Untracked
+		acc.PubSubStats.Active += pub.Active
+
+		// Each shard now creates the dedicated pipeline pool by default; fold its
+		// stats into acc.PipelineStats so ring monitoring reflects it too.
+		if pp := shard.Client.getPipelinePool(); pp != nil {
+			ps := pp.Stats()
+			pipe.Hits += ps.Hits
+			pipe.Misses += ps.Misses
+			pipe.Timeouts += ps.Timeouts
+			pipe.WaitCount += ps.WaitCount
+			pipe.Unusable += ps.Unusable
+			pipe.WaitDurationNs += ps.WaitDurationNs
+			pipe.TotalConns += ps.TotalConns
+			pipe.IdleConns += ps.IdleConns
+			pipe.StaleConns += ps.StaleConns
+			pipe.PendingRequests += ps.PendingRequests
+			havePipe = true
+		}
+	}
+	if havePipe {
+		acc.PipelineStats = &pipe
 	}
 	return &acc
 }
@@ -673,45 +761,75 @@ func (c *Ring) Len() int {
 	return c.sharding.Len()
 }
 
+// failedPubSub returns a PubSub that surfaces err on every operation instead of
+// panicking at construction (issue #3761).
+func (c *Ring) failedPubSub(err error) *PubSub {
+	if err == nil {
+		err = fmt.Errorf("redis: pubsub failed")
+	}
+	internal.Logger.Printf(context.Background(), "redis: ring pubsub creation failed: %s", err)
+	pubsub := &PubSub{
+		opt:       c.opt.clientOptions(),
+		rec:       c.rec,
+		stickyErr: err,
+	}
+	pubsub.init()
+	return pubsub
+}
+
 // Subscribe subscribes the client to the specified channels.
+// If channels is empty or shard lookup fails (e.g. empty ring), it returns
+// a PubSub with a sticky error rather than panicking.
 func (c *Ring) Subscribe(ctx context.Context, channels ...string) *PubSub {
 	if len(channels) == 0 {
-		panic("at least one channel is required")
+		return c.failedPubSub(fmt.Errorf("redis: at least one channel is required"))
 	}
 
 	shard, err := c.sharding.GetByKey(channels[0])
 	if err != nil {
-		// TODO: return PubSub with sticky error
-		panic(err)
+		return c.failedPubSub(err)
 	}
 	return shard.Client.Subscribe(ctx, channels...)
 }
 
 // PSubscribe subscribes the client to the given patterns.
+// If channels is empty or shard lookup fails (e.g. empty ring), it returns
+// a PubSub with a sticky error rather than panicking.
 func (c *Ring) PSubscribe(ctx context.Context, channels ...string) *PubSub {
 	if len(channels) == 0 {
-		panic("at least one channel is required")
+		return c.failedPubSub(fmt.Errorf("redis: at least one channel is required"))
 	}
 
 	shard, err := c.sharding.GetByKey(channels[0])
 	if err != nil {
-		// TODO: return PubSub with sticky error
-		panic(err)
+		return c.failedPubSub(err)
 	}
 	return shard.Client.PSubscribe(ctx, channels...)
 }
 
 // SSubscribe Subscribes the client to the specified shard channels.
+// If channels is empty or shard lookup fails (e.g. empty ring), it returns
+// a PubSub with a sticky error rather than panicking.
 func (c *Ring) SSubscribe(ctx context.Context, channels ...string) *PubSub {
 	if len(channels) == 0 {
-		panic("at least one channel is required")
+		return c.failedPubSub(fmt.Errorf("redis: at least one channel is required"))
 	}
 	shard, err := c.sharding.GetByKey(channels[0])
 	if err != nil {
-		// TODO: return PubSub with sticky error
-		panic(err)
+		return c.failedPubSub(err)
 	}
 	return shard.Client.SSubscribe(ctx, channels...)
+}
+
+// Publish posts the message to the channel
+func (c *Ring) Publish(ctx context.Context, channel string, message interface{}) *IntCmd {
+	shard, err := c.sharding.GetByKey(channel)
+	if err != nil {
+		cmd := NewIntCmd(ctx, "publish", channel, message)
+		cmd.SetErr(err)
+		return cmd
+	}
+	return shard.Client.Publish(ctx, channel, message)
 }
 
 func (c *Ring) OnNewNode(fn func(rdb *Client)) {
@@ -779,6 +897,9 @@ func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
 	// the warm-cache branch in cmdFirstKeyPosWithInfo is reachable for Ring,
 	// mirroring how ClusterClient.cmdInfo works. For now pass nil
 	pos := cmdFirstKeyPosWithInfo(cmd, nil)
+	if pos < 0 {
+		return nil, fmt.Errorf("redis: cannot determine the routing key for command %s", cmd.Name())
+	}
 	if pos == 0 {
 		return c.sharding.Random()
 	}
@@ -788,6 +909,7 @@ func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
 
 func (c *Ring) process(ctx context.Context, cmd Cmder) error {
 	var lastErr error
+	var exhaustedAddrs map[string]error
 	for attempt := 0; attempt <= c.opt.MaxRetries; attempt++ {
 		if attempt > 0 {
 			if err := internal.Sleep(ctx, c.retryBackoff(attempt)); err != nil {
@@ -800,9 +922,23 @@ func (c *Ring) process(ctx context.Context, cmd Cmder) error {
 			return err
 		}
 
-		lastErr = shard.Client.Process(ctx, cmd)
+		if exhaustedErr, ok := exhaustedAddrs[shard.addr]; ok {
+			// A rebalance may select another shard on the next attempt.
+			// Do not re-dial this exhausted endpoint, but keep the retry
+			// budget available for a healthy shard.
+			lastErr = exhaustedErr
+			continue
+		}
+		attemptCtx, exhausted := shard.Client.captureFixedDialExhaustion(ctx)
+		lastErr = shard.Client.Process(attemptCtx, cmd)
 		if lastErr == nil || !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() {
 			return lastErr
+		}
+		if exhausted != nil && exhausted.Load() {
+			if exhaustedAddrs == nil {
+				exhaustedAddrs = make(map[string]error)
+			}
+			exhaustedAddrs[shard.addr] = lastErr
 		}
 	}
 	return lastErr
@@ -818,6 +954,34 @@ func (c *Ring) Pipeline() Pipeliner {
 	}
 	pipe.init()
 	return &pipe
+}
+
+// ErrRingAutoPipelineUnsupported is returned by Ring's AutoPipeline /
+// AsyncAutoPipeline (and their WithOptions forms); check for it with
+// errors.Is. Autopipelining is not implemented for Ring; use the per-shard
+// clients or a ClusterClient. Ring is part of the UniversalClient
+// interface, so these methods exist to satisfy it and fail explicitly rather
+// than being silently absent.
+var ErrRingAutoPipelineUnsupported = errors.New("redis: AutoPipeline is not supported by Ring")
+
+// AutoPipeline is not supported by Ring; it returns ErrRingAutoPipelineUnsupported.
+func (c *Ring) AutoPipeline() (*AutoPipeliner, error) {
+	return c.AutoPipelineWithOptions(nil)
+}
+
+// AutoPipelineWithOptions is not supported by Ring; it returns ErrRingAutoPipelineUnsupported.
+func (c *Ring) AutoPipelineWithOptions(config *AutoPipelineOptions) (*AutoPipeliner, error) {
+	return nil, ErrRingAutoPipelineUnsupported
+}
+
+// AsyncAutoPipeline is not supported by Ring; it returns ErrRingAutoPipelineUnsupported.
+func (c *Ring) AsyncAutoPipeline() (*AutoPipeliner, error) {
+	return c.AsyncAutoPipelineWithOptions(nil)
+}
+
+// AsyncAutoPipelineWithOptions is not supported by Ring; it returns ErrRingAutoPipelineUnsupported.
+func (c *Ring) AsyncAutoPipelineWithOptions(config *AutoPipelineOptions) (*AutoPipeliner, error) {
+	return nil, ErrRingAutoPipelineUnsupported
 }
 
 func (c *Ring) TxPipelined(ctx context.Context, fn func(Pipeliner) error) ([]Cmder, error) {
@@ -846,7 +1010,17 @@ func (c *Ring) generalProcessPipeline(
 	cmdsMap := make(map[string][]Cmder)
 
 	for _, cmd := range cmds {
-		hash := cmd.stringArg(cmdFirstKeyPosWithInfo(cmd, nil))
+		pos := cmdFirstKeyPosWithInfo(cmd, nil)
+		if pos < 0 {
+			err := fmt.Errorf("redis: cannot determine the routing key for command %s", cmd.Name())
+			cmd.SetErr(err)
+			if tx {
+				setCmdsErr(cmds, err)
+				return err
+			}
+			continue
+		}
+		hash := cmd.stringArg(pos)
 		if hash != "" {
 			hash = c.sharding.Hash(hash)
 		}

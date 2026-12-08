@@ -92,13 +92,21 @@ type Interface interface {
 	CompactionDisabled(userID string) bool
 	MaxSearchDuration(userID string) time.Duration
 	MaxMetricsDuration(userID string) time.Duration
+	MaxMetricsScannedBytes(userID string) uint64
+	MinMetricsDuration(userID string) time.Duration
+	MaxSearchScannedBytes(userID string) uint64
+	MinSearchDuration(userID string) time.Duration
 	DedicatedColumns(userID string) backend.DedicatedColumns
 	UnsafeQueryHints(userID string) bool
 	LeftPadTraceIDs(userID string) bool
 	MetricsSpanOnlyFetch(userID string) *bool
+	MetricsExtrapolate(userID string) *bool
 	SpanPruningAwareness(userID string) bool
 	EngineBytesTracking(userID string) *bool
 	SpanPruningEnabled(userID string) *bool
+	QueryBudgetMode(userID string) string
+	QueryBudgetRate(userID string) uint64
+	QueryBudgetBurst(userID string) uint64
 	CostAttributionMaxCardinality(userID string) uint64
 	CostAttributionDimensions(userID string) map[string]string
 

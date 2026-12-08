@@ -97,7 +97,7 @@ func NewWriter(w RawWriter) Writer {
 
 // Write implements backend.Writer
 func (w *writer) Write(ctx context.Context, name string, blockID uuid.UUID, tenantID string, buffer []byte, cacheInfo *CacheInfo) error {
-	return w.w.Write(ctx, name, KeyPathForBlock(blockID, tenantID), bytes.NewReader(buffer), int64(len(buffer)), cacheInfo)
+	return w.w.Write(withRole(ctx, cacheInfo), name, KeyPathForBlock(blockID, tenantID), bytes.NewReader(buffer), int64(len(buffer)), cacheInfo)
 }
 
 // Write implements backend.Writer
@@ -145,10 +145,28 @@ func (w *writer) WriteTenantIndex(ctx context.Context, tenantID string, meta []*
 			return err
 		}
 
+		err = w.w.Delete(ctx, TenantIndexNameV2, []string{tenantID}, nil)
+		if err != nil && !errors.Is(err, ErrDoesNotExist) {
+			return err
+		}
+
 		return nil
 	}
 
 	b := newTenantIndex(meta, compactedMeta, noCompact)
+
+	// Marshal and write the V2 object first so that, when readers prefer it, it is
+	// never older than the proto object they would otherwise fall back to. It is always
+	// written, so that enabling reads of it never serves a stale or missing file.
+	indexBytesV2, err := b.marshalV2Zstd()
+	if err != nil {
+		return err
+	}
+
+	err = w.w.Write(ctx, TenantIndexNameV2, KeyPath([]string{tenantID}), bytes.NewReader(indexBytesV2), int64(len(indexBytesV2)), nil)
+	if err != nil {
+		return err
+	}
 
 	// Marshal and write the proto object.
 	indexBytesPb, err := b.marshalPb()
@@ -186,19 +204,21 @@ func (w *writer) DeleteNoCompactFlag(ctx context.Context, blockID uuid.UUID, ten
 }
 
 type reader struct {
-	r RawReader
+	r    RawReader
+	opts options
 }
 
 // NewReader returns an object that implements Reader and bridges to a RawReader
-func NewReader(r RawReader) Reader {
+func NewReader(r RawReader, opts ...Option) Reader {
 	return &reader{
-		r: r,
+		r:    r,
+		opts: newOptions(opts),
 	}
 }
 
 // Read implements backend.Reader
 func (r *reader) Read(ctx context.Context, name string, blockID uuid.UUID, tenantID string, cacheInfo *CacheInfo) ([]byte, error) {
-	objReader, size, err := r.r.Read(ctx, name, KeyPathForBlock(blockID, tenantID), cacheInfo)
+	objReader, size, err := r.r.Read(withRole(ctx, cacheInfo), name, KeyPathForBlock(blockID, tenantID), cacheInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +233,32 @@ func (r *reader) StreamReader(ctx context.Context, name string, blockID uuid.UUI
 
 // ReadRange implements backend.Reader
 func (r *reader) ReadRange(ctx context.Context, name string, blockID uuid.UUID, tenantID string, offset uint64, buffer []byte, cacheInfo *CacheInfo) error {
-	return r.r.ReadRange(ctx, name, KeyPathForBlock(blockID, tenantID), offset, buffer, cacheInfo)
+	return r.r.ReadRange(withRole(ctx, cacheInfo), name, KeyPathForBlock(blockID, tenantID), offset, buffer, cacheInfo)
+}
+
+// withRole tags ctx with the cache role so backend request metrics can be split by it.
+func withRole(ctx context.Context, cacheInfo *CacheInfo) context.Context {
+	if cacheInfo == nil {
+		return ctx
+	}
+	return ContextWithRole(ctx, string(cacheInfo.Role))
+}
+
+const RoleNone = "none"
+
+type roleKey struct{}
+
+// ContextWithRole tags backend requests made with ctx with role, e.g. the cache role of the object.
+func ContextWithRole(ctx context.Context, role string) context.Context {
+	return context.WithValue(ctx, roleKey{}, role)
+}
+
+// RoleFromContext returns the role set by ContextWithRole, or RoleNone.
+func RoleFromContext(ctx context.Context) string {
+	if role, ok := ctx.Value(roleKey{}).(string); ok && role != "" {
+		return role
+	}
+	return RoleNone
 }
 
 // Tenants implements backend.Reader
@@ -262,6 +307,17 @@ func (r *reader) BlockMeta(ctx context.Context, blockID uuid.UUID, tenantID stri
 func (r *reader) TenantIndex(ctx context.Context, tenantID string) (*TenantIndex, error) {
 	ctx, span := tracer.Start(ctx, "reader.TenantIndex")
 	defer span.End()
+
+	if r.opts.tenantIndexV2 {
+		out, err := r.tenantIndexV2(ctx, tenantID)
+		if err == nil {
+			return out, nil
+		}
+		if !errors.Is(err, ErrDoesNotExist) {
+			return nil, err
+		}
+		span.AddEvent(EventProtoFallback)
+	}
 
 	outPb, err := r.tenantIndexProto(ctx, tenantID)
 	if err == nil {

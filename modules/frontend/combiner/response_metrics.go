@@ -1,6 +1,7 @@
 package combiner
 
 import (
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 )
 
@@ -8,7 +9,18 @@ import (
 type Option func(*options)
 
 type options struct {
-	reportInspectedBytes func(uint64)
+	reportInspectedBytes     func(uint64)
+	observeJobInspectedBytes func(tenant string, inspectedBytes uint64, cost jobcost.Cost)
+}
+
+// responseWithCost is implemented by the responses that carry the estimated cost of their job.
+type responseWithCost interface {
+	Cost() jobcost.Cost
+}
+
+// responseWithTenant is implemented by the responses that carry the tenant of their job.
+type responseWithTenant interface {
+	Tenant() string
 }
 
 // WithInspectedBytesReporter reports the bytes inspected by each non-cached job response as soon as it is
@@ -17,18 +29,51 @@ func WithInspectedBytesReporter(fn func(uint64)) Option {
 	return func(o *options) { o.reportInspectedBytes = fn }
 }
 
-func reporterFrom(opts []Option) func(uint64) {
+// WithJobInspectedBytesObserver observes the bytes inspected by every non-cached job response that has metrics,
+// including responses of jobs that inspected nothing, together with the tenant and the estimated cost of the job.
+// The tenant is empty and the cost zero if the response does not carry them. Responses that only summarize the
+// jobs of a query are not observed.
+func WithJobInspectedBytesObserver(fn func(tenant string, inspectedBytes uint64, cost jobcost.Cost)) Option {
+	return func(o *options) { o.observeJobInspectedBytes = fn }
+}
+
+// WithOptions combines options into a single one.
+func WithOptions(opts ...Option) Option {
+	return func(o *options) {
+		for _, opt := range opts {
+			opt(o)
+		}
+	}
+}
+
+func optionsFrom(opts []Option) options {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
 	}
-	return o.reportInspectedBytes
+	return o
 }
 
-func report(fn func(uint64), bytes uint64) {
-	if fn != nil && bytes > 0 {
-		fn(bytes)
+func (o options) report(bytes uint64) {
+	if o.reportInspectedBytes != nil && bytes > 0 {
+		o.reportInspectedBytes(bytes)
 	}
+}
+
+func (o options) observeJob(resp PipelineResponse, bytes uint64) {
+	if o.observeJobInspectedBytes == nil {
+		return
+	}
+
+	var cost jobcost.Cost
+	if c, ok := resp.(responseWithCost); ok {
+		cost = c.Cost()
+	}
+	var tenant string
+	if t, ok := resp.(responseWithTenant); ok {
+		tenant = t.Tenant()
+	}
+	o.observeJobInspectedBytes(tenant, bytes, cost)
 }
 
 // These structs combine response metrics in a single place
@@ -53,14 +98,14 @@ func mergeAdditionalMetrics(dst, src map[string]int64, cacheableOnly bool) map[s
 }
 
 type SearchMetricsCombiner struct {
-	reportInspectedBytes func(uint64)
-	Metrics              *tempopb.SearchMetrics
+	opts    options
+	Metrics *tempopb.SearchMetrics
 }
 
 func NewSearchMetricsCombiner(opts ...Option) *SearchMetricsCombiner {
 	return &SearchMetricsCombiner{
-		reportInspectedBytes: reporterFrom(opts),
-		Metrics:              &tempopb.SearchMetrics{},
+		opts:    optionsFrom(opts),
+		Metrics: &tempopb.SearchMetrics{},
 	}
 }
 
@@ -71,7 +116,8 @@ func (mc *SearchMetricsCombiner) Combine(newMetrics *tempopb.SearchMetrics, resp
 		if !cacheHit {
 			mc.Metrics.InspectedTraces += newMetrics.InspectedTraces
 			mc.Metrics.InspectedBytes += newMetrics.InspectedBytes
-			report(mc.reportInspectedBytes, newMetrics.InspectedBytes)
+			mc.opts.report(newMetrics.InspectedBytes)
+			mc.opts.observeJob(resp, newMetrics.InspectedBytes)
 			mc.Metrics.BackendReads += newMetrics.BackendReads
 			mc.Metrics.BackendBytes += newMetrics.BackendBytes
 		}
@@ -92,14 +138,14 @@ func (mc *SearchMetricsCombiner) CombineMetadata(newMetrics *tempopb.SearchMetri
 }
 
 type TraceByIDMetricsCombiner struct {
-	reportInspectedBytes func(uint64)
-	Metrics              *tempopb.TraceByIDMetrics
+	opts    options
+	Metrics *tempopb.TraceByIDMetrics
 }
 
 func NewTraceByIDMetricsCombiner(opts ...Option) *TraceByIDMetricsCombiner {
 	return &TraceByIDMetricsCombiner{
-		reportInspectedBytes: reporterFrom(opts),
-		Metrics:              &tempopb.TraceByIDMetrics{},
+		opts:    optionsFrom(opts),
+		Metrics: &tempopb.TraceByIDMetrics{},
 	}
 }
 
@@ -110,7 +156,8 @@ func (mc *TraceByIDMetricsCombiner) Combine(newMetrics *tempopb.TraceByIDMetrics
 	cacheHit := IsCacheHit(resp.HTTPResponse())
 	if !cacheHit {
 		mc.Metrics.InspectedBytes += newMetrics.InspectedBytes
-		report(mc.reportInspectedBytes, newMetrics.InspectedBytes)
+		mc.opts.report(newMetrics.InspectedBytes)
+		mc.opts.observeJob(resp, newMetrics.InspectedBytes)
 		mc.Metrics.BackendReads += newMetrics.BackendReads
 		mc.Metrics.BackendBytes += newMetrics.BackendBytes
 	}
@@ -118,14 +165,14 @@ func (mc *TraceByIDMetricsCombiner) Combine(newMetrics *tempopb.TraceByIDMetrics
 }
 
 type MetadataMetricsCombiner struct {
-	reportInspectedBytes func(uint64)
-	Metrics              *tempopb.MetadataMetrics
+	opts    options
+	Metrics *tempopb.MetadataMetrics
 }
 
 func NewMetadataMetricsCombiner(opts ...Option) *MetadataMetricsCombiner {
 	return &MetadataMetricsCombiner{
-		reportInspectedBytes: reporterFrom(opts),
-		Metrics:              &tempopb.MetadataMetrics{},
+		opts:    optionsFrom(opts),
+		Metrics: &tempopb.MetadataMetrics{},
 	}
 }
 
@@ -136,7 +183,8 @@ func (mc *MetadataMetricsCombiner) Combine(newMetrics *tempopb.MetadataMetrics, 
 	cacheHit := IsCacheHit(resp.HTTPResponse())
 	if !cacheHit {
 		mc.Metrics.InspectedBytes += newMetrics.InspectedBytes
-		report(mc.reportInspectedBytes, newMetrics.InspectedBytes)
+		mc.opts.report(newMetrics.InspectedBytes)
+		mc.opts.observeJob(resp, newMetrics.InspectedBytes)
 		mc.Metrics.BackendReads += newMetrics.BackendReads
 		mc.Metrics.BackendBytes += newMetrics.BackendBytes
 	}
@@ -144,14 +192,14 @@ func (mc *MetadataMetricsCombiner) Combine(newMetrics *tempopb.MetadataMetrics, 
 }
 
 type QueryRangeMetricsCombiner struct {
-	reportInspectedBytes func(uint64)
-	Metrics              *tempopb.SearchMetrics
+	opts    options
+	Metrics *tempopb.SearchMetrics
 }
 
 func NewQueryRangeMetricsCombiner(opts ...Option) *QueryRangeMetricsCombiner {
 	return &QueryRangeMetricsCombiner{
-		reportInspectedBytes: reporterFrom(opts),
-		Metrics:              &tempopb.SearchMetrics{},
+		opts:    optionsFrom(opts),
+		Metrics: &tempopb.SearchMetrics{},
 	}
 }
 
@@ -170,7 +218,10 @@ func (mc *QueryRangeMetricsCombiner) Combine(newMetrics *tempopb.SearchMetrics, 
 			mc.Metrics.TotalBlocks += newMetrics.TotalBlocks
 			mc.Metrics.TotalBlockBytes += newMetrics.TotalBlockBytes
 			mc.Metrics.InspectedBytes += newMetrics.InspectedBytes
-			report(mc.reportInspectedBytes, newMetrics.InspectedBytes)
+			mc.opts.report(newMetrics.InspectedBytes)
+			if !resp.IsMetadata() { // otherwise the response only summarizes the jobs
+				mc.opts.observeJob(resp, newMetrics.InspectedBytes)
+			}
 			mc.Metrics.InspectedTraces += newMetrics.InspectedTraces
 			mc.Metrics.InspectedSpans += newMetrics.InspectedSpans
 			mc.Metrics.BackendReads += newMetrics.BackendReads

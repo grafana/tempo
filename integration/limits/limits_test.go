@@ -8,20 +8,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/e2e"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/grafana/tempo/v3/integration/util"
 	"github.com/grafana/tempo/v3/pkg/model/trace"
@@ -35,6 +39,8 @@ const (
 	configQueryRate           = "config-query-rate.yaml"
 	configIngest              = "config-ingest.yaml"
 	configTenantMetadata      = "config-tenant-metadata.yaml"
+	configQueryScannedBytes   = "config-query-scanned-bytes.yaml"
+	configQueryBudget         = "config-query-budget.yaml"
 )
 
 func TestIngestionLimits(t *testing.T) {
@@ -58,17 +64,11 @@ func TestIngestionLimits(t *testing.T) {
 		batch = util.MakeThriftBatchWithSpanCount(10)
 		err := h.WriteJaegerBatch(batch, "")
 
-		// this error must have a retryinfo as expected in otel collector code: https://github.com/open-telemetry/opentelemetry-collector/blob/d7b49df5d9e922df6ce56ad4b64ee1c79f9dbdbe/exporter/otlpexporter/otlp.go#L172
-		st, ok := status.FromError(err)
-		require.True(t, ok)
-		foundRetryInfo := false
-		for _, detail := range st.Details() {
-			if _, ok := detail.(*errdetails.RetryInfo); ok {
-				foundRetryInfo = true
-				break
-			}
-		}
-		require.True(t, foundRetryInfo)
+		// The batch exceeds the burst capacity, so retrying cannot make it fit.
+		require.Error(t, err)
+		st := status.Convert(err)
+		require.Equal(t, codes.InvalidArgument, st.Code())
+		require.Empty(t, st.Details(), "oversized batches must not advertise retries")
 
 		// test limit metrics
 		liveStore := h.Services[util.ServiceLiveStoreZoneA]
@@ -125,19 +125,13 @@ func TestIngestionLimitsTenantMetadata(t *testing.T) {
 			},
 		}))
 
-		// pushes with the metadata key are rate limited
+		// pushes with the metadata key are rejected by that key's burst, which no batch fits
 		err := h.WriteJaegerBatch(util.MakeThriftBatchWithSpanCount(10), metadataKey)
-		st, ok := status.FromError(err)
-		require.True(t, ok)
-		require.Equal(t, codes.ResourceExhausted, st.Code())
-		foundRetryInfo := false
-		for _, detail := range st.Details() {
-			if _, ok := detail.(*errdetails.RetryInfo); ok {
-				foundRetryInfo = true
-				break
-			}
-		}
-		require.True(t, foundRetryInfo)
+		require.Error(t, err)
+		st := status.Convert(err)
+		require.Equal(t, codes.InvalidArgument, st.Code())
+		require.Contains(t, st.Message(), "for user "+tenant+" (limits key "+metadataKey+")")
+		require.Empty(t, st.Details(), "oversized batches must not advertise retries")
 
 		// pushes with the tenant alone draw from the tenant's own bucket
 		require.NoError(t, h.WriteJaegerBatch(util.MakeThriftBatchWithSpanCount(10), tenant))
@@ -156,7 +150,7 @@ func TestIngestionLimitsTenantMetadata(t *testing.T) {
 
 		// malformed metadata is rejected
 		err = h.WriteJaegerBatch(util.MakeThriftBatchWithSpanCount(1), tenant+":garbage")
-		st, ok = status.FromError(err)
+		st, ok := status.FromError(err)
 		require.True(t, ok)
 		require.Equal(t, codes.InvalidArgument, st.Code())
 	})
@@ -179,7 +173,7 @@ func TestOTLPLimits(t *testing.T) {
 
 		grpcErr := grpcClient.UploadTraces(context.Background(), protoSpans)
 		assert.Error(t, grpcErr)
-		require.Equal(t, codes.ResourceExhausted, status.Code(grpcErr))
+		require.Equal(t, codes.InvalidArgument, status.Code(grpcErr))
 
 		// HTTP
 		httpClient := otlptracehttp.NewClient(
@@ -191,7 +185,8 @@ func TestOTLPLimits(t *testing.T) {
 
 		httpErr := httpClient.UploadTraces(context.Background(), protoSpans)
 		assert.Error(t, httpErr)
-		require.Contains(t, httpErr.Error(), "retry-able request failure")
+		require.Contains(t, httpErr.Error(), "400 Bad Request")
+		require.NotContains(t, httpErr.Error(), "retry-able request failure")
 	})
 }
 
@@ -208,7 +203,7 @@ func TestOTLPLimitsVanillaClient(t *testing.T) {
 			payload func() []byte
 			headers map[string]string
 		}{
-			// TODO There is an issue when sending the payload in json format. The server returns a 200 instead of a 429.
+			// TODO There is an issue when sending the payload in json format. The server returns a 200 instead of a 400.
 			// {
 			// 	"JSON format",
 			// 	func() []byte {
@@ -249,7 +244,7 @@ func TestOTLPLimitsVanillaClient(t *testing.T) {
 				require.NoError(t, err)
 				fmt.Println(string(bodyBytes))
 
-				assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+				assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 			})
 		}
 	})
@@ -397,5 +392,185 @@ func TestQueryRateLimits(t *testing.T) {
 		}
 		require.ErrorContains(t, err, "job queue full")
 		require.ErrorContains(t, err, "code = ResourceExhausted")
+	})
+}
+
+func TestQueryBudgetLimits(t *testing.T) {
+	util.RunIntegrationTests(t, util.TestHarnessConfig{
+		ConfigOverlay: configQueryBudget,
+	}, func(h *util.TempoHarness) {
+		h.WaitTracesWritable(t)
+		// the first search must succeed, it can't be retried because it puts the tenant in debt
+		require.NoError(t, h.WriteTraceInfo(tempoUtil.NewTraceInfo(time.Now(), ""), ""))
+		h.WaitTracesQueryable(t, 1)
+
+		start := time.Now().Add(-1 * time.Hour).Unix()
+		end := time.Now().Add(1 * time.Hour).Unix()
+
+		// the first search is admitted and puts the tenant in debt
+		_, err := h.APIClientHTTP("").SearchTraceQLWithRange("{}", start, end)
+		require.NoError(t, err)
+
+		// 429 HTTP Search with Retry-After
+		resp, err := http.Get(fmt.Sprintf("%s/api/search?q=%s&start=%d&end=%d", h.BaseURL(), url.QueryEscape("{}"), start, end))
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+		require.Contains(t, string(body), "query budget used up")
+		retryAfter, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+		require.NoError(t, err)
+		require.Greater(t, retryAfter, 0)
+		require.LessOrEqual(t, retryAfter, 100)
+
+		// 429 GRPC Search with RetryInfo
+		grpcClient, ctx, err := h.APIClientGRPC("")
+		require.NoError(t, err)
+		stream, err := grpcClient.Search(ctx, &tempopb.SearchRequest{
+			Query: "{}",
+			Start: uint32(start),
+			End:   uint32(end),
+		})
+		require.NoError(t, err)
+		for {
+			_, err = stream.Recv()
+			if err != nil {
+				break
+			}
+		}
+		st, ok := status.FromError(err)
+		require.True(t, ok, "unexpected error: %v", err)
+		require.Equal(t, codes.ResourceExhausted, st.Code())
+		require.Contains(t, st.Message(), "query budget used up")
+		var retryDelays []time.Duration
+		for _, d := range st.Details() {
+			if ri, ok := d.(*errdetails.RetryInfo); ok {
+				retryDelays = append(retryDelays, ri.GetRetryDelay().AsDuration())
+			}
+		}
+		require.Len(t, retryDelays, 1)
+		require.Greater(t, retryDelays[0], time.Duration(0))
+		require.LessOrEqual(t, retryDelays[0], 100*time.Second)
+
+		queryFrontend := h.Services[util.ServiceQueryFrontend]
+		require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+			e2e.Equals(2),
+			[]string{"tempo_query_frontend_query_budget_rejected_queries_total"},
+			e2e.WithLabelMatchers(
+				labels.MustNewMatcher(labels.MatchEqual, "op", "search"),
+				labels.MustNewMatcher(labels.MatchEqual, "mode", "enabled"),
+			),
+			e2e.WaitMissingMetrics,
+		))
+		require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+			e2e.Greater(0),
+			[]string{"tempo_query_frontend_query_budget_charged_total"},
+			e2e.WithLabelMatchers(labels.MustNewMatcher(labels.MatchEqual, "op", "search")),
+			e2e.WaitMissingMetrics,
+		))
+		require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+			e2e.Less(0),
+			[]string{"tempo_query_frontend_query_budget_balance"},
+			e2e.WaitMissingMetrics,
+		))
+	})
+}
+
+func TestQueryScannedBytesLimits(t *testing.T) {
+	util.RunIntegrationTests(t, util.TestHarnessConfig{
+		ConfigOverlay: configQueryScannedBytes,
+		// The block-builder writes the backend blocks max_scanned_bytes counts.
+		Components: util.ComponentsBackendQuerying,
+	}, func(h *util.TempoHarness) {
+		h.WaitTracesWritable(t)
+
+		require.NoError(t, h.WriteTraceInfo(tempoUtil.NewTraceInfo(time.Now(), ""), ""))
+		h.WaitTracesWrittenToBackend(t, 1)
+
+		apiClient := h.APIClientHTTP("")
+		end := time.Now().Unix()
+		ago := func(d time.Duration) int64 { return end - int64(d/time.Second) }
+
+		// A max_scanned_bytes of 1 makes every backend block overflow, so the 10m min_duration sets the allowed range.
+		_, err := apiClient.MetricsQueryRange("{} | rate()", ago(time.Hour), end, "60s", 0)
+		require.ErrorContains(t, err, "failed with response: 400")
+		require.ErrorContains(t, err, "metrics query time range of 1h0m0s reads too much data, the allowed range for tenant single-tenant is 10m0s")
+
+		_, err = apiClient.SearchTraceQLWithRange("{}", ago(time.Hour), end)
+		require.ErrorContains(t, err, "failed with response: 400")
+		require.ErrorContains(t, err, "search query time range of 1h0m0s reads too much data, the allowed range for tenant single-tenant is 10m0s")
+
+		// A query at min_duration passes.
+		_, err = apiClient.MetricsQueryRange("{} | rate()", ago(10*time.Minute), end, "60s", 0)
+		require.NoError(t, err)
+		_, err = apiClient.SearchTraceQLWithRange("{}", ago(10*time.Minute), end)
+		require.NoError(t, err)
+
+		// A query over max_duration keeps the max_duration error.
+		_, err = apiClient.MetricsQueryRange("{} | rate()", ago(3*time.Hour), end, "60s", 0)
+		require.ErrorContains(t, err, "metrics query time range exceeds the maximum allowed duration of 2h0m0s")
+		_, err = apiClient.SearchTraceQLWithRange("{}", ago(3*time.Hour), end)
+		require.ErrorContains(t, err, "range specified by start and end exceeds 2h0m0s")
+
+		queryFrontend := h.Services[util.ServiceQueryFrontend]
+		waitResult := func(op, result string) {
+			require.NoError(t, queryFrontend.WaitSumMetricsWithOptions(
+				e2e.GreaterOrEqual(1),
+				[]string{"tempo_query_frontend_query_range_queries_total"},
+				e2e.WithLabelMatchers(
+					labels.MustNewMatcher(labels.MatchEqual, "op", op),
+					labels.MustNewMatcher(labels.MatchEqual, "result", result),
+				),
+				e2e.WaitMissingMetrics,
+			), "op=%s result=%s", op, result)
+		}
+		for _, op := range []string{"metrics", "search"} {
+			for _, result := range []string{"rejected_scanned_bytes", "rejected_max_duration"} {
+				waitResult(op, result)
+			}
+		}
+
+		// With a 1s min_duration, the allowed range is the time since the newest block, between min and max.
+		require.NoError(t, h.UpdateOverrides(map[string]*overrides.Overrides{
+			"single-tenant": {
+				Read: overrides.ReadOverrides{
+					MinMetricsDuration: model.Duration(time.Second),
+					MinSearchDuration:  model.Duration(time.Second),
+				},
+			},
+		}))
+		allowedRange := regexp.MustCompile(`the allowed range for tenant \S+ is (\S+)`)
+		end = time.Now().Unix()
+		_, metricsErr := apiClient.MetricsQueryRange("{} | rate()", ago(time.Hour), end, "60s", 0)
+		_, searchErr := apiClient.SearchTraceQLWithRange("{}", ago(time.Hour), end)
+		for _, err := range []error{metricsErr, searchErr} {
+			require.ErrorContains(t, err, "reads too much data")
+			m := allowedRange.FindStringSubmatch(err.Error())
+			require.Len(t, m, 2, err.Error())
+			allowed, parseErr := time.ParseDuration(m[1])
+			require.NoError(t, parseErr)
+			require.Greater(t, allowed, time.Second)
+			require.Less(t, allowed, 10*time.Minute)
+		}
+
+		// A per-tenant max_scanned_bytes, reloaded at runtime, lets a query at max_duration through.
+		require.NoError(t, h.UpdateOverrides(map[string]*overrides.Overrides{
+			"single-tenant": {
+				Read: overrides.ReadOverrides{
+					MaxMetricsScannedBytes: 1024 * 1024 * 1024,
+					MaxSearchScannedBytes:  1024 * 1024 * 1024,
+				},
+			},
+		}))
+
+		end = time.Now().Unix()
+		_, err = apiClient.MetricsQueryRange("{} | rate()", ago(2*time.Hour), end, "60s", 0)
+		require.NoError(t, err)
+		_, err = apiClient.SearchTraceQLWithRange("{}", ago(2*time.Hour), end)
+		require.NoError(t, err)
+
+		waitResult("metrics", "allowed")
+		waitResult("search", "allowed")
 	})
 }

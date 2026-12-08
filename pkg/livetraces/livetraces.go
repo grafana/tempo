@@ -5,8 +5,7 @@ import (
 	"errors"
 	"hash"
 	"hash/fnv"
-	"iter"
-	"sort"
+	"slices"
 	"time"
 
 	kitlog "github.com/go-kit/log"
@@ -118,7 +117,7 @@ func (l *LiveTraces[T]) PushWithTimestampAndLimits(ts time.Time, traceID []byte,
 	return nil
 }
 
-func (l *LiveTraces[T]) CutIdle(now time.Time, immediate bool) iter.Seq[*LiveTrace[T]] {
+func (l *LiveTraces[T]) CutIdle(now time.Time, immediate bool) []*LiveTrace[T] {
 	idleSince := now.Add(-l.maxIdleTime)
 	liveSince := now.Add(-l.maxLiveTime)
 
@@ -131,15 +130,9 @@ func (l *LiveTraces[T]) CutIdle(now time.Time, immediate bool) iter.Seq[*LiveTra
 		}
 	}
 
-	sort.Slice(toCut, func(i, j int) bool {
-		return bytes.Compare(toCut[i].ID, toCut[j].ID) == -1
+	slices.SortFunc(toCut, func(a, b *LiveTrace[T]) int {
+		return bytes.Compare(a.ID, b.ID)
 	})
 
-	return func(yield func(*LiveTrace[T]) bool) {
-		for _, tr := range toCut {
-			if !yield(tr) {
-				return
-			}
-		}
-	}
+	return toCut
 }

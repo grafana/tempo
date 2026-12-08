@@ -18,7 +18,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
+	"github.com/grafana/tempo/v3/modules/frontend/querybudget"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/pkg/api"
 	"github.com/grafana/tempo/v3/pkg/cache"
@@ -50,6 +52,7 @@ type QueryFrontend struct {
 	TraceByIDHandler, TraceByIDHandlerV2, TraceDiffHandler, SearchHandler                      http.Handler
 	SearchTagsHandler, SearchTagsV2Handler, SearchTagsValuesHandler, SearchTagsValuesV2Handler http.Handler
 	MetricsQueryInstantHandler, MetricsQueryRangeHandler                                       http.Handler
+	QueryTrackerHandler, QueryTrackerTenantHandler                                             http.Handler
 	MCPHandler                                                                                 http.Handler
 	cacheProvider                                                                              cache.Provider
 	streamingSearch                                                                            streamingSearchHandler
@@ -59,6 +62,7 @@ type QueryFrontend struct {
 	streamingTagValuesV2                                                                       streamingTagValuesV2Handler
 	streamingQueryRange                                                                        streamingQueryRangeHandler
 	streamingQueryInstant                                                                      streamingQueryInstantHandler
+	queryTracker                                                                               tracker
 	logger                                                                                     log.Logger
 }
 
@@ -95,6 +99,10 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 		return nil, fmt.Errorf("frontend search concurrent requests should be greater than 0")
 	}
 
+	if err := cfg.JobCost.Validate(); err != nil {
+		return nil, fmt.Errorf("frontend job cost: %w", err)
+	}
+
 	if cfg.Search.Sharder.TargetBytesPerRequest <= 0 {
 		return nil, fmt.Errorf("frontend search target bytes per request should be greater than 0")
 	}
@@ -115,6 +123,30 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 		return nil, fmt.Errorf("frontend metrics interval should be greater than 0")
 	}
 
+	if cfg.Search.Sharder.MinDuration < 0 {
+		return nil, fmt.Errorf("frontend search min_duration should not be negative")
+	}
+
+	if cfg.Search.Sharder.MaxDuration < 0 {
+		return nil, fmt.Errorf("frontend search max_duration should not be negative")
+	}
+
+	if cfg.Search.Sharder.MaxDuration > 0 && cfg.Search.Sharder.MinDuration > cfg.Search.Sharder.MaxDuration {
+		return nil, fmt.Errorf("frontend search min_duration should not be greater than max_duration")
+	}
+
+	if cfg.Metrics.Sharder.MinDuration < 0 {
+		return nil, fmt.Errorf("frontend metrics min_duration should not be negative")
+	}
+
+	if cfg.Metrics.Sharder.MaxDuration < 0 {
+		return nil, fmt.Errorf("frontend metrics max_duration should not be negative")
+	}
+
+	if cfg.Metrics.Sharder.MaxDuration > 0 && cfg.Metrics.Sharder.MinDuration > cfg.Metrics.Sharder.MaxDuration {
+		return nil, fmt.Errorf("frontend metrics min_duration should not be greater than max_duration")
+	}
+
 	if cfg.QueryEndCutoff > cfg.Search.Sharder.QueryBackendAfter {
 		return nil, fmt.Errorf("QueryBackendAfter (%v) must be greater than query end cutoff (%v)", cfg.Search.Sharder.QueryBackendAfter, cfg.QueryEndCutoff)
 	}
@@ -127,6 +159,11 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 		NativeHistogramMaxBucketNumber:  100,
 		NativeHistogramMinResetDuration: 1 * time.Hour,
 	}, []string{"op"})
+
+	estimator := jobcost.NewEstimator(cfg.JobCost)
+
+	budget := querybudget.New(o, registerer)
+	queryBudgetChargeWare := newQueryBudgetChargeWare()
 
 	adjustEndWareSeconds := pipeline.NewAdjustStartEndWare(cfg.Search.Sharder.QueryBackendAfter, cfg.QueryEndCutoff, false)
 	retryWare := pipeline.NewRetryWare(cfg.MaxRetries, cfg.Weights.RetryWithWeights, registerer, logger)
@@ -143,11 +180,12 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			headerStripWare,
 			urlDenyListWare,
 			pipeline.NewWeightRequestWare(pipeline.TraceByID, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpTraceByID, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncTraceIDSharder(&cfg.TraceByID, cfg.Config.MaxOutstandingPerTenant, reader, jobsPerQuery, logger),
+			newAsyncTraceIDSharder(&cfg.TraceByID, cfg.Config.MaxOutstandingPerTenant, reader, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{traceIDStatusCodeWare, retryWare},
+		[]pipeline.Middleware{traceIDStatusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
@@ -158,11 +196,12 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			urlDenyListWare,
 			queryValidatorWare,
 			pipeline.NewWeightRequestWare(pipeline.TraceQLSearch, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpSearch, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncSearchSharder(reader, o, cfg.Search.Sharder, cfg.SkipASTTransformations, jobsPerQuery, logger),
+			newAsyncSearchSharder(reader, o, cfg.Search.Sharder, cfg.SkipASTTransformations, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare},
+		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
@@ -172,11 +211,12 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			adjustEndWareSeconds,
 			urlDenyListWare,
 			pipeline.NewWeightRequestWare(pipeline.Default, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpMetadata, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncTagSharder(reader, o, cfg.Search.Sharder, parseTagsRequest, jobsPerQuery, logger),
+			newAsyncTagSharder(reader, o, cfg.Search.Sharder, parseTagsRequest, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare},
+		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
@@ -186,11 +226,12 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			adjustEndWareSeconds,
 			urlDenyListWare,
 			pipeline.NewWeightRequestWare(pipeline.Default, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpMetadata, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncTagSharder(reader, o, cfg.Search.Sharder, parseTagValuesRequest, jobsPerQuery, logger),
+			newAsyncTagSharder(reader, o, cfg.Search.Sharder, parseTagValuesRequest, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare},
+		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
@@ -200,11 +241,12 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			adjustEndWareSeconds,
 			urlDenyListWare,
 			pipeline.NewWeightRequestWare(pipeline.Default, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpMetadata, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncTagSharder(reader, o, cfg.Search.Sharder, parseTagValuesRequestV2, jobsPerQuery, logger),
+			newAsyncTagSharder(reader, o, cfg.Search.Sharder, parseTagValuesRequestV2, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare},
+		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
@@ -215,11 +257,12 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			urlDenyListWare,
 			queryValidatorWare,
 			pipeline.NewWeightRequestWare(pipeline.TraceQLMetrics, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpMetrics, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncQueryRangeSharder(reader, o, cfg.Metrics.Sharder, cfg.SkipASTTransformations, false, jobsPerQuery, logger),
+			newAsyncQueryRangeSharder(reader, o, cfg.Metrics.Sharder, cfg.SkipASTTransformations, false, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare},
+		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
@@ -229,49 +272,64 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			urlDenyListWare,
 			queryValidatorWare,
 			pipeline.NewWeightRequestWare(pipeline.TraceQLMetrics, cfg.Weights),
+			newQueryBudgetAdmitWare(budget, jobcost.OpMetrics, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncQueryRangeSharder(reader, o, cfg.Metrics.Sharder, cfg.SkipASTTransformations, true, jobsPerQuery, logger),
+			newAsyncQueryRangeSharder(reader, o, cfg.Metrics.Sharder, cfg.SkipASTTransformations, true, jobsPerQuery, estimator, logger),
 		},
-		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare},
+		[]pipeline.Middleware{cacheWare, statusCodeWare, retryWare, queryBudgetChargeWare},
 		next,
 	)
 
-	traces := newTraceIDHandler(cfg, tracePipeline, o, combiner.NewTypedTraceByID, logger, dataAccessController)
-	tracesV2 := newTraceIDV2Handler(cfg, tracePipeline, o, combiner.NewTypedTraceByIDV2, logger, dataAccessController)
-	traceDiff := newTraceDiffHandler(cfg, apiPrefix, tracePipeline, o, combiner.NewTypedTraceByIDV2, cacheProvider, logger, dataAccessController)
-	search := newSearchHTTPHandler(cfg, searchPipeline, o, logger, dataAccessController)
-	searchTags := newTagsHTTPHandler(cfg, searchTagsPipeline, o, logger, dataAccessController)
-	searchTagsV2 := newTagsV2HTTPHandler(cfg, searchTagsPipeline, o, logger, dataAccessController)
-	searchTagValues := newTagValuesHTTPHandler(cfg, searchTagValuesPipeline, o, logger, dataAccessController)
-	searchTagValuesV2 := newTagValuesV2HTTPHandler(cfg, searchTagValuesV2Pipeline, o, logger, dataAccessController)
-	queryInstant := newMetricsQueryInstantHTTPHandler(cfg, queryInstantPipeline, o, logger, dataAccessController) // Reuses the same pipeline
-	queryRange := newMetricsQueryRangeHTTPHandler(cfg, queryRangePipeline, o, logger, dataAccessController)
+	costMetrics := newJobCostMetrics(estimator, registerer)
+	traceByIDReporter := newJobReporter(jobcost.OpTraceByID, estimator, costMetrics)
+	searchReporter := newJobReporter(jobcost.OpSearch, estimator, costMetrics)
+	metadataReporter := newJobReporter(jobcost.OpMetadata, estimator, costMetrics)
+	metricsReporter := newJobReporter(jobcost.OpMetrics, estimator, costMetrics)
 
+	metricsQueryRangeLimiter := newMetricsRangeLimiter(cfg, o, reader)
+	traces := newTraceIDHandler(cfg, tracePipeline, o, combiner.NewTypedTraceByID, traceByIDReporter, logger, dataAccessController)
+	tracesV2 := newTraceIDV2Handler(cfg, tracePipeline, o, combiner.NewTypedTraceByIDV2, traceByIDReporter, logger, dataAccessController)
+	traceDiff := newTraceDiffHandler(cfg, apiPrefix, tracePipeline, o, combiner.NewTypedTraceByIDV2, cacheProvider, logger, dataAccessController)
+	search := newSearchHTTPHandler(cfg, searchPipeline, o, searchReporter, logger, dataAccessController)
+	searchTags := newTagsHTTPHandler(cfg, searchTagsPipeline, o, metadataReporter, logger, dataAccessController)
+	searchTagsV2 := newTagsV2HTTPHandler(cfg, searchTagsPipeline, o, metadataReporter, logger, dataAccessController)
+	searchTagValues := newTagValuesHTTPHandler(cfg, searchTagValuesPipeline, o, metadataReporter, logger, dataAccessController)
+	searchTagValuesV2 := newTagValuesV2HTTPHandler(cfg, searchTagValuesV2Pipeline, o, metadataReporter, logger, dataAccessController)
+	queryInstant := newMetricsQueryInstantHTTPHandler(cfg, queryInstantPipeline, metricsQueryRangeLimiter, metricsReporter, logger, dataAccessController) // Reuses the same pipeline
+	queryRange := newMetricsQueryRangeHTTPHandler(cfg, queryRangePipeline, metricsQueryRangeLimiter, metricsReporter, logger, dataAccessController)
+
+	queryTrackerInstance := newQueryTracker(cfg.QueryTracker, logger, registerer)
 	f := &QueryFrontend{
 		// http/discrete
-		TraceByIDHandler:           newHandler(cfg.Config.LogQueryRequestHeaders, traces, logger),
-		TraceByIDHandlerV2:         newHandler(cfg.Config.LogQueryRequestHeaders, tracesV2, logger),
-		TraceDiffHandler:           newHandler(cfg.Config.LogQueryRequestHeaders, traceDiff, logger),
-		SearchHandler:              newHandler(cfg.Config.LogQueryRequestHeaders, search, logger),
-		SearchTagsHandler:          newHandler(cfg.Config.LogQueryRequestHeaders, searchTags, logger),
-		SearchTagsV2Handler:        newHandler(cfg.Config.LogQueryRequestHeaders, searchTagsV2, logger),
-		SearchTagsValuesHandler:    newHandler(cfg.Config.LogQueryRequestHeaders, searchTagValues, logger),
-		SearchTagsValuesV2Handler:  newHandler(cfg.Config.LogQueryRequestHeaders, searchTagValuesV2, logger),
-		MetricsQueryInstantHandler: newHandler(cfg.Config.LogQueryRequestHeaders, queryInstant, logger),
-		MetricsQueryRangeHandler:   newHandler(cfg.Config.LogQueryRequestHeaders, queryRange, logger),
+		TraceByIDHandler:           newHandler(cfg.Config.LogQueryRequestHeaders, traces, logger, queryTrackerInstance),
+		TraceByIDHandlerV2:         newHandler(cfg.Config.LogQueryRequestHeaders, tracesV2, logger, queryTrackerInstance),
+		TraceDiffHandler:           newHandler(cfg.Config.LogQueryRequestHeaders, traceDiff, logger, queryTrackerInstance),
+		SearchHandler:              newHandler(cfg.Config.LogQueryRequestHeaders, search, logger, queryTrackerInstance),
+		SearchTagsHandler:          newHandler(cfg.Config.LogQueryRequestHeaders, searchTags, logger, queryTrackerInstance),
+		SearchTagsV2Handler:        newHandler(cfg.Config.LogQueryRequestHeaders, searchTagsV2, logger, queryTrackerInstance),
+		SearchTagsValuesHandler:    newHandler(cfg.Config.LogQueryRequestHeaders, searchTagValues, logger, queryTrackerInstance),
+		SearchTagsValuesV2Handler:  newHandler(cfg.Config.LogQueryRequestHeaders, searchTagValuesV2, logger, queryTrackerInstance),
+		MetricsQueryInstantHandler: newHandler(cfg.Config.LogQueryRequestHeaders, queryInstant, logger, queryTrackerInstance),
+		MetricsQueryRangeHandler:   newHandler(cfg.Config.LogQueryRequestHeaders, queryRange, logger, queryTrackerInstance),
 
 		// grpc/streaming
-		streamingSearch:       newSearchStreamingGRPCHandler(cfg, searchPipeline, apiPrefix, o, logger, dataAccessController),
-		streamingTags:         newTagsStreamingGRPCHandler(cfg, searchTagsPipeline, apiPrefix, o, logger, dataAccessController),
-		streamingTagsV2:       newTagsV2StreamingGRPCHandler(cfg, searchTagsPipeline, apiPrefix, o, logger, dataAccessController),
-		streamingTagValues:    newTagValuesStreamingGRPCHandler(cfg, searchTagValuesPipeline, apiPrefix, o, logger, dataAccessController),
-		streamingTagValuesV2:  newTagValuesV2StreamingGRPCHandler(cfg, searchTagValuesV2Pipeline, apiPrefix, o, logger, dataAccessController),
-		streamingQueryRange:   newQueryRangeStreamingGRPCHandler(cfg, queryRangePipeline, o, apiPrefix, logger, dataAccessController),
-		streamingQueryInstant: newQueryInstantStreamingGRPCHandler(cfg, queryRangePipeline, o, apiPrefix, logger, dataAccessController), // Reuses the same pipeline
+		streamingSearch:       newSearchStreamingGRPCHandler(cfg, searchPipeline, apiPrefix, o, searchReporter, logger, dataAccessController),
+		streamingTags:         newTagsStreamingGRPCHandler(cfg, searchTagsPipeline, apiPrefix, o, metadataReporter, logger, dataAccessController),
+		streamingTagsV2:       newTagsV2StreamingGRPCHandler(cfg, searchTagsPipeline, apiPrefix, o, metadataReporter, logger, dataAccessController),
+		streamingTagValues:    newTagValuesStreamingGRPCHandler(cfg, searchTagValuesPipeline, apiPrefix, o, metadataReporter, logger, dataAccessController),
+		streamingTagValuesV2:  newTagValuesV2StreamingGRPCHandler(cfg, searchTagValuesV2Pipeline, apiPrefix, o, metadataReporter, logger, dataAccessController),
+		streamingQueryRange:   newQueryRangeStreamingGRPCHandler(cfg, queryRangePipeline, metricsQueryRangeLimiter, apiPrefix, metricsReporter, logger, dataAccessController),
+		streamingQueryInstant: newQueryInstantStreamingGRPCHandler(cfg, queryRangePipeline, metricsQueryRangeLimiter, apiPrefix, metricsReporter, logger, dataAccessController), // Reuses the same pipeline
 
+		queryTracker:  queryTrackerInstance,
 		cacheProvider: cacheProvider,
 		logger:        logger,
+	}
+
+	if tracker, ok := queryTrackerInstance.(*queryTracker); ok {
+		f.QueryTrackerHandler = tracker.tenantsHandler()
+		f.QueryTrackerTenantHandler = tracker.tenantHandler()
 	}
 
 	if cfg.MCPServer.Enabled {
@@ -289,30 +347,37 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 
 // Search implements StreamingQuerierServer interface for streaming search
 func (q *QueryFrontend) Search(req *tempopb.SearchRequest, srv tempopb.StreamingQuerier_SearchServer) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/Search", req.GetQuery)()
 	return q.streamingSearch(req, srv)
 }
 
 func (q *QueryFrontend) SearchTags(req *tempopb.SearchTagsRequest, srv tempopb.StreamingQuerier_SearchTagsServer) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/SearchTags", req.GetQuery)()
 	return q.streamingTags(req, srv)
 }
 
 func (q *QueryFrontend) SearchTagsV2(req *tempopb.SearchTagsRequest, srv tempopb.StreamingQuerier_SearchTagsV2Server) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/SearchTagsV2", req.GetQuery)()
 	return q.streamingTagsV2(req, srv)
 }
 
 func (q *QueryFrontend) SearchTagValues(req *tempopb.SearchTagValuesRequest, srv tempopb.StreamingQuerier_SearchTagValuesServer) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/SearchTagValues", req.GetQuery)()
 	return q.streamingTagValues(req, srv)
 }
 
 func (q *QueryFrontend) SearchTagValuesV2(req *tempopb.SearchTagValuesRequest, srv tempopb.StreamingQuerier_SearchTagValuesV2Server) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/SearchTagValuesV2", req.GetQuery)()
 	return q.streamingTagValuesV2(req, srv)
 }
 
 func (q *QueryFrontend) MetricsQueryRange(req *tempopb.QueryRangeRequest, srv tempopb.StreamingQuerier_MetricsQueryRangeServer) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/MetricsQueryRange", req.GetQuery)()
 	return q.streamingQueryRange(req, srv)
 }
 
 func (q *QueryFrontend) MetricsQueryInstant(req *tempopb.QueryInstantRequest, srv tempopb.StreamingQuerier_MetricsQueryInstantServer) error {
+	defer q.queryTracker.track(srv.Context(), "GRPC", "/tempopb.StreamingQuerier/MetricsQueryInstant", req.GetQuery)()
 	return q.streamingQueryInstant(req, srv)
 }
 

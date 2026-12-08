@@ -128,7 +128,7 @@ overrides:
 			userID:     "test-user",
 			limitsKey:  "test-user:source=y",
 			tracesSize: 100,
-			wantErr:    "RATE_LIMITED: ingestion rate limit (local: 1000 bytes/s, global: 0 bytes/s, burst: 20 bytes) exceeded while adding 100 bytes for user test-user (limits key test-user:source=y). consider increasing the limit or reducing ingestion rate.",
+			wantErr:    "RATE_LIMITED: batch size (100 bytes) exceeds ingestion limit (local: 1000 bytes/s, global: 0 bytes/s, burst: 20 bytes) while adding 100 bytes for user test-user (limits key test-user:source=y). consider reducing batch size or increasing rate limit.",
 		},
 		{
 			name:       "wildcard is the base for tenants without an entry",
@@ -157,7 +157,8 @@ overrides:
 			}
 			s, ok := status.FromError(err)
 			require.True(t, ok)
-			require.Equal(t, codes.ResourceExhausted, s.Code())
+			// every case is a batch larger than its limits key's burst, which can never fit
+			require.Equal(t, codes.InvalidArgument, s.Code())
 			require.Equal(t, tc.wantErr, s.Message())
 		})
 	}
@@ -165,9 +166,11 @@ overrides:
 	t.Run("each limits key has its own token bucket", func(t *testing.T) {
 		d := prepareWithPerTenantOverrides(t, tenantYAML)
 
-		// drain the metadata key's bucket
+		// drain the metadata key's bucket; a batch that fits the burst is retryable
 		require.NoError(t, d.checkForRateLimits(1000, 10, "test-user", "test-user:source=z"))
-		require.Error(t, d.checkForRateLimits(1000, 10, "test-user", "test-user:source=z"))
+		err := d.checkForRateLimits(1000, 10, "test-user", "test-user:source=z")
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.Contains(t, status.Convert(err).Message(), "ingestion rate limit (local: 1000 bytes/s, global: 0 bytes/s, burst: 1000 bytes) exceeded while adding 1000 bytes for user test-user (limits key test-user:source=z)")
 
 		// the tenant's own bucket and another metadata key's bucket are untouched
 		require.NoError(t, d.checkForRateLimits(1000, 10, "test-user", "test-user"))
@@ -194,7 +197,7 @@ func TestRateLimitRespected_TenantMetadata(t *testing.T) {
 		_, err := d.PushTraces(user.InjectOrgID(context.Background(), "test:source=x"), traces)
 		s, ok := status.FromError(err)
 		require.True(t, ok)
-		require.Equal(t, codes.ResourceExhausted, s.Code())
+		require.Equal(t, codes.InvalidArgument, s.Code(), "batch exceeds the burst capacity")
 		require.Contains(t, s.Message(), "for user test (limits key test:source=x)")
 
 		require.Equal(t, before+10, discardedSpans(t, overrides.ReasonRateLimited, "test"))

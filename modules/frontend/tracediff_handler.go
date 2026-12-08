@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level" //nolint:all //deprecated
@@ -24,6 +25,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/model/tracediff"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -72,9 +74,13 @@ func newTraceDiffHandler(_ Config, apiPrefix string, tracePipeline pipeline.Asyn
 			"base_trace_id", diffReq.Base.TraceID,
 			"base_start", traceDiffTimeParam(diffReq.Base.Start),
 			"base_end", traceDiffTimeParam(diffReq.Base.End),
+			"base_range", traceRange(diffReq.Base.StartTime, diffReq.Base.EndTime),
+			"base_range_nanos", traceRange(diffReq.Base.StartTime, diffReq.Base.EndTime).Nanoseconds(),
 			"compare_trace_id", diffReq.Compare.TraceID,
 			"compare_start", traceDiffTimeParam(diffReq.Compare.Start),
 			"compare_end", traceDiffTimeParam(diffReq.Compare.End),
+			"compare_range", traceRange(diffReq.Compare.StartTime, diffReq.Compare.EndTime),
+			"compare_range_nanos", traceRange(diffReq.Compare.StartTime, diffReq.Compare.EndTime).Nanoseconds(),
 		)
 
 		baseResp, compareResp, err := fetchTracesForDiff(req.Context(), tenant, diffReq, req.Header, fetchTrace)
@@ -189,8 +195,9 @@ func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDif
 		return nil, fmt.Errorf("fetch trace %s: %w", traceReq.TraceID, err)
 	}
 
-	// diff works on full traces, so no spanset filter.
-	comb := combinerFn(o.MaxBytesPerTrace(tenant), api.MarshallingFormatProtobuf, traceRedactor, combiner.TraceByIDV2Options{})
+	// diff works on full traces, so no spanset filter. the jobs are only settled in the query budget, a diff is
+	// not reported like a trace by id query.
+	comb := combinerFn(o.MaxBytesPerTrace(tenant), api.MarshallingFormatProtobuf, traceRedactor, combiner.TraceByIDV2Options{}, queryBudgetSettleOption(ctx))
 	for {
 		resp, done, err := resps.Next(ctx)
 		if err != nil {
@@ -206,7 +213,7 @@ func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDif
 		}
 	}
 
-	traceResp, err := comb.GRPCFinal()
+	traceResp, err := comb.GRPCFinal(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("finalize trace %s response: %w", traceReq.TraceID, err)
 	}
@@ -295,6 +302,8 @@ func traceDiffErrorResponse(err error) *http.Response {
 	switch {
 	case errors.Is(err, errTraceDiffTraceNotFound):
 		statusCode = http.StatusNotFound
+	case errors.Is(err, tracediff.ErrOutputTooLarge):
+		statusCode = http.StatusUnprocessableEntity
 	case errors.Is(err, errTraceDiffPartialTrace):
 		statusCode = http.StatusUnprocessableEntity
 	case status.Code(err) == codes.NotFound:
@@ -310,9 +319,29 @@ func traceDiffErrorResponse(err error) *http.Response {
 		body = http.StatusText(statusCode)
 	}
 
+	header := http.Header{}
+	if delay, ok := retryDelay(err); ok && statusCode == http.StatusTooManyRequests {
+		header.Set(api.HeaderRetryAfter, retryAfterSeconds(delay))
+	}
+
 	return &http.Response{
 		StatusCode: statusCode,
 		Status:     http.StatusText(statusCode),
+		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
+}
+
+// retryDelay returns the delay of the RetryInfo of the gRPC status of err, if it has one.
+func retryDelay(err error) (time.Duration, bool) {
+	st, ok := status.FromError(err)
+	if !ok {
+		return 0, false
+	}
+	for _, detail := range st.Details() {
+		if ri, ok := detail.(*errdetails.RetryInfo); ok {
+			return ri.GetRetryDelay().AsDuration(), true
+		}
+	}
+	return 0, false
 }

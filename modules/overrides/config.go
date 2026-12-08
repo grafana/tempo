@@ -57,6 +57,8 @@ const (
 	MetricCompactionWindow                = "compaction_window"
 	MetricMetricsGeneratorMaxActiveSeries = "metrics_generator_max_active_series"
 	MetricsGeneratorDryRunEnabled         = "metrics_generator_dry_run_enabled"
+	MetricQueryBudgetRate                 = "query_budget_rate"
+	MetricQueryBudgetBurst                = "query_budget_burst"
 )
 
 var metricLimitsDesc = prometheus.NewDesc(
@@ -191,8 +193,12 @@ type ReadOverrides struct {
 	MaxConditionGroupsPerTagQuery int `yaml:"max_condition_groups_per_tag_query,omitempty" json:"max_condition_groups_per_tag_query,omitempty"`
 
 	// QueryFrontend enforced overrides
-	MaxSearchDuration  model.Duration `yaml:"max_search_duration,omitempty" json:"max_search_duration,omitempty"`
-	MaxMetricsDuration model.Duration `yaml:"max_metrics_duration,omitempty" json:"max_metrics_duration,omitempty"`
+	MaxSearchDuration      model.Duration `yaml:"max_search_duration,omitempty" json:"max_search_duration,omitempty"`
+	MaxMetricsDuration     model.Duration `yaml:"max_metrics_duration,omitempty" json:"max_metrics_duration,omitempty"`
+	MaxMetricsScannedBytes uint64         `yaml:"max_metrics_scanned_bytes,omitempty" json:"max_metrics_scanned_bytes,omitempty"`
+	MinMetricsDuration     model.Duration `yaml:"min_metrics_duration,omitempty" json:"min_metrics_duration,omitempty"`
+	MaxSearchScannedBytes  uint64         `yaml:"max_search_scanned_bytes,omitempty" json:"max_search_scanned_bytes,omitempty"`
+	MinSearchDuration      model.Duration `yaml:"min_search_duration,omitempty" json:"min_search_duration,omitempty"`
 
 	UnsafeQueryHints bool `yaml:"unsafe_query_hints,omitempty" json:"unsafe_query_hints,omitempty"`
 
@@ -203,6 +209,10 @@ type ReadOverrides struct {
 	// MetricsSpanOnlyFetch, when set, enables or disables the new fetch layer by default for TraceQL metrics queries
 	// for this tenant.  When not set, then the default behavior is used. Maybe be overridden by query hints.
 	MetricsSpanOnlyFetch *bool `yaml:"metrics_spanonly_fetch,omitempty" json:"metrics_spanonly_fetch,omitempty"`
+
+	// MetricsExtrapolate, when set, enables or disables per-span sampling extrapolation by default for TraceQL metrics
+	// queries for this tenant. When not set, extrapolation is off. May be overridden by the extrapolate query hint.
+	MetricsExtrapolate *bool `yaml:"metrics_extrapolate,omitempty" json:"metrics_extrapolate,omitempty"`
 
 	// SpanPruningAwareness is experimental. When enabled, queries report an
 	// additional metric indicating whether the matched spans include
@@ -219,6 +229,20 @@ type ReadOverrides struct {
 	// override only takes effect when that kill switch is on.
 	// EXPERIMENTAL: span pruning is not yet a stable feature; config and behavior may change.
 	SpanPruningEnabled *bool `yaml:"span_pruning_enabled,omitempty" json:"span_pruning_enabled,omitempty"`
+
+	// QueryBudget limits the read work a tenant can start per query-frontend.
+	QueryBudget QueryBudgetOverrides `yaml:"query_budget,omitempty" json:"query_budget,omitempty"`
+}
+
+// QueryBudgetOverrides configure the token bucket of a tenant's query budget. The budget is measured in units of
+// about one estimated byte read. Each query-frontend has its own bucket per tenant.
+type QueryBudgetOverrides struct {
+	// Mode is "" (disabled), "dry_run" or "enabled". In dry run the budget is tracked but no query is rejected.
+	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	// Rate is the number of units per second the bucket refills with. 0 means the tenant has no bucket.
+	Rate uint64 `yaml:"rate,omitempty" json:"rate,omitempty"`
+	// Burst is the capacity of the bucket, at least Rate.
+	Burst uint64 `yaml:"burst,omitempty" json:"burst,omitempty"`
 }
 
 type CompactionOverrides struct {
@@ -466,6 +490,10 @@ func (c *Config) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(metricLimitsDesc, prometheus.GaugeValue, float64(c.Defaults.Global.MaxBytesPerTrace), MetricMaxBytesPerTrace)
 	ch <- prometheus.MustNewConstMetric(metricLimitsDesc, prometheus.GaugeValue, float64(c.Defaults.Compaction.BlockRetention), MetricBlockRetention)
 	ch <- prometheus.MustNewConstMetric(metricLimitsDesc, prometheus.GaugeValue, float64(c.Defaults.MetricsGenerator.MaxActiveSeries), MetricMetricsGeneratorMaxActiveSeries)
+	if c.Defaults.Read.QueryBudget.Mode != "" {
+		ch <- prometheus.MustNewConstMetric(metricLimitsDesc, prometheus.GaugeValue, float64(c.Defaults.Read.QueryBudget.Rate), MetricQueryBudgetRate)
+		ch <- prometheus.MustNewConstMetric(metricLimitsDesc, prometheus.GaugeValue, float64(c.Defaults.Read.QueryBudget.Burst), MetricQueryBudgetBurst)
+	}
 }
 
 func HasNativeHistograms(s histograms.HistogramMethod) bool {

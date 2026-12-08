@@ -2,6 +2,7 @@ package traceql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -416,6 +417,56 @@ func TestTrimToBlockOverlap(t *testing.T) {
 		assert.Equal(t, c.expectedStart, time.Unix(0, int64(actualStart)).UTC().Format(time.RFC3339Nano))
 		assert.Equal(t, c.expectedEnd, time.Unix(0, int64(actualEnd)).UTC().Format(time.RFC3339Nano))
 		assert.Equal(t, c.expectedStep, time.Duration(actualStep))
+	}
+}
+
+// reqCapture records the span-only fetch request and stops the query there.
+type reqCapture struct{ req FetchSpansRequest }
+
+func (c *reqCapture) Fetch(context.Context, FetchSpansRequest) (FetchSpansResponse, error) {
+	return FetchSpansResponse{}, util.ErrUnsupported
+}
+
+func (c *reqCapture) FetchSpans(_ context.Context, req FetchSpansRequest) (FetchSpansOnlyResponse, error) {
+	c.req = req
+	return FetchSpansOnlyResponse{}, errStopFetch
+}
+
+var errStopFetch = errors.New("stop")
+
+func TestDoSpansOnlySpanTimePushdown(t *testing.T) {
+	const minute = uint64(time.Minute)
+	start, end := 100*minute, 110*minute
+
+	tests := []struct {
+		name                 string
+		query                string
+		blockStart, blockEnd uint64
+		pushdown             bool
+	}{
+		{"block wider than the window", "{} | rate()", 90 * minute, 120 * minute, true},
+		{"below the overlap cutoff", "{} | rate()", 50 * minute, 250 * minute, true},
+		{"block range unknown", "{} | rate()", 0, 0, true},
+		{"block inside the window", "{} | rate()", 101 * minute, 109 * minute, true},
+		{"span start in the second pass", `{ .foo = "x" } | rate()`, 90 * minute, 120 * minute, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &tempopb.QueryRangeRequest{Query: tt.query, Start: start, End: end, Step: minute}
+			eval, err := NewEngine().CompileMetricsQueryRange(req, WithTimeOverlapCutoff(0.2))
+			require.NoError(t, err)
+
+			c := &reqCapture{}
+			require.ErrorIs(t, eval.Do(t.Context(), c, tt.blockStart, tt.blockEnd, 1000), errStopFetch)
+			if tt.pushdown {
+				require.Equal(t, start, c.req.SpanStartTimeUnixNanos)
+				require.Equal(t, end, c.req.SpanEndTimeUnixNanos)
+				require.Zero(t, c.req.TraceStartTimeUnixNanos, "replaces the trace filter")
+			} else {
+				require.Zero(t, c.req.SpanStartTimeUnixNanos)
+				require.Zero(t, c.req.SpanEndTimeUnixNanos)
+			}
+		})
 	}
 }
 
@@ -2965,6 +3016,68 @@ func TestSumOverTimeForSpanAttribute(t *testing.T) {
 		} else {
 			assert.Equal(t, fooBazSamples, s.Samples)
 		}
+	}
+}
+
+func TestSumOverTimeWithMissingOrNaNAttribute(t *testing.T) {
+	const start = uint64(30 * time.Minute)
+
+	testCases := []struct {
+		name string
+		span *mockSpan
+	}{
+		{name: "missing_attribute", span: newMockSpan(nil)},
+		{name: "NaN_attribute", span: newMockSpan(nil).WithSpanFloat("foo", math.NaN())},
+	}
+	steps := []struct {
+		step     time.Duration
+		expected []tempopb.Sample
+	}{
+		{
+			step: time.Minute,
+			expected: []tempopb.Sample{
+				{TimestampMs: (31 * time.Minute).Milliseconds(), Value: 3},
+			},
+		},
+		{
+			step: 30 * time.Minute,
+			expected: []tempopb.Sample{
+				{TimestampMs: time.Hour.Milliseconds(), Value: 3},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// All four spans share a bucket even with a 1m step. The missing/NaN
+			// attribute must not erase the valid contributions before or after it.
+			in := []Span{
+				newMockSpan(nil).WithStartTime(start+uint64(10*time.Second)).WithSpanInt("foo", 1),
+				newMockSpan(nil).WithStartTime(start+uint64(20*time.Second)).WithSpanInt("foo", 1),
+				tc.span.WithStartTime(start + uint64(30*time.Second)),
+				newMockSpan(nil).WithStartTime(start+uint64(40*time.Second)).WithSpanInt("foo", 1),
+			}
+
+			for _, step := range steps {
+				t.Run(step.step.String(), func(t *testing.T) {
+					// Align the range to both steps and keep spans off bucket boundaries.
+					req := &tempopb.QueryRangeRequest{
+						Start: start,
+						End:   uint64(time.Hour),
+						Step:  uint64(step.step),
+						Query: "{} | sum_over_time(span.foo)",
+					}
+
+					result, seriesCount, err := runTraceQLMetric(req, in)
+					require.NoError(t, err)
+					require.Equal(t, 1, seriesCount)
+
+					actual := result.ToProto(req)
+					require.Len(t, actual, 1)
+					require.Equal(t, step.expected, actual[0].Samples)
+				})
+			}
+		})
 	}
 }
 

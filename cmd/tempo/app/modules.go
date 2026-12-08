@@ -48,6 +48,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend/gcs"
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/backend/s3"
+	"github.com/grafana/tempo/v3/tempodb/backend/s3express"
 )
 
 // The various modules that make up tempo.
@@ -511,6 +512,9 @@ func (t *App) initQueryFrontend() (services.Service, error) {
 	// http metrics endpoints
 	t.Server.HTTPRouter().Handle(addHTTPAPIPrefix(&t.cfg, api.PathMetricsQueryInstant), base.Wrap(queryFrontend.MetricsQueryInstantHandler))
 	t.Server.HTTPRouter().Handle(addHTTPAPIPrefix(&t.cfg, api.PathMetricsQueryRange), base.Wrap(queryFrontend.MetricsQueryRangeHandler))
+	if t.cfg.Frontend.QueryTracker.Enabled {
+		t.registerQueryTrackerHandlers(queryFrontend.QueryTrackerHandler, queryFrontend.QueryTrackerTenantHandler)
+	}
 
 	// http mcp endpoint
 	t.Server.HTTPRouter().Handle(addHTTPAPIPrefix(&t.cfg, api.PathMCP), base.Wrap(queryFrontend.MCPHandler))
@@ -528,6 +532,11 @@ func (t *App) initQueryFrontend() (services.Service, error) {
 
 	// todo: queryFrontend should implement service.Service and take the cortex frontend a submodule
 	return t.frontend, nil
+}
+
+func (t *App) registerQueryTrackerHandlers(tenantsHandler, tenantHandler http.Handler) {
+	t.Server.HTTPRouter().Path(api.PathQueryTracker).Methods(http.MethodGet).Handler(tenantsHandler)
+	t.Server.HTTPRouter().Path(api.PathQueryTracker + "/{tenant}").Methods(http.MethodGet).Handler(tenantHandler)
 }
 
 //go:embed static
@@ -609,6 +618,8 @@ func (t *App) initUsageReport() (services.Service, error) {
 		reader, writer, _, err = gcs.New(t.cfg.StorageConfig.Trace.GCS)
 	case backend.S3:
 		reader, writer, _, err = s3.New(t.cfg.StorageConfig.Trace.S3)
+	case backend.S3Express:
+		reader, writer, _, err = s3express.New(t.cfg.StorageConfig.Trace.S3Express)
 	case backend.Azure:
 		reader, writer, _, err = azure.New(t.cfg.StorageConfig.Trace.Azure)
 	default:
@@ -656,6 +667,8 @@ func (t *App) initBackendScheduler() (services.Service, error) {
 		reader, writer, _, err = gcs.New(t.cfg.StorageConfig.Trace.GCS)
 	case backend.S3:
 		reader, writer, _, err = s3.New(t.cfg.StorageConfig.Trace.S3)
+	case backend.S3Express:
+		reader, writer, _, err = s3express.New(t.cfg.StorageConfig.Trace.S3Express)
 	case backend.Azure:
 		reader, writer, _, err = azure.New(t.cfg.StorageConfig.Trace.Azure)
 	default:

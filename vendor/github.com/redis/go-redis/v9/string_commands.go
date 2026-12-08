@@ -18,6 +18,7 @@ type StringCmdable interface {
 	GetSet(ctx context.Context, key string, value interface{}) *StringCmd
 	GetEx(ctx context.Context, key string, expiration time.Duration) *StringCmd
 	GetDel(ctx context.Context, key string) *StringCmd
+	GetToBuffer(ctx context.Context, key string, buf []byte) *ZeroCopyStringCmd
 	Incr(ctx context.Context, key string) *IntCmd
 	IncrBy(ctx context.Context, key string, value int64) *IntCmd
 	IncrByFloat(ctx context.Context, key string, value float64) *FloatCmd
@@ -31,6 +32,7 @@ type StringCmdable interface {
 	Set(ctx context.Context, key string, value interface{}, expiration time.Duration) *StatusCmd
 	SetArgs(ctx context.Context, key string, value interface{}, a SetArgs) *StatusCmd
 	SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *StatusCmd
+	SetFromBuffer(ctx context.Context, key string, buf []byte) *StatusCmd
 	SetIFEQ(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd
 	SetIFEQGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd
 	SetIFNE(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd
@@ -90,7 +92,7 @@ type DelExArgs struct {
 // Returns the number of keys that were removed (0 or 1).
 //
 // NOTE DelExArgs is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd {
 	args := []interface{}{"delex", key}
 
@@ -126,7 +128,7 @@ func (c cmdable) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd
 // Redis 8.4+. See https://redis.io/commands/digest/
 //
 // NOTE Digest is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) Digest(ctx context.Context, key string) *DigestCmd {
 	cmd := NewDigestCmd(ctx, "digest", key)
 	_ = c(ctx, cmd)
@@ -178,6 +180,30 @@ func (c cmdable) GetEx(ctx context.Context, key string, expiration time.Duration
 // GetDel redis-server version >= 6.2.0.
 func (c cmdable) GetDel(ctx context.Context, key string) *StringCmd {
 	cmd := NewStringCmd(ctx, "getdel", key)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+// GetToBuffer executes GET and reads the reply directly into buf, avoiding
+// the intermediate string allocation that *StringCmd would produce. For values
+// larger than the connection's read buffer, the payload is read straight from
+// the socket into buf — effectively zero-copy on the receive path.
+//
+// The returned *ZeroCopyStringCmd reports the number of bytes read via Val(),
+// the populated slice via Bytes() (which is buf[:Val()]), and any error
+// (including redis.Nil when the key does not exist) via Err(). If buf is too
+// small to hold the value, Err() returns a "buffer too small" error.
+//
+// Nothing is ever written past len(buf). When len(buf) >= value length + 2,
+// the read takes a fast path that pulls the payload and the protocol's
+// trailing CRLF in a single socket read, using the two bytes after the
+// payload as scratch — size buffers with 2 spare bytes to opt in (see
+// example/zerocopy-buffer).
+//
+// This command opts out of automatic retries because partial data from a
+// failed attempt would already be sitting in the caller's buffer.
+func (c cmdable) GetToBuffer(ctx context.Context, key string, buf []byte) *ZeroCopyStringCmd {
+	cmd := NewZeroCopyStringCmd(ctx, buf, "get", key)
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -407,8 +433,10 @@ type MSetEXArgs struct {
 // MSetEX sets the given keys to their respective values.
 // This command is an extension of the MSETNX that adds expiration and XX options.
 // Available since Redis 8.4
-// Important: When this method is used with Cluster clients, all keys
-// must be in the same hash slot, otherwise CROSSSLOT error will be returned.
+// With a metadata routing resolver enabled, ClusterClient may split unconditional
+// MSetEX across slots; the resulting operation is not atomic. The default routing
+// policy does not split MSetEX across slots.
+// NX/XX require one slot; cross-slot calls return ErrCrossSlot before changes.
 // For more information, see https://redis.io/commands/msetex
 func (c cmdable) MSetEX(ctx context.Context, args MSetEXArgs, values ...interface{}) *IntCmd {
 	expandedArgs := appendArgs([]interface{}{}, values)
@@ -438,6 +466,7 @@ func (c cmdable) MSetEX(ctx context.Context, args MSetEXArgs, values ...interfac
 	}
 
 	cmd := NewIntCmd(ctx, cmdArgs...)
+	cmd.SetFirstKeyPos(2)
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -489,7 +518,8 @@ type SetArgs struct {
 	MatchDigest uint64
 
 	// Zero `TTL` or `Expiration` means that the key has no expiration time.
-	TTL      time.Duration
+	TTL time.Duration
+	// ExpireAt is sent as EXAT, or as PXAT when it has millisecond precision.
 	ExpireAt time.Time
 
 	// When Get is true, the command returns the old value stored at key, or nil when key did not exist.
@@ -511,7 +541,11 @@ func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a S
 	}
 
 	if !a.ExpireAt.IsZero() {
-		args = append(args, "exat", a.ExpireAt.Unix())
+		if a.ExpireAt.Nanosecond() >= int(time.Millisecond) {
+			args = append(args, "pxat", a.ExpireAt.UnixMilli())
+		} else {
+			args = append(args, "exat", a.ExpireAt.Unix())
+		}
 	}
 	if a.TTL > 0 {
 		if usePrecise(a.TTL) {
@@ -551,6 +585,27 @@ func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a S
 // Deprecated: Use Set with expiration instead as of Redis 2.6.12.
 func (c cmdable) SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *StatusCmd {
 	cmd := NewStatusCmd(ctx, "setex", key, formatSec(ctx, expiration), value)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+// SetFromBuffer executes SET writing the value directly from buf. For values
+// larger than the connection's write buffer, bufio.Writer.Write flushes its
+// internal buffer (containing the RESP header) and then writes buf straight
+// to the socket — effectively zero-copy on the send path.
+//
+// Expiration is not supported; use Expire separately if a TTL is required.
+//
+// Note: SetFromBuffer is exposed for API symmetry with GetToBuffer and is
+// functionally equivalent to Set(ctx, key, buf, 0) — both dispatch to the
+// same []byte case in the RESP writer and produce identical bytes on the
+// wire. The zero-copy property on the send path comes from
+// bufio.Writer.Write bypassing its internal buffer for large payloads,
+// which Set([]byte) gets automatically. Prefer SetFromBuffer in code that
+// also uses GetToBuffer so the buffer-based pattern reads coherently;
+// otherwise Set(ctx, key, buf, 0) is equally efficient.
+func (c cmdable) SetFromBuffer(ctx context.Context, key string, buf []byte) *StatusCmd {
+	cmd := NewStatusCmd(ctx, "set", key, buf)
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -611,7 +666,7 @@ func (c cmdable) SetXX(ctx context.Context, key string, value interface{}, expir
 // Zero expiration means the key has no expiration time.
 //
 // NOTE SetIFEQ is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) SetIFEQ(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
@@ -641,7 +696,7 @@ func (c cmdable) SetIFEQ(ctx context.Context, key string, value interface{}, mat
 // Zero expiration means the key has no expiration time.
 //
 // NOTE SetIFEQGet is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) SetIFEQGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
@@ -670,7 +725,7 @@ func (c cmdable) SetIFEQGet(ctx context.Context, key string, value interface{}, 
 // Zero expiration means the key has no expiration time.
 //
 // NOTE SetIFNE is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) SetIFNE(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
@@ -700,7 +755,7 @@ func (c cmdable) SetIFNE(ctx context.Context, key string, value interface{}, mat
 // Zero expiration means the key has no expiration time.
 //
 // NOTE SetIFNEGet is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) SetIFNEGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
@@ -735,8 +790,8 @@ func (c cmdable) SetIFNEGet(ctx context.Context, key string, value interface{}, 
 //
 // Redis 8.4+. See https://redis.io/commands/set/
 //
-// NOTE SetIFNEQ is still experimental
-// it's signature and behaviour may change
+// NOTE SetIFDEQ is still experimental
+// its signature and behaviour may change
 func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
@@ -772,8 +827,8 @@ func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, ma
 //
 // Redis 8.4+. See https://redis.io/commands/set/
 //
-// NOTE SetIFNEQGet is still experimental
-// it's signature and behaviour may change
+// NOTE SetIFDEQGet is still experimental
+// its signature and behaviour may change
 func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
@@ -809,7 +864,7 @@ func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{},
 // Redis 8.4+. See https://redis.io/commands/set/
 //
 // NOTE SetIFDNE is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
@@ -846,7 +901,7 @@ func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, ma
 // Redis 8.4+. See https://redis.io/commands/set/
 //
 // NOTE SetIFDNEGet is still experimental
-// it's signature and behaviour may change
+// its signature and behaviour may change
 func (c cmdable) SetIFDNEGet(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 

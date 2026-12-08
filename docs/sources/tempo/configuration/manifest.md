@@ -33,6 +33,7 @@ server:
     proxy_protocol_enabled: false
     tls_cipher_suites: ""
     tls_min_version: ""
+    tls_curve_preferences: ""
     http_tls_config:
         cert: ""
         key: null
@@ -50,6 +51,7 @@ server:
         client_auth_type: ""
         client_ca_file: ""
     register_instrumentation: true
+    metrics_cache_duration: 0s
     report_grpc_codes_in_instrumentation_label_enabled: false
     graceful_shutdown_timeout: 30s
     http_server_read_timeout: 30s
@@ -96,6 +98,7 @@ server:
             excluded_paths: ""
             excluded_user_agents: ""
     create_new_traces: false
+    enable_open_metrics_text_created_samples: false
 internal_server:
     http_listen_network: tcp
     http_listen_address: ""
@@ -109,6 +112,7 @@ internal_server:
     proxy_protocol_enabled: false
     tls_cipher_suites: ""
     tls_min_version: ""
+    tls_curve_preferences: ""
     http_tls_config:
         cert: ""
         key: null
@@ -126,6 +130,7 @@ internal_server:
         client_auth_type: ""
         client_ca_file: ""
     register_instrumentation: false
+    metrics_cache_duration: 0s
     report_grpc_codes_in_instrumentation_label_enabled: false
     graceful_shutdown_timeout: 30s
     http_server_read_timeout: 30s
@@ -172,6 +177,7 @@ internal_server:
             excluded_paths: ""
             excluded_user_agents: ""
     create_new_traces: false
+    enable_open_metrics_text_created_samples: false
     enable: false
 distributor:
     ring:
@@ -228,6 +234,8 @@ distributor:
         client_rack: ""
         dial_timeout: 0s
         write_timeout: 0s
+        api_versions_max_version: 0
+        max_decompress_batch_bytes: 0
         sasl_mechanism: ""
         sasl_username: ""
         sasl_password: ""
@@ -259,6 +267,7 @@ distributor:
         auto_create_topic_default_partitions: 0
         producer_max_record_size_bytes: 0
         producer_max_buffered_bytes: 0
+        producer_linger: 0s
         producer_compression: ""
         target_consumer_lag_at_startup: 0s
         max_consumer_lag_at_startup: 0s
@@ -393,6 +402,16 @@ query_frontend:
         max_regex_conditions: 1
     mcp_server:
         enabled: false
+    query_tracker:
+        enabled: false
+        max_queries_per_tenant: 100
+        max_query_text_bytes: 4096
+    job_cost:
+        calibration:
+            enabled: true
+            min_factor: 0.001
+            max_factor: 0.1
+        live_store_cost: 262144
     max_grpc_streaming_packet_size: 1048576
     max_query_expression_size_bytes: 131072
     query_end_cutoff: 30s
@@ -537,6 +556,8 @@ ingest:
         client_rack: ""
         dial_timeout: 2s
         write_timeout: 10s
+        api_versions_max_version: 4
+        max_decompress_batch_bytes: 2147483647
         sasl_mechanism: PLAIN
         sasl_username: ""
         sasl_password: ""
@@ -568,6 +589,7 @@ ingest:
         auto_create_topic_default_partitions: 1000
         producer_max_record_size_bytes: 15983616
         producer_max_buffered_bytes: 1073741824
+        producer_linger: 50ms
         producer_compression: ""
         target_consumer_lag_at_startup: 2s
         max_consumer_lag_at_startup: 15s
@@ -579,6 +601,7 @@ block_builder:
     partitions_per_instance: 0
     consume_cycle_duration: 5m0s
     max_consuming_bytes: 5000000000
+    flush_concurrency: 4
     block:
         max_block_bytes: 20971520
     wal:
@@ -596,7 +619,7 @@ storage:
             bloom_filter_false_positive: 0.01
             bloom_filter_shard_size_bytes: 102400
             version: vParquet5
-            parquet_row_group_size_bytes: 100000000
+            parquet_row_group_size_bytes: 250000000
             parquet_dedicated_columns:
                 - scope: resource
                   name: k8s.cluster.name
@@ -658,7 +681,8 @@ storage:
             chunk_size_bytes: 1000000
             prefetch_trace_count: 1000
             read_buffer_count: 32
-            read_buffer_size_bytes: 1048576
+            read_buffer_size_bytes: 2097152
+            trace_by_id_read_buffer_size_bytes: 524288
             cache_control:
                 footer: false
                 column_index: false
@@ -669,6 +693,7 @@ storage:
         blocklist_poll_fallback: true
         blocklist_poll_tenant_index_builders: 2
         blocklist_poll_stale_tenant_index: 0s
+        blocklist_poll_tenant_index_v2: false
         blocklist_poll_jitter_ms: 0
         blocklist_poll_tolerate_consecutive_errors: 1
         blocklist_poll_tolerate_tenant_failures: 1
@@ -711,6 +736,8 @@ storage:
             retry_max_attempts: 10
             retry_backoff_initial: 200ms
             retry_backoff_max: 1s
+            max_idle_connections: 100
+            max_idle_connections_per_host: 100
             signature_v2: false
             forcepathstyle: false
             enable_dual_stack: false
@@ -720,6 +747,44 @@ storage:
             metadata: {}
             native_aws_auth_enabled: false
             list_blocks_concurrency: 3
+            sse:
+                type: ""
+                kms_key_id: ""
+                kms_encryption_context: ""
+                encryption_key: ""
+        s3express:
+            tls_cert_path: ""
+            tls_key_path: ""
+            tls_ca_path: ""
+            tls_server_name: ""
+            tls_insecure_skip_verify: false
+            tls_cipher_suites: ""
+            tls_min_version: VersionTLS12
+            bucket: ""
+            prefix: ""
+            endpoint: ""
+            region: ""
+            access_key: ""
+            secret_key: ""
+            session_token: ""
+            insecure: false
+            part_size: 0
+            hedge_requests_at: 0s
+            hedge_requests_up_to: 2
+            retry_max_attempts: 10
+            retry_backoff_initial: 200ms
+            retry_backoff_max: 1s
+            max_idle_connections: 100
+            max_idle_connections_per_host: 100
+            signature_v2: false
+            forcepathstyle: false
+            enable_dual_stack: false
+            bucket_lookup_type: 0
+            tags: {}
+            storage_class: ""
+            metadata: {}
+            native_aws_auth_enabled: false
+            list_blocks_concurrency: 1
             sse:
                 type: ""
                 kms_key_id: ""
@@ -810,6 +875,8 @@ overrides:
                 retry_max_attempts: 10
                 retry_backoff_initial: 200ms
                 retry_backoff_max: 1s
+                max_idle_connections: 100
+                max_idle_connections_per_host: 100
                 signature_v2: false
                 forcepathstyle: false
                 enable_dual_stack: false
@@ -819,6 +886,44 @@ overrides:
                 metadata: {}
                 native_aws_auth_enabled: false
                 list_blocks_concurrency: 3
+                sse:
+                    type: ""
+                    kms_key_id: ""
+                    kms_encryption_context: ""
+                    encryption_key: ""
+            s3express:
+                tls_cert_path: ""
+                tls_key_path: ""
+                tls_ca_path: ""
+                tls_server_name: ""
+                tls_insecure_skip_verify: false
+                tls_cipher_suites: ""
+                tls_min_version: VersionTLS12
+                bucket: ""
+                prefix: ""
+                endpoint: ""
+                region: ""
+                access_key: ""
+                secret_key: ""
+                session_token: ""
+                insecure: false
+                part_size: 0
+                hedge_requests_at: 0s
+                hedge_requests_up_to: 2
+                retry_max_attempts: 10
+                retry_backoff_initial: 200ms
+                retry_backoff_max: 1s
+                max_idle_connections: 100
+                max_idle_connections_per_host: 100
+                signature_v2: false
+                forcepathstyle: false
+                enable_dual_stack: false
+                bucket_lookup_type: 0
+                tags: {}
+                storage_class: ""
+                metadata: {}
+                native_aws_auth_enabled: false
+                list_blocks_concurrency: 1
                 sse:
                     type: ""
                     kms_key_id: ""
@@ -875,6 +980,9 @@ memberlist:
     broadcast_timeout_for_local_updates_on_shutdown: 10s
     message_history_buffer_bytes: 0
     watch_prefix_buffer_size: 128
+    cas_retry_min_backoff: 0s
+    cas_retry_max_backoff: 10s
+    local_state_cache_enabled: false
     bind_addr: []
     bind_port: 7946
     packet_dial_timeout: 2s

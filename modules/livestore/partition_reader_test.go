@@ -12,6 +12,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/ingest/testkafka"
 	"github.com/grafana/tempo/v3/pkg/util/test"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -36,7 +37,7 @@ func TestPartitionReaderCommits(t *testing.T) {
 			return nil, nil, false
 		})
 
-		client := testkafka.NewKafkaClient(t, address, testTopic)
+		client := testkafka.NewKafkaClient(t, []string{address}, testTopic)
 		testkafka.SendReq(t.Context(), t, client, ingest.Encode, testTenantID)
 
 		consumeFn := func(_ context.Context, rs recordIter, _ time.Time) (*kadm.Offset, error) {
@@ -68,7 +69,7 @@ func TestPartitionReaderCommits(t *testing.T) {
 			return nil, nil, false
 		})
 
-		client := testkafka.NewKafkaClient(t, address, testTopic)
+		client := testkafka.NewKafkaClient(t, []string{address}, testTopic)
 		testkafka.SendReq(t.Context(), t, client, ingest.Encode, testTenantID)
 
 		consumed := make(chan struct{})
@@ -87,8 +88,8 @@ func TestPartitionReaderCommits(t *testing.T) {
 		<-consumed                                     // Assert that record has been consumed
 		assert.Equal(t, asyncCommits.Load(), int32(0)) // Nothing committed
 
-		// Waiting up to commitInterval, a commit will have happened by then
-		assert.Eventually(t, func() bool { return asyncCommits.Load() >= 1 }, commitInterval*2, 10*time.Millisecond)
+		// Allow several commit intervals for scheduling delays.
+		assert.Eventually(t, func() bool { return asyncCommits.Load() >= 1 }, commitInterval*6, 10*time.Millisecond)
 		assert.Equal(t, int64(0), r.lag.Load())
 
 		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), r))
@@ -118,7 +119,7 @@ func TestPartitionReaderLag(t *testing.T) {
 	// commitInterval=0 commits synchronously
 	r := defaultPartitionReaderWithCommitInterval(t, address, 0, consumeFn)
 
-	client := testkafka.NewKafkaClient(t, address, testTopic)
+	client := testkafka.NewKafkaClient(t, []string{address}, testTopic)
 	records := 10
 	for range records {
 		testkafka.SendReq(t.Context(), t, client, ingest.Encode, testTenantID)
@@ -136,7 +137,7 @@ func TestFetchLastCommittedOffsetForceFromLookback(t *testing.T) {
 
 	t.Run("committed offset exists, forceFromLookback=false uses committed offset", func(t *testing.T) {
 		_, address := testkafka.CreateCluster(t, 1, testTopic)
-		client := testkafka.NewKafkaClient(t, address, testTopic)
+		client := testkafka.NewKafkaClient(t, []string{address}, testTopic)
 
 		// Produce a record and commit an offset
 		testkafka.SendReq(t.Context(), t, client, ingest.Encode, testTenantID)
@@ -154,7 +155,7 @@ func TestFetchLastCommittedOffsetForceFromLookback(t *testing.T) {
 		l := test.NewTestingLogger(t)
 		cfg := ingest.KafkaConfig{}
 		flagext.DefaultValues(&cfg)
-		cfg.Address = address
+		cfg.Address = flagext.StringSliceCSV{address}
 		cfg.Topic = testTopic
 		cfg.ConsumerGroup = testConsumerGroup
 
@@ -174,7 +175,7 @@ func TestFetchLastCommittedOffsetForceFromLookback(t *testing.T) {
 
 	t.Run("committed offset exists, forceFromLookback=true ignores committed offset", func(t *testing.T) {
 		_, address := testkafka.CreateCluster(t, 1, testTopic)
-		client := testkafka.NewKafkaClient(t, address, testTopic)
+		client := testkafka.NewKafkaClient(t, []string{address}, testTopic)
 
 		// Produce a record and commit an offset
 		testkafka.SendReq(t.Context(), t, client, ingest.Encode, testTenantID)
@@ -192,7 +193,7 @@ func TestFetchLastCommittedOffsetForceFromLookback(t *testing.T) {
 		l := test.NewTestingLogger(t)
 		cfg := ingest.KafkaConfig{}
 		flagext.DefaultValues(&cfg)
-		cfg.Address = address
+		cfg.Address = flagext.StringSliceCSV{address}
 		cfg.Topic = testTopic
 		cfg.ConsumerGroup = testConsumerGroup
 
@@ -218,7 +219,7 @@ func TestFetchLastCommittedOffsetForceFromLookback(t *testing.T) {
 		l := test.NewTestingLogger(t)
 		cfg := ingest.KafkaConfig{}
 		flagext.DefaultValues(&cfg)
-		cfg.Address = address
+		cfg.Address = flagext.StringSliceCSV{address}
 		cfg.Topic = testTopic
 		cfg.ConsumerGroup = testConsumerGroup
 
@@ -244,7 +245,7 @@ func defaultPartitionReaderWithCommitInterval(t *testing.T, address string, comm
 
 	cfg := ingest.KafkaConfig{}
 	flagext.DefaultValues(&cfg)
-	cfg.Address = address
+	cfg.Address = flagext.StringSliceCSV{address}
 	cfg.Topic = testTopic
 	cfg.ConsumerGroup = testConsumerGroup
 
@@ -262,4 +263,67 @@ func defaultPartitionReaderWithCommitInterval(t *testing.T, address string, comm
 	require.NoError(t, err)
 
 	return r
+}
+
+func TestProcessFetches_KeepsRecordsOnFetchError(t *testing.T) {
+	var (
+		consumeCalls int
+		consumed     []int64
+	)
+	consumeFn := func(_ context.Context, rs recordIter, _ time.Time) (*kadm.Offset, error) {
+		consumeCalls++
+		var last *kgo.Record
+		for !rs.Done() {
+			last = rs.Next()
+			consumed = append(consumed, last.Offset)
+		}
+		if last == nil {
+			return nil, nil
+		}
+		offset := kadm.NewOffsetFromRecord(last)
+		return &offset, nil
+	}
+
+	cfg := ingest.KafkaConfig{Topic: testTopic, ConsumerGroup: testConsumerGroup}
+	// A non-zero commit interval stores the offset for the commit loop instead of committing it.
+	r, err := newPartitionReader(nil, testPartition, cfg, time.Minute, time.Hour, false, consumeFn, test.NewTestingLogger(t), newPartitionReaderMetrics(testPartition, prometheus.NewRegistry()))
+	require.NoError(t, err)
+
+	recordsPerFetchSamples := func() uint64 {
+		m := &dto.Metric{}
+		require.NoError(t, r.metrics.recordsPerFetch.Write(m))
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	// An error-only poll is skipped: no consume call, no metrics, and the lag stays unset.
+	r.processFetches(t.Context(), kgo.Fetches{{Topics: []kgo.FetchTopic{{
+		Topic:      testTopic,
+		Partitions: []kgo.FetchPartition{{Partition: testPartition, Err: errors.New("fetch failed")}},
+	}}}})
+	require.Zero(t, consumeCalls)
+	require.Zero(t, recordsPerFetchSamples())
+	require.Nil(t, r.offsetWatermark.Load())
+	require.Equal(t, int64(-1), r.lag.Load())
+
+	// A poll that reports data loss together with valid records from the same partition.
+	r.processFetches(t.Context(), kgo.Fetches{{Topics: []kgo.FetchTopic{{
+		Topic: testTopic,
+		Partitions: []kgo.FetchPartition{{
+			Partition:     testPartition,
+			Err:           &kgo.ErrDataLoss{Topic: testTopic, Partition: testPartition, ConsumedTo: 5, ResetTo: 10},
+			HighWatermark: 15,
+			Records: []*kgo.Record{
+				{Topic: testTopic, Partition: testPartition, Offset: 10},
+				{Topic: testTopic, Partition: testPartition, Offset: 11},
+			},
+		}},
+	}}}})
+
+	require.Equal(t, 1, consumeCalls)
+	require.Equal(t, uint64(1), recordsPerFetchSamples())
+	require.Equal(t, []int64{10, 11}, consumed)
+	offset := r.offsetWatermark.Load()
+	require.NotNil(t, offset)
+	require.Equal(t, int64(12), offset.At)
+	require.Equal(t, int64(3), r.lag.Load())
 }

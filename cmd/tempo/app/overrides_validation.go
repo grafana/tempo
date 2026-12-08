@@ -2,7 +2,9 @@ package app
 
 import (
 	"fmt"
+	"time"
 
+	"github.com/grafana/tempo/v3/modules/frontend/querybudget"
 	"github.com/grafana/tempo/v3/modules/generator/validation"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/modules/overrides/userconfigurable/api"
@@ -69,6 +71,19 @@ func (r *runtimeConfigValidator) Validate(config *overrides.Overrides) (warnings
 
 	spanBuckets := config.MetricsGenerator.Processor.SpanMetrics.HistogramBuckets
 	if err := validation.ValidateHistogramBuckets(spanBuckets, "metrics_generator.processor.span_metrics.histogram_buckets"); err != nil {
+		return warnings, err
+	}
+
+	// Only values set in the same block, since each component validates against its own query_frontend config.
+	if minSearch, maxSearch := config.Read.MinSearchDuration, config.Read.MaxSearchDuration; maxSearch > 0 && minSearch > maxSearch {
+		return warnings, fmt.Errorf("read.min_search_duration %s is greater than read.max_search_duration %s", time.Duration(minSearch), time.Duration(maxSearch))
+	}
+	if minMetrics, maxMetrics := config.Read.MinMetricsDuration, config.Read.MaxMetricsDuration; maxMetrics > 0 && minMetrics > maxMetrics {
+		return warnings, fmt.Errorf("read.min_metrics_duration %s is greater than read.max_metrics_duration %s", time.Duration(minMetrics), time.Duration(maxMetrics))
+	}
+
+	qb := config.Read.QueryBudget
+	if err := querybudget.ValidateLimits(qb.Mode, qb.Rate, qb.Burst); err != nil {
 		return warnings, err
 	}
 

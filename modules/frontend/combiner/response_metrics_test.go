@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"github.com/stretchr/testify/assert"
 )
@@ -11,7 +12,8 @@ import (
 // fakePipelineResponse implements PipelineResponse for tests. The cache hit
 // header is what `IsCacheHit` keys on.
 type fakePipelineResponse struct {
-	cacheHit bool
+	cacheHit   bool
+	isMetadata bool
 }
 
 func (f *fakePipelineResponse) HTTPResponse() *http.Response {
@@ -23,7 +25,17 @@ func (f *fakePipelineResponse) HTTPResponse() *http.Response {
 }
 
 func (f *fakePipelineResponse) RequestData() any { return nil }
-func (f *fakePipelineResponse) IsMetadata() bool { return false }
+func (f *fakePipelineResponse) IsMetadata() bool { return f.isMetadata }
+
+// fakeCostedResponse also carries the cost of its job, like the responses of the pipeline.
+type fakeCostedResponse struct {
+	fakePipelineResponse
+	cost   jobcost.Cost
+	tenant string
+}
+
+func (f *fakeCostedResponse) Cost() jobcost.Cost { return f.cost }
+func (f *fakeCostedResponse) Tenant() string     { return f.tenant }
 
 func TestSearchMetricsCombiner_SumsNewFields(t *testing.T) {
 	mc := NewSearchMetricsCombiner()
@@ -187,24 +199,63 @@ func TestMergeAdditionalMetrics(t *testing.T) {
 	assert.Equal(t, map[string]int64{tempopb.AdditionalMetricEngineBytes: 3}, dst)
 }
 
-func TestMetricsCombiners_ReportInspectedBytesPerResponse(t *testing.T) {
-	var reported []uint64
-	opt := WithInspectedBytesReporter(func(b uint64) { reported = append(reported, b) })
+func TestMetricsCombiners_ReportAndObserveInspectedBytes(t *testing.T) {
+	type observation struct {
+		tenant string
+		bytes  uint64
+		cost   jobcost.Cost
+	}
+
+	var (
+		reported []uint64
+		observed []observation
+	)
+	opt := WithOptions(
+		WithInspectedBytesReporter(func(b uint64) { reported = append(reported, b) }),
+		WithJobInspectedBytesObserver(func(tenant string, b uint64, c jobcost.Cost) {
+			observed = append(observed, observation{tenant, b, c})
+		}),
+	)
 
 	traceByID := NewTraceByIDMetricsCombiner(opt)
 	search := NewSearchMetricsCombiner(opt)
 	metadata := NewMetadataMetricsCombiner(opt)
 	queryRange := NewQueryRangeMetricsCombiner(opt)
 
-	traceByID.Combine(&tempopb.TraceByIDMetrics{InspectedBytes: 3}, &fakePipelineResponse{})
-	traceByID.Combine(&tempopb.TraceByIDMetrics{InspectedBytes: 30}, &fakePipelineResponse{cacheHit: true})
-	search.Combine(&tempopb.SearchMetrics{InspectedBytes: 1}, &fakePipelineResponse{})
-	search.Combine(&tempopb.SearchMetrics{InspectedBytes: 10}, &fakePipelineResponse{cacheHit: true})
-	metadata.Combine(&tempopb.MetadataMetrics{InspectedBytes: 100}, &fakePipelineResponse{})
-	queryRange.Combine(&tempopb.SearchMetrics{InspectedBytes: 1000}, &fakePipelineResponse{})
-	queryRange.Combine(&tempopb.SearchMetrics{InspectedBytes: 10000}, &fakePipelineResponse{cacheHit: true})
+	block := jobcost.Cost{Kind: jobcost.KindBlock, Base: 100, Estimate: 7}
+	liveStore := jobcost.Cost{Kind: jobcost.KindLiveStore, Estimate: 9}
+	job := func(cost jobcost.Cost) *fakeCostedResponse { return &fakeCostedResponse{cost: cost, tenant: "t"} }
+	cached := func(cost jobcost.Cost) *fakeCostedResponse {
+		return &fakeCostedResponse{fakePipelineResponse{cacheHit: true}, cost, "t"}
+	}
+	summary := func(cost jobcost.Cost) *fakeCostedResponse {
+		return &fakeCostedResponse{fakePipelineResponse{isMetadata: true}, cost, "t"}
+	}
+
+	traceByID.Combine(&tempopb.TraceByIDMetrics{InspectedBytes: 3}, job(block))
+	traceByID.Combine(&tempopb.TraceByIDMetrics{InspectedBytes: 30}, cached(block))
+	traceByID.Combine(&tempopb.TraceByIDMetrics{}, &fakePipelineResponse{})
+	traceByID.Combine(nil, job(block))
+	search.Combine(&tempopb.SearchMetrics{InspectedBytes: 1}, job(liveStore))
+	search.Combine(&tempopb.SearchMetrics{InspectedBytes: 10}, cached(block))
+	// the sharder summarizes the jobs of a query, which is not a job
+	search.CombineMetadata(&tempopb.SearchMetrics{TotalJobs: 5, TotalBlocks: 2}, summary(block))
+	metadata.Combine(&tempopb.MetadataMetrics{InspectedBytes: 100}, job(block))
+	queryRange.Combine(&tempopb.SearchMetrics{InspectedBytes: 1000}, job(block))
+	queryRange.Combine(&tempopb.SearchMetrics{InspectedBytes: 10000}, cached(block))
 	queryRange.Combine(&tempopb.SearchMetrics{}, &fakePipelineResponse{})
+	queryRange.Combine(&tempopb.SearchMetrics{TotalJobs: 5, TotalBlocks: 2, TotalBlockBytes: 100}, summary(block))
 
 	// cache hits and zero-byte responses are not reported
 	assert.Equal(t, []uint64{3, 1, 100, 1000}, reported)
+	// cache hits, missing metrics and summaries are not observed, zero-byte responses are.
+	// responses that do not carry a cost and a tenant are observed without them
+	assert.Equal(t, []observation{
+		{"t", 3, block},
+		{"", 0, jobcost.Cost{}},
+		{"t", 1, liveStore},
+		{"t", 100, block},
+		{"t", 1000, block},
+		{"", 0, jobcost.Cost{}},
+	}, observed)
 }

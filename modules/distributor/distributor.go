@@ -22,7 +22,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/util/strutil"
-	"github.com/segmentio/fasthash/fnv1a"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -463,9 +462,10 @@ func (d *Distributor) checkForRateLimits(tracesSize, spanCount int, userID, limi
 			globalLimit = limit * d.DistributorRing.InstancesCount()
 		}
 
-		// batch size is too big if it's more than the limit and burst both
-		if tracesSize > limit && tracesSize > burst {
-			return status.Errorf(codes.ResourceExhausted,
+		// A batch larger than the bucket capacity can never fit, even after refill.
+		// Reject it permanently so OTLP clients do not retry it.
+		if tracesSize > burst {
+			return status.Errorf(codes.InvalidArgument,
 				"%s: batch size (%d bytes) exceeds ingestion limit (local: %d bytes/s, global: %d bytes/s, burst: %d bytes) while adding %d bytes for user %s. consider reducing batch size or increasing rate limit.",
 				overrides.ErrorPrefixRateLimited, tracesSize, limit, globalLimit, burst, tracesSize, subject)
 		}
@@ -595,7 +595,7 @@ func (d *Distributor) PushTraces(ctx context.Context, traces ptrace.Traces) (*te
 	}
 
 	if err := d.forwardersManager.ForTenant(userID).ForwardTraces(ctx, traces); err != nil {
-		_ = level.Warn(d.logger).Log("msg", "failed to forward batches for tenant=%s: %w", userID, err)
+		_ = level.Warn(d.logger).Log("msg", "failed to forward batches", "tenant", userID, "err", err)
 	}
 
 	if d.pushSpansToKafka {
@@ -797,13 +797,13 @@ func requestsByTraceID(batches []*v1.ResourceSpans, userID string, spanCount, ma
 	}
 
 	for _, b := range batches {
-		spansByILS := make(map[uint64]*v1.ScopeSpans)
 		// check resource for large attributes
 		if maxSpanAttrSize > 0 && b.Resource != nil {
 			truncatedCount.Resource += processAttributes(b.Resource.Attributes, maxSpanAttrSize, &truncationExample, "resource", userID)
 		}
 
 		for _, ils := range b.ScopeSpans {
+			spansByILS := make(map[uint64]*v1.ScopeSpans)
 
 			// check instrumentation for large attributes
 			if maxSpanAttrSize > 0 && ils.Scope != nil {
@@ -840,7 +840,7 @@ func requestsByTraceID(batches []*v1.ResourceSpans, userID string, spanCount, ma
 				traceID := span.TraceId
 				if !validation.ValidTraceID(traceID) {
 					overrides.RecordDiscardedSpans(spanCount, overrides.ReasonInvalidTraceID, userID)
-					return nil, nil, truncatedAttributesCount{}, nil, status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit, received %d bits", len(traceID)*8)
+					return nil, nil, truncatedAttributesCount{}, nil, status.Errorf(codes.InvalidArgument, "trace ids must be 128 bit and not all zero, received %d bits", len(traceID)*8)
 				}
 
 				if !validation.ValidSpanID(span.SpanId) {
@@ -849,19 +849,13 @@ func requestsByTraceID(batches []*v1.ResourceSpans, userID string, spanCount, ma
 				}
 
 				traceKey := util.HashForTraceID(traceID)
-				ilsKey := traceKey
-				if ils.Scope != nil {
-					ilsKey = fnv1a.AddString64(ilsKey, ils.Scope.Name)
-					ilsKey = fnv1a.AddString64(ilsKey, ils.Scope.Version)
-				}
-
-				existingILS, ilsAdded := spansByILS[ilsKey]
+				existingILS, ilsAdded := spansByILS[traceKey]
 				if !ilsAdded {
 					existingILS = &v1.ScopeSpans{
 						Scope: ils.Scope,
 						Spans: make([]*v1.Span, 0, perTracePrealloc),
 					}
-					spansByILS[ilsKey] = existingILS
+					spansByILS[traceKey] = existingILS
 				}
 				existingILS.Spans = append(existingILS.Spans, span)
 

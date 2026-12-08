@@ -16,6 +16,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend/gcs"
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/backend/s3"
+	"github.com/grafana/tempo/v3/tempodb/backend/s3express"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/grafana/tempo/v3/tempodb/pool"
@@ -38,7 +39,9 @@ const (
 	DefaultPrefetchTraceCount   = 1000
 	DefaultSearchChunkSizeBytes = 1_000_000
 	DefaultReadBufferCount      = 32
-	DefaultReadBufferSize       = 1 * 1024 * 1024
+	DefaultReadBufferSize       = 2 * 1024 * 1024
+
+	DefaultTraceByIDReadBufferSize = 512 * 1024
 )
 
 // Config holds the entirety of tempodb configuration
@@ -55,6 +58,7 @@ type Config struct {
 	BlocklistPollFallback                  bool          `yaml:"blocklist_poll_fallback"`
 	BlocklistPollTenantIndexBuilders       int           `yaml:"blocklist_poll_tenant_index_builders"`
 	BlocklistPollStaleTenantIndex          time.Duration `yaml:"blocklist_poll_stale_tenant_index"`
+	BlocklistPollTenantIndexV2             bool          `yaml:"blocklist_poll_tenant_index_v2"`
 	BlocklistPollJitterMs                  int           `yaml:"blocklist_poll_jitter_ms"`
 	BlocklistPollTolerateConsecutiveErrors int           `yaml:"blocklist_poll_tolerate_consecutive_errors"`
 	BlocklistPollTolerateTenantFailures    int           `yaml:"blocklist_poll_tolerate_tenant_failures"`
@@ -63,11 +67,12 @@ type Config struct {
 	EmptyTenantDeletionAge     time.Duration `yaml:"empty_tenant_deletion_age"`
 
 	// backends
-	Backend string        `yaml:"backend"`
-	Local   *local.Config `yaml:"local"`
-	GCS     *gcs.Config   `yaml:"gcs"`
-	S3      *s3.Config    `yaml:"s3"`
-	Azure   *azure.Config `yaml:"azure"`
+	Backend   string            `yaml:"backend"`
+	Local     *local.Config     `yaml:"local"`
+	GCS       *gcs.Config       `yaml:"gcs"`
+	S3        *s3.Config        `yaml:"s3"`
+	S3Express *s3express.Config `yaml:"s3express"`
+	Azure     *azure.Config     `yaml:"azure"`
 
 	// legacy cache config. this is loaded by tempodb and added to the cache
 	// provider on construction
@@ -93,6 +98,8 @@ type SearchConfig struct {
 	// vParquet blocks
 	ReadBufferCount     int `yaml:"read_buffer_count"`
 	ReadBufferSizeBytes int `yaml:"read_buffer_size_bytes"`
+	// TraceByIDReadBufferSizeBytes overrides read_buffer_size_bytes for trace-by-ID lookups.
+	TraceByIDReadBufferSizeBytes int `yaml:"trace_by_id_read_buffer_size_bytes"`
 	// todo: consolidate caching config in one spot
 	CacheControl CacheControlConfig `yaml:"cache_control"`
 }
@@ -102,6 +109,7 @@ func (c *SearchConfig) RegisterFlagsAndApplyDefaults(string, *flag.FlagSet) {
 	c.PrefetchTraceCount = DefaultPrefetchTraceCount
 	c.ReadBufferCount = DefaultReadBufferCount
 	c.ReadBufferSizeBytes = DefaultReadBufferSize
+	c.TraceByIDReadBufferSizeBytes = DefaultTraceByIDReadBufferSize
 }
 
 func (c SearchConfig) ApplyToOptions(o *common.SearchOptions) {
@@ -109,6 +117,7 @@ func (c SearchConfig) ApplyToOptions(o *common.SearchOptions) {
 	o.PrefetchTraceCount = c.PrefetchTraceCount
 	o.ReadBufferCount = c.ReadBufferCount
 	o.ReadBufferSize = c.ReadBufferSizeBytes
+	o.TraceByIDReadBufferSize = c.TraceByIDReadBufferSizeBytes
 
 	if o.ChunkSizeBytes == 0 {
 		o.ChunkSizeBytes = DefaultSearchChunkSizeBytes
@@ -121,6 +130,9 @@ func (c SearchConfig) ApplyToOptions(o *common.SearchOptions) {
 	}
 	if o.ReadBufferCount <= 0 {
 		o.ReadBufferCount = DefaultReadBufferCount
+	}
+	if o.TraceByIDReadBufferSize <= 0 {
+		o.TraceByIDReadBufferSize = DefaultTraceByIDReadBufferSize
 	}
 }
 

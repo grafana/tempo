@@ -1,12 +1,14 @@
 package vparquet4
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -310,11 +312,11 @@ func (s *span) DescendantOf(lhs, rhs []traceql.Span, falseForAll, invert, union 
 	// entry til the end of the slice.
 	// it might be even better to clone the lhs slice. sort one by left and one by right and search the one that
 	// requires less seeking after the search. this would be faster but cloning the slice would be costly in mem
-	sortFn := func(i, j int) bool { return lhs[i].(*span).nestedSetLeft > lhs[j].(*span).nestedSetLeft } // sort asc b/c we are interested in lhs nestedSetLeft > rhs nestedSetLeft
+	sortFn := func(a, b traceql.Span) int { return cmp.Compare(b.(*span).nestedSetLeft, a.(*span).nestedSetLeft) } // sort asc b/c we are interested in lhs nestedSetLeft > rhs nestedSetLeft
 	if invert {
-		sortFn = func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft } // sort desc b/c we want the inverse relationship. see descendantOf func
+		sortFn = func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) } // sort desc b/c we want the inverse relationship. see descendantOf func
 	}
-	sort.Slice(lhs, sortFn)
+	slices.SortFunc(lhs, sortFn)
 
 	descendantOf := func(a, b *span) bool {
 		if a.nestedSetLeft == 0 ||
@@ -372,9 +374,9 @@ func (s *span) DescendantOf(lhs, rhs []traceql.Span, falseForAll, invert, union 
 //   - go back to rhs iteration and repeat until slices are exhausted
 func descendantOfUnion(lhs, rhs []traceql.Span, invert bool, buffer []traceql.Span) []traceql.Span {
 	// union is harder b/c we have to find all matches on both the left and rhs
-	sort.Slice(lhs, func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft })
+	slices.SortFunc(lhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
 	if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
-		sort.Slice(rhs, func(i, j int) bool { return rhs[i].(*span).nestedSetLeft < rhs[j].(*span).nestedSetLeft })
+		slices.SortFunc(rhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
 	}
 
 	isAfter := func(a, b *span) bool {
@@ -455,9 +457,9 @@ func (s *span) SiblingOf(lhs, rhs []traceql.Span, falseForAll, union bool, buffe
 
 	if union {
 		// union is more difficult b/c we have to find all matches on both the left and rhs
-		sort.Slice(lhs, func(i, j int) bool { return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent })
+		slices.SortFunc(lhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) })
 		if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
-			sort.Slice(rhs, func(i, j int) bool { return rhs[i].(*span).nestedSetParent < rhs[j].(*span).nestedSetParent })
+			slices.SortFunc(rhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) })
 		}
 
 		siblingOf := func(a, b *span) bool {
@@ -474,8 +476,8 @@ func (s *span) SiblingOf(lhs, rhs []traceql.Span, falseForAll, union bool, buffe
 	}
 
 	// this is easy. we're just looking for anything on the lhs side with the same nested set parent as the rhs
-	sort.Slice(lhs, func(i, j int) bool {
-		return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent
+	slices.SortFunc(lhs, func(a, b traceql.Span) int {
+		return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent)
 	})
 
 	siblingOf := func(a, b *span) bool {
@@ -542,17 +544,17 @@ func (s *span) ChildOf(lhs, rhs []traceql.Span, falseForAll, invert, union bool,
 			parents, children = children, parents
 		}
 
-		sort.Slice(parents, func(i, j int) bool { return parents[i].(*span).nestedSetLeft < parents[j].(*span).nestedSetLeft })
-		sort.Slice(children, func(i, j int) bool { return children[i].(*span).nestedSetParent < children[j].(*span).nestedSetParent })
+		slices.SortFunc(parents, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
+		slices.SortFunc(children, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) })
 
 		return nestedSetOneManyLoop(parents, children, isValid, childOf, isAfter, falseForAll, invert, union, buffer)
 	}
 
 	// we will search the LHS by either nestedSetLeft or nestedSetParent. if we are doing child we sort by nestedSetLeft
 	// so we can quickly find children. if the invert flag is set we are looking for parents and so we sort appropriately
-	sortFn := func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft }
+	sortFn := func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) }
 	if invert {
-		sortFn = func(i, j int) bool { return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent }
+		sortFn = func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetParent, b.(*span).nestedSetParent) }
 	}
 
 	childOf := func(a, b *span) bool {
@@ -561,7 +563,7 @@ func (s *span) ChildOf(lhs, rhs []traceql.Span, falseForAll, invert, union bool,
 			b.nestedSetParent != 0
 	}
 
-	sort.Slice(lhs, sortFn)
+	slices.SortFunc(lhs, sortFn)
 	for _, r := range rhs {
 		findFn := func(i int) bool { return lhs[i].(*span).nestedSetLeft >= r.(*span).nestedSetParent }
 		if invert {
@@ -1270,8 +1272,8 @@ func (i *bridgeIterator) Next() (*parquetquery.IteratorResult, error) {
 			}
 		}
 
-		sort.Slice(i.nextSpans, func(j, k int) bool {
-			return parquetquery.CompareRowNumbers(DefinitionLevelResourceSpansILSSpan, i.nextSpans[j].rowNum, i.nextSpans[k].rowNum) == -1
+		slices.SortFunc(i.nextSpans, func(a, b *span) int {
+			return parquetquery.CompareRowNumbers(DefinitionLevelResourceSpansILSSpan, a.rowNum, b.rowNum)
 		})
 
 		// found something!
@@ -1625,7 +1627,7 @@ func (i *mergeSpansetIterator) Close() {
 //                                                            V
 
 func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
-	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.StartTimeUnixNanos, req.EndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
+	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
 	}
@@ -1976,25 +1978,7 @@ func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parqu
 		}
 	}
 
-	specialCase := func(cond traceql.Condition, columnPath string) (handled bool) {
-		// Operands that need special handling.
-		switch cond.Op {
-		case traceql.OpNone:
-			addPredicate(columnPath, nil) // No filtering
-			columnSelectAs[columnPath] = cond.Attribute.Name
-			return true
-		case traceql.OpExists:
-			addPredicate(columnPath, &parquetquery.SkipNilsPredicate{})
-			columnSelectAs[columnPath] = cond.Attribute.Name
-			return true
-		case traceql.OpNotExists:
-			iters = append(iters, makeIter(columnPath, parquetquery.NewNilValuePredicate(), cond.Attribute.Name))
-			return true
-		default:
-			return false
-		}
-	}
-
+	existsIters := existenceIters{}
 	for _, cond := range conditions {
 		// Intrinsic?
 		switch cond.Attribute.Intrinsic {
@@ -2127,7 +2111,17 @@ func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parqu
 
 		// Well-known attribute?
 		if entry, ok := WellKnownColumnLookups[cond.Attribute.Name]; ok && entry.level != traceql.AttributeScopeResource {
-			if specialCase(cond, entry.ColumnPath) {
+			if existsCond, ok := dedicatedExistenceCondition(conditions, cond); ok {
+				if !existsIters.add(entry.ColumnPath, existsCond.Op) {
+					continue
+				}
+				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, entry.ColumnPath,
+					DefinitionLevelResourceSpansILSSpan, DefinitionLevelResourceSpansILSSpanAttrs,
+					columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool)
+				if err != nil {
+					return nil, fmt.Errorf("creating span existence iterator: %w", err)
+				}
+				iters = append(iters, existsIter)
 				continue
 			}
 
@@ -2145,7 +2139,17 @@ func createSpanIterator(makeIter, makeNilIter makeIterFn, innerIterators []parqu
 
 		// Attributes stored in dedicated columns
 		if c, ok := columnMapping.get(cond.Attribute.Name); ok {
-			if specialCase(cond, c.ColumnPath) {
+			if existsCond, ok := dedicatedExistenceCondition(conditions, cond); ok {
+				if !existsIters.add(c.ColumnPath, existsCond.Op) {
+					continue
+				}
+				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, c.ColumnPath,
+					DefinitionLevelResourceSpansILSSpan, DefinitionLevelResourceSpansILSSpanAttrs,
+					columnPathSpanAttrKey, columnPathSpanAttrString, columnPathSpanAttrInt, columnPathSpanAttrDouble, columnPathSpanAttrBool)
+				if err != nil {
+					return nil, fmt.Errorf("creating span existence iterator: %w", err)
+				}
+				iters = append(iters, existsIter)
 				continue
 			}
 
@@ -2378,29 +2382,21 @@ func createResourceIterator(makeIter, makeNilIter makeIterFn, instrumentationIte
 		columnPredicates[columnPath] = append(columnPredicates[columnPath], p)
 	}
 
-	specialCase := func(cond traceql.Condition, columnPath string) (handled bool) {
-		// Operands that need special handling.
-		switch cond.Op {
-		case traceql.OpNone:
-			addPredicate(columnPath, nil) // No filtering
-			columnSelectAs[columnPath] = cond.Attribute.Name
-			return true
-		case traceql.OpExists:
-			addPredicate(columnPath, &parquetquery.SkipNilsPredicate{})
-			columnSelectAs[columnPath] = cond.Attribute.Name
-			return true
-		case traceql.OpNotExists:
-			iters = append(iters, makeIter(columnPath, parquetquery.NewNilValuePredicate(), cond.Attribute.Name))
-			return true
-		default:
-			return false
-		}
-	}
-
+	existsIters := existenceIters{}
 	for _, cond := range conditions {
 		// Well-known selector?
 		if entry, ok := WellKnownColumnLookups[cond.Attribute.Name]; ok && entry.level != traceql.AttributeScopeSpan {
-			if specialCase(cond, entry.ColumnPath) {
+			if existsCond, ok := dedicatedExistenceCondition(conditions, cond); ok {
+				if !existsIters.add(entry.ColumnPath, existsCond.Op) {
+					continue
+				}
+				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, entry.ColumnPath,
+					DefinitionLevelResourceSpans, DefinitionLevelResourceAttrs,
+					columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool)
+				if err != nil {
+					return nil, fmt.Errorf("creating resource existence iterator: %w", err)
+				}
+				iters = append(iters, existsIter)
 				continue
 			}
 
@@ -2417,7 +2413,17 @@ func createResourceIterator(makeIter, makeNilIter makeIterFn, instrumentationIte
 
 		// Attributes stored in dedicated columns
 		if c, ok := columnMapping.get(cond.Attribute.Name); ok {
-			if specialCase(cond, c.ColumnPath) {
+			if existsCond, ok := dedicatedExistenceCondition(conditions, cond); ok {
+				if !existsIters.add(c.ColumnPath, existsCond.Op) {
+					continue
+				}
+				existsIter, err := createDedicatedExistenceIterator(makeIter, makeNilIter, existsCond, c.ColumnPath,
+					DefinitionLevelResourceSpans, DefinitionLevelResourceAttrs,
+					columnPathResourceAttrKey, columnPathResourceAttrString, columnPathResourceAttrInt, columnPathResourceAttrDouble, columnPathResourceAttrBool)
+				if err != nil {
+					return nil, fmt.Errorf("creating resource existence iterator: %w", err)
+				}
+				iters = append(iters, existsIter)
 				continue
 			}
 
@@ -3018,6 +3024,111 @@ func createBoolPredicate(op traceql.Operator, operands traceql.Operands) (parque
 	}
 }
 
+// dedicatedExistenceCondition returns the existence condition that builds cond's iterator, so each value is selected once.
+func dedicatedExistenceCondition(conditions []traceql.Condition, cond traceql.Condition) (traceql.Condition, bool) {
+	var exists, none bool
+	for _, c := range conditions {
+		// Intrinsics share names like "name" with attributes but read other columns.
+		if c.Attribute.Name != cond.Attribute.Name || c.Attribute.Intrinsic != traceql.IntrinsicNone {
+			continue
+		}
+		switch c.Op {
+		case traceql.OpExists:
+			exists = true
+		case traceql.OpNone:
+			none = true
+		}
+	}
+
+	merged := cond
+	switch {
+	case none:
+		merged.Op = traceql.OpNone
+	case cond.Op == traceql.OpNotExists:
+		// = nil and != nil select disjoint rows, so they keep separate iterators.
+	case exists:
+		merged.Op = traceql.OpExists
+	default:
+		// A value condition next to = nil only matches other rows.
+		return cond, false
+	}
+	return merged, true
+}
+
+type existenceIterKey struct {
+	columnPath string
+	op         traceql.Operator
+}
+
+// existenceIters records the existence iterators already built, so conditions sharing one select each value once.
+type existenceIters map[existenceIterKey]struct{}
+
+// add returns false when the iterator for columnPath and op is already built.
+func (e existenceIters) add(columnPath string, op traceql.Operator) bool {
+	k := existenceIterKey{columnPath: columnPath, op: op}
+	if _, ok := e[k]; ok {
+		return false
+	}
+	e[k] = struct{}{}
+	return true
+}
+
+// hasAttr reports whether attrs already holds a, so a dedicated column nil does not hide a value of another type read from generic attributes.
+func hasAttr(attrs []attrVal, a traceql.Attribute) bool {
+	for _, av := range attrs {
+		if av.a == a {
+			return true
+		}
+	}
+	return false
+}
+
+// createDedicatedExistenceIterator also reads generic attributes for != nil, = nil and select/by, because values of another type than the dedicated or well-known column are written there.
+func createDedicatedExistenceIterator(makeIter, makeNilIter makeIterFn, cond traceql.Condition, columnPath string,
+	definitionLevel, attrDefinitionLevel int,
+	keyPath, strPath, intPath, floatPath, boolPath string,
+) (parquetquery.Iterator, error) {
+	switch cond.Op {
+	case traceql.OpExists:
+		genericIter, err := createAttributeIterator(makeIter, []traceql.Condition{cond}, attrDefinitionLevel,
+			keyPath, strPath, intPath, floatPath, boolPath, false, false)
+		if err != nil {
+			return nil, err
+		}
+		return parquetquery.NewUnionIterator(definitionLevel, []parquetquery.Iterator{
+			makeIter(columnPath, &parquetquery.SkipNilsPredicate{}, cond.Attribute.Name),
+			// Only rows with a nil dedicated column can hold the value in generic attributes, so the rest are skipped.
+			parquetquery.NewJoinIterator(definitionLevel, []parquetquery.Iterator{
+				makeIter(columnPath, parquetquery.NewNilValuePredicate(), ""),
+				genericIter,
+			}, nil),
+		}, nil), nil
+	case traceql.OpNotExists:
+		// A single iterator keeps both halves required, also when the query's conditions are ORed.
+		return parquetquery.NewJoinIterator(definitionLevel, []parquetquery.Iterator{
+			makeIter(columnPath, parquetquery.NewNilValuePredicate(), cond.Attribute.Name),
+			// Not selected, the dedicated half already adds the attribute to the span.
+			makeNilIter(keyPath, parquetquery.NewIncludeNilStringEqualPredicate([]byte(cond.Attribute.Name)), ""),
+		}, nil), nil
+	case traceql.OpNone:
+		genericIter, err := createAttributeIterator(makeIter, []traceql.Condition{cond}, attrDefinitionLevel,
+			keyPath, strPath, intPath, floatPath, boolPath, false, false)
+		if err != nil {
+			return nil, err
+		}
+		// The dedicated column gives every row a value or nil, and the collectors drop that nil when generic attributes hold a value.
+		return parquetquery.NewUnionIterator(definitionLevel, []parquetquery.Iterator{
+			makeIter(columnPath, nil, cond.Attribute.Name),
+			parquetquery.NewJoinIterator(definitionLevel, []parquetquery.Iterator{
+				makeIter(columnPath, parquetquery.NewNilValuePredicate(), ""),
+				genericIter,
+			}, nil),
+		}, nil), nil
+	default:
+		return nil, fmt.Errorf("unexpected operator %s for dedicated column existence", cond.Op)
+	}
+}
+
 func createAttributeIterator(makeIter makeIterFn, conditions []traceql.Condition,
 	definitionLevel int,
 	keyPath, strPath, intPath, floatPath, boolPath string,
@@ -3256,7 +3367,7 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 				sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticString(unsafeToString(kv.Value.Bytes())))
 			default:
 				// This is a null value, indicating the attribute doesn't exist
-				if kv.Value.IsNull() {
+				if kv.Value.IsNull() && !hasAttr(sp.spanAttrs, newSpanAttr(kv.Key)) {
 					sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticString("nil"))
 				}
 			}
@@ -3418,7 +3529,7 @@ func (c *batchCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 			c.resAttrs = append(c.resAttrs, attrVal{newResAttr(e.Key), traceql.NewStaticString(unsafeToString(e.Value.Bytes()))})
 		default:
 			// This is a null value, indicating the attribute doesn't exist
-			if e.Value.IsNull() {
+			if e.Value.IsNull() && !hasAttr(c.resAttrs, newResAttr(e.Key)) {
 				c.resAttrs = append(c.resAttrs, attrVal{newResAttr(e.Key), traceql.NewStaticString("nil")})
 			}
 		}
