@@ -100,6 +100,16 @@ docker run grafana/tempo-vulture:3.0.0 \
   --tempo-search-backoff-duration=60s
 ```
 
+For example, a temporary ingestion outage can cause an initial or delayed
+batch to fail.
+Vulture reports the write failure
+and skips read, search, and metrics checks for that trace.
+This avoids additional integrity errors caused by the failed write.
+Traces whose writes complete successfully remain eligible for checks,
+so you can still detect missing or incorrect data.
+This behavior is automatic in continuous mode;
+you don't need an additional flag to enable it.
+
 ### Prometheus metrics
 
 Tempo Vulture exposes the following key metrics:
