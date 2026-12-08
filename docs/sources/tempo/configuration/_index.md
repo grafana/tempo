@@ -56,6 +56,7 @@ The Tempo configuration options include:
       - [Standard overrides](#standard-overrides)
       - [Tenant-specific overrides](#tenant-specific-overrides)
         - [Runtime overrides](#runtime-overrides)
+        - [Metadata-derived ingestion limits](#metadata-derived-ingestion-limits)
         - [User-configurable overrides](#user-configurable-overrides)
       - [Ingestion rate strategy](#ingestion-rate-strategy)
         - [Examples](#examples-1)
@@ -2985,7 +2986,7 @@ overrides:
       [max_bytes_per_trace: <int>]
 ```
 
-When a tenant matches a per-tenant override entry, Tempo doesn't merge that entry field-by-field with `defaults`. Most fields require you to set every value a tenant needs within its own block (some settings, such as `ingestion.rate_strategy`, always use `defaults`). A few metrics-generator fields fall back to `defaults` when unset, but most, including `processors` and `remote_write_headers`, don't. The exception is the ingestion rate limits derived from tenant metadata, described in the next section.
+When a tenant matches a per-tenant override entry, Tempo doesn't merge that entry field-by-field with `defaults`. Most fields require you to set every value a tenant needs within its own block (some settings, such as `ingestion.rate_strategy`, always use `defaults`). A few metrics-generator fields fall back to `defaults` when unset, but most, including `processors` and `remote_write_headers`, don't. The exception is the ingestion rate limits derived from tenant metadata. Refer to [Metadata-derived ingestion limits](#metadata-derived-ingestion-limits).
 
 For a complete per-tenant `metrics_generator` example, including `remote_write_headers` for per-tenant authentication and environment variable expansion, refer to [Multi-tenancy support](https://grafana.com/docs/tempo/<TEMPO_VERSION>/metrics-from-traces/metrics-generator/multitenancy/).
 
