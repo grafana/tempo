@@ -74,12 +74,6 @@ func (op Operator) isBoolean() bool {
 		op == OpRegexMatchNone
 }
 
-// isComparison returns true for the operators that compare two values and return a boolean.
-func (op Operator) isComparison() bool {
-	_, ok := op.Complement()
-	return ok
-}
-
 // isOrdering returns true for the ordering comparison operators (<, <=, >, >=).
 func (op Operator) isOrdering() bool {
 	switch op {

@@ -1896,7 +1896,7 @@ func TestBinOp(t *testing.T) {
 			op:       OpIn,
 			lhs:      NewStaticInt(2),
 			rhs:      NewStaticStringArray([]string{"1", "2", "3"}),
-			expected: StaticUnknown,
+			expected: StaticNil,
 		},
 		{
 			op:       OpNotIn,
@@ -1941,7 +1941,7 @@ func TestBinOp(t *testing.T) {
 			op:       OpRegexMatchAny,
 			lhs:      NewStaticString("1.1"),
 			rhs:      NewStaticFloatArray([]float64{1.1, 2.2, 3.3}),
-			expected: StaticUnknown,
+			expected: StaticNil,
 		},
 		{
 			op:       OpRegexMatchNone,
@@ -2530,6 +2530,9 @@ func TestSpansetFilter_matchesMissingAttribute(t *testing.T) {
 		{`{ !(.foo = nil) }`, true, false},
 		{`{ !(.foo != nil) }`, false, true},
 		{`{ .foo = nil || .foo != "a" }`, false, true},
+		// arithmetic on missing attributes evaluates to nil, not false
+		{`{ .missing1 * 2 = .missing2 * 2 }`, false, false},
+		{`{ !(.missing1 * 2 = .missing2 * 2) }`, false, false},
 	}
 
 	for _, tc := range tests {
@@ -2559,12 +2562,12 @@ func TestSpansetFilter_matchesMissingAttribute(t *testing.T) {
 	}
 }
 
-// The truth tables of SQL's three-valued logic.
+// The truth tables of SQL's three-valued logic, using StaticNil as unknown (NULL).
 func TestBinaryOperationTriStateLogic(t *testing.T) {
 	var (
 		T = StaticTrue
 		F = StaticFalse
-		U = StaticUnknown
+		U = StaticNil
 	)
 
 	tests := []struct {
@@ -2592,20 +2595,20 @@ func TestBinaryOperationTriStateLogic(t *testing.T) {
 		{OpOr, U, F, U},
 		{OpOr, U, U, U},
 
-		// a missing boolean attribute is unknown
-		{OpAnd, StaticNil, T, U},
-		{OpAnd, StaticNil, F, F},
-		{OpOr, StaticNil, T, T},
-		{OpOr, F, StaticNil, U},
-
-		// comparing with unknown or nil is unknown, including a boolean comparison
+		// comparing with nil is nil, including a boolean comparison
 		{OpEqual, U, T, U},
 		{OpNotEqual, U, F, U},
-		{OpEqual, StaticNil, NewStaticString("a"), U},
-		{OpNotEqual, NewStaticString("a"), StaticNil, U},
-		{OpGreater, StaticNil, NewStaticInt(1), U},
-		{OpRegex, StaticNil, NewStaticString("a.*"), U},
-		{OpNotRegex, StaticNil, NewStaticString("a.*"), U},
+		{OpEqual, U, NewStaticString("a"), U},
+		{OpNotEqual, NewStaticString("a"), U, U},
+		{OpGreater, U, NewStaticInt(1), U},
+		{OpRegex, U, NewStaticString("a.*"), U},
+		{OpNotRegex, U, NewStaticString("a.*"), U},
+
+		// arithmetic with nil or mismatched types propagates nil instead of false
+		{OpMult, U, NewStaticInt(2), U},
+		{OpAdd, NewStaticInt(1), U, U},
+		{OpMult, NewStaticString("a"), NewStaticInt(2), U},
+		{OpAnd, NewStaticString("a"), T, U},
 	}
 
 	for _, tc := range tests {
@@ -2617,12 +2620,12 @@ func TestBinaryOperationTriStateLogic(t *testing.T) {
 	}
 }
 
-// NOT of an unknown or missing operand is unknown.
+// NOT of nil (unknown) is nil (unknown).
 func TestUnaryOperationTriStateLogic(t *testing.T) {
 	var (
 		T = StaticTrue
 		F = StaticFalse
-		U = StaticUnknown
+		U = StaticNil
 	)
 
 	tests := []struct {
@@ -2632,8 +2635,7 @@ func TestUnaryOperationTriStateLogic(t *testing.T) {
 	}{
 		{"true", T, F},
 		{"false", F, T},
-		{"unknown", U, U},
-		{"nil", StaticNil, U},
+		{"nil", U, U},
 	}
 
 	for _, tc := range tests {
