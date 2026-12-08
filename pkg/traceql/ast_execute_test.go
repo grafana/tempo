@@ -2533,6 +2533,8 @@ func TestSpansetFilter_matchesMissingAttribute(t *testing.T) {
 		// arithmetic on missing attributes evaluates to nil, not false
 		{`{ .missing1 * 2 = .missing2 * 2 }`, false, false},
 		{`{ !(.missing1 * 2 = .missing2 * 2) }`, false, false},
+		{`{ -.missing = 1 }`, false, false},
+		{`{ !(-.missing = 1) }`, false, false},
 	}
 
 	for _, tc := range tests {

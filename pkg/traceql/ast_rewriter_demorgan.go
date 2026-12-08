@@ -48,13 +48,10 @@ func negateExpression(e FieldExpression) (FieldExpression, bool) {
 	case *BinaryOperation:
 		if e.Op == OpAnd || e.Op == OpOr {
 			lhs, lhsOk := negateExpression(e.LHS)
-			rhs, rhsOk := negateExpression(e.RHS)
-			if !lhsOk && !rhsOk {
-				return nil, false
-			}
 			if !lhsOk {
 				lhs = newUnaryOperation(OpNot, e.LHS)
 			}
+			rhs, rhsOk := negateExpression(e.RHS)
 			if !rhsOk {
 				rhs = newUnaryOperation(OpNot, e.RHS)
 			}
@@ -79,14 +76,11 @@ func negateExpression(e FieldExpression) (FieldExpression, bool) {
 
 		// { .a != nil } and { .a = nil } check that the attribute exists. They are never false for both.
 		attr, ok := e.Expression.(Attribute)
-		if !ok || hasMultipleValues(attr) {
+		if !ok || attr.isEventOrLink() {
 			return nil, false
 		}
-		switch e.Op {
-		case OpExists:
-			return newUnaryOperation(OpNotExists, attr), true
-		case OpNotExists:
-			return newUnaryOperation(OpExists, attr), true
+		if op, ok := flipExistsOp(e.Op); ok {
+			return newUnaryOperation(op, attr), true
 		}
 	}
 
@@ -95,43 +89,28 @@ func negateExpression(e FieldExpression) (FieldExpression, bool) {
 
 // negateComparison returns the operator that is the complement of the comparison, if there is one.
 func negateComparison(b *BinaryOperation) (Operator, bool) {
-	var attributes, statics int
-	onlyScalarAttributes := true
-
-	for _, operand := range []FieldExpression{b.LHS, b.RHS} {
-		switch o := operand.(type) {
-		case Attribute:
-			if hasMultipleValues(o) {
-				return OpNone, false
-			}
-			attributes++
-			onlyScalarAttributes = onlyScalarAttributes && isScalarIntrinsic(o)
-		case Static:
-			// nil comparisons are exists checks
-			if o.Type == TypeNil {
-				return OpNone, false
-			}
-			statics++
-		default:
-			return OpNone, false
-		}
+	attr, ok := b.LHS.(Attribute)
+	static, sOk := b.RHS.(Static)
+	if !ok || !sOk {
+		attr, ok = b.RHS.(Attribute)
+		static, sOk = b.LHS.(Static)
 	}
-	// only the comparison of an attribute with a static value. Two attributes can both be arrays.
-	if attributes != 1 || statics != 1 {
+	if !ok || !sOk || static.Type == TypeNil || attr.isEventOrLink() {
 		return OpNone, false
 	}
 
 	// Attributes can be arrays, which match when any element matches. For them the opposite ordering
 	// operator is not the complement, so it's only flipped for the intrinsics that are never arrays.
-	if b.Op.isOrdering() && !onlyScalarAttributes {
+	if b.Op.isOrdering() && !isScalarIntrinsic(attr) {
 		return OpNone, false
 	}
 
 	return b.Op.Complement()
 }
 
-// hasMultipleValues returns true for attributes that can have a value per event or link of a span.
-func hasMultipleValues(a Attribute) bool {
+// isEventOrLink reports whether the attribute belongs to a span's events or links
+// (a span can have multiple events or links, so one span can have multiple values).
+func (a Attribute) isEventOrLink() bool {
 	switch a.Scope {
 	case AttributeScopeEvent, AttributeScopeLink:
 		return true

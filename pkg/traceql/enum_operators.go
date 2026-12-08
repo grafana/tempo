@@ -114,6 +114,17 @@ func (op Operator) Complement() (Operator, bool) {
 	return OpNone, false
 }
 
+// flipExistsOp returns the opposite existence operator (OpExists <-> OpNotExists).
+func flipExistsOp(op Operator) (Operator, bool) {
+	switch op {
+	case OpExists:
+		return OpNotExists, true
+	case OpNotExists:
+		return OpExists, true
+	}
+	return OpNone, false
+}
+
 func (op Operator) binaryTypesValid(lhsT StaticType, rhsT StaticType) bool {
 	return binaryTypeValid(op, lhsT) && binaryTypeValid(op, rhsT)
 }

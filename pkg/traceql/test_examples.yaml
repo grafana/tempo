@@ -334,6 +334,7 @@ valid:
   - '{ !(!(span.a > 1 || span.b > 1)) }'
   - '{ !(!(span.a = span.b || span.c = span.d)) }'
   - '{ !(.foo = nil) }'
+  - '{ !(name = nil) }'
   - '{ !span.flag }'
   - '{ !span.flag || span.other = "yes" }'
   - '{ !(span.num * 2 > 25) }'
@@ -568,6 +569,10 @@ unsupported:
   - '{ nil = .foo }'
   - '{ !(.foo != nil) }'
   - '{ !(!(.foo = nil)) }'
+  # nil checks on non-attribute expressions - will be valid when supported
+  - '{ (span.a + 1) = nil }'
+  - '{ (span.a + 1) != nil }'
+  - '{ !((span.a + 1) != nil) }'
   # static on lhs of ordering comparisons - will be valid when supported
   - '{ 2s < duration }'
   - '{ 2s <= duration }'

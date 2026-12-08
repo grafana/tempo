@@ -586,10 +586,12 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 	}
 }
 
-// Without the demorgan rewrite a negation is evaluated by the engine. It is true for a span that
-// lacks the attribute of an exists check, which an unfiltered fetch of the column wouldn't return.
+// Without the demorgan rewrite a negation is evaluated by the engine. Existence checks flip
+// directly between OpExists and OpNotExists, and fetchNilCheckedValues adds OpNone when
+// AllConditions is false.
 func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
 	foo := NewScopedAttribute(AttributeScopeSpan, false, "foo")
+	bar := NewScopedAttribute(AttributeScopeSpan, false, "bar")
 
 	tests := []struct {
 		query         string
@@ -598,8 +600,8 @@ func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
 	}{
 		{
 			query:         `{ !(span.foo != nil) }`,
-			conditions:    []Condition{newCondition(foo, OpNone), newCondition(foo, OpNotExists)},
-			allConditions: false,
+			conditions:    []Condition{newCondition(foo, OpNotExists)},
+			allConditions: true,
 		},
 		{
 			// only true when span.foo is present
@@ -609,7 +611,17 @@ func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
 		},
 		{
 			query:         `{ !(!(span.foo = nil)) }`,
-			conditions:    []Condition{newCondition(foo, OpNone), newCondition(foo, OpNotExists)},
+			conditions:    []Condition{newCondition(foo, OpNotExists)},
+			allConditions: true,
+		},
+		{
+			// negated AND needs AllConditions=false, so fetchNilCheckedValues appends OpNone for span.foo
+			query: `{ !(span.foo != nil && span.bar = "a") }`,
+			conditions: []Condition{
+				newCondition(foo, OpNotExists),
+				newCondition(bar, OpNone, NewStaticString("a")),
+				newCondition(foo, OpNone),
+			},
 			allConditions: false,
 		},
 		{
