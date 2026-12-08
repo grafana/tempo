@@ -446,6 +446,7 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(span.foo != nil) }`},
 		{Query: `{ !(span.foo = nil) }`},
 		{Query: `{ !(span.missing != nil) }`},
+		{Query: `{ !(!(span.foo = nil)) }`},
 		{Query: `{ span.foo = nil || span.foo != "x" }`},
 		// the nil check isn't lost when the same attribute is also fetched unfiltered
 		{Query: `{ span.foo = nil || span.foo = span.bar }`},
@@ -515,6 +516,9 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(span.foo = "x") } | count() = 2`},
 		{Query: `{ !(name = "MySpan") } | count() = 3`},
 		{Query: `{ !(span.http.status_code > 600) } | count() = 1`},
+		// MySpan has span.foo and is fetched for the duration, which doesn't match
+		{Query: `{ span.foo = nil || duration * 2 > 3s } | count() = 3`},
+		{Query: `{ !(span.foo != nil) || duration * 2 > 3s } | count() = 3`},
 		// the attribute has a different type than the value it's compared to
 		{Query: `{ !(span.foo = 5) || span.foo = "Bar" }`},
 	}

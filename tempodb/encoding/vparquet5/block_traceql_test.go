@@ -604,7 +604,9 @@ func TestBackendBlockSearchTraceQLDedicatedColumnOtherType(t *testing.T) {
 		{"int in string column, exists", strCol, intValue, false, `{ %[1]s.mixed != nil }`, true},
 		{"int in string column, not exists", strCol, intValue, false, `{ %[1]s.mixed = nil }`, false},
 		{"int in string column, exists in or", strCol, intValue, false, `{ %[1]s.mixed != nil || %[1]s.missing = "x" }`, true},
-		{"int in string column, not exists in or", strCol, intValue, false, `{ %[1]s.mixed = nil || %[1]s.missing = "x" }`, false},
+		// Spans can be returned for the other condition, so every value of mixed is fetched for the engine to
+		// evaluate = nil. The span is returned with mixed = 1, and the engine doesn't match it.
+		{"int in string column, not exists in or", strCol, intValue, false, `{ %[1]s.mixed = nil || %[1]s.missing = "x" }`, true},
 		{"int in string column, exists and value", strCol, intValue, false, `{ %[1]s.mixed != nil && %[1]s.mixed = 1 }`, true},
 		{"int in string column, exists or value", strCol, intValue, false, `{ %[1]s.mixed != nil || %[1]s.mixed = 1 }`, true},
 		{"fits column, exists and value", strCol, strValue, false, `{ %[1]s.mixed != nil && %[1]s.mixed = "a" }`, true},

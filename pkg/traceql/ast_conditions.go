@@ -8,9 +8,35 @@ func (r RootExpr) extractConditions(request FetchSpansRequest) map[string]FetchS
 		if sp := r.BatchSpanProcessor[key]; sp != nil {
 			sp.extractConditions(&req)
 		}
+		req.fetchNilCheckedValues()
 		out[key] = req
 	}
 	return out
+}
+
+// fetchNilCheckedValues fetches the values of the attributes that are checked for nil, when spans can
+// be returned by other conditions. OpNotExists only marks the spans that are missing the attribute, so
+// a span that has it, but is returned for another condition, would look like it's missing it too.
+// With the values fetched, every span has either the value or the marker.
+func (f *FetchSpansRequest) fetchNilCheckedValues() {
+	if f.AllConditions {
+		return
+	}
+	for _, c := range f.Conditions {
+		if c.Op == OpNotExists && c.Attribute.Intrinsic == IntrinsicNone && !f.fetchesValues(c.Attribute) {
+			f.appendCondition(Condition{Attribute: c.Attribute, Op: OpNone})
+		}
+	}
+}
+
+// fetchesValues returns true if the request fetches every value of the attribute.
+func (f *FetchSpansRequest) fetchesValues(a Attribute) bool {
+	for _, c := range f.Conditions {
+		if c.Attribute == a && c.Op == OpNone && len(c.Operands) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (f SpansetFilter) extractConditions(request *FetchSpansRequest) {
@@ -170,6 +196,22 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 	allConditions := !containsAnd(o.Expression)
 
 	for _, c := range inner.Conditions {
+		if c.Attribute.Intrinsic == IntrinsicNone {
+			switch c.Op {
+			case OpExists:
+				request.appendCondition(
+					Condition{Attribute: c.Attribute, Op: OpNone},
+					Condition{Attribute: c.Attribute, Op: OpNotExists},
+				)
+				allConditions = false
+				continue
+			case OpNotExists:
+				// !(.a = nil) is only true when .a is present, which is the same fetch as OpNone. An
+				// enclosing negation like !!(.a = nil) still sees that it's an exists check.
+				request.appendCondition(Condition{Attribute: c.Attribute, Op: OpExists})
+				continue
+			}
+		}
 		// The operands aren't used to filter. They tell the fetch layer which value types the
 		// engine can compare, so it can skip the others.
 		request.appendCondition(Condition{
@@ -177,13 +219,6 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 			Op:        OpNone,
 			Operands:  c.Operands,
 		})
-		if c.Op == OpExists && c.Attribute.Intrinsic == IntrinsicNone {
-			request.appendCondition(Condition{
-				Attribute: c.Attribute,
-				Op:        OpNotExists,
-			})
-			allConditions = false
-		}
 	}
 	request.AllConditions = request.AllConditions && allConditions
 }

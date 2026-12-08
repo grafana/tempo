@@ -542,6 +542,26 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 			},
 			allConditions: false,
 		},
+		{
+			// Spans can be returned for span.n without span.foo being fetched, so its values are
+			// fetched too. Otherwise those spans would look like they don't have it.
+			query: `{ span.foo = nil || span.n > 3 }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNotExists),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpGreater, NewStaticInt(3)),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNone),
+			},
+			allConditions: false,
+		},
+		{
+			query: `{ !(span.foo != nil) || !(span.n > 3) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNotExists),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(3)),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNone),
+			},
+			allConditions: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -571,16 +591,39 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
 	foo := NewScopedAttribute(AttributeScopeSpan, false, "foo")
 
-	expr, err := Parse(`{ !(span.foo != nil) }`, WithSkipOptimization(TransformationDeMorgan))
-	require.NoError(t, err)
+	tests := []struct {
+		query         string
+		conditions    []Condition
+		allConditions bool
+	}{
+		{
+			query:         `{ !(span.foo != nil) }`,
+			conditions:    []Condition{newCondition(foo, OpNone), newCondition(foo, OpNotExists)},
+			allConditions: false,
+		},
+		{
+			// only true when span.foo is present
+			query:         `{ !(span.foo = nil) }`,
+			conditions:    []Condition{newCondition(foo, OpExists)},
+			allConditions: true,
+		},
+		{
+			query:         `{ !(!(span.foo = nil)) }`,
+			conditions:    []Condition{newCondition(foo, OpNone), newCondition(foo, OpNotExists)},
+			allConditions: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			expr, err := Parse(tt.query, WithSkipOptimization(TransformationDeMorgan))
+			require.NoError(t, err)
 
-	subReq := expr.extractConditions(FetchSpansRequest{AllConditions: true})
-	require.Len(t, subReq, 1, "must have only one sub-query")
-	for _, req := range subReq {
-		assert.Equal(t, []Condition{
-			newCondition(foo, OpNone),
-			newCondition(foo, OpNotExists),
-		}, req.Conditions)
-		assert.False(t, req.AllConditions)
+			subReq := expr.extractConditions(FetchSpansRequest{AllConditions: true})
+			require.Len(t, subReq, 1, "must have only one sub-query")
+			for _, req := range subReq {
+				assert.Equal(t, tt.conditions, req.Conditions)
+				assert.Equal(t, tt.allConditions, req.AllConditions, "FetchSpansRequest.AllConditions")
+			}
+		})
 	}
 }

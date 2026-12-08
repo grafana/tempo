@@ -11,6 +11,7 @@ import "github.com/grafana/tempo/v3/pkg/traceql"
 func coalesceConditions(f *traceql.FetchSpansRequest) {
 	// only do this if all conditions is false for now. it's safer and all conditions queries tend to be quite quick
 	if !f.AllConditions {
+		matchAll := false
 		prevLen := 0
 		for len(f.Conditions) != prevLen { // check combinations until we can't coalesce any more
 			prevLen = len(f.Conditions)
@@ -22,11 +23,51 @@ func coalesceConditions(f *traceql.FetchSpansRequest) {
 						f.Conditions[i] = c
 						f.Conditions = append(f.Conditions[:j], f.Conditions[j+1:]...)
 						j--
+						continue
+					}
+					if c, ok := coalesceExistence(f.Conditions[i], f.Conditions[j]); ok {
+						f.Conditions[i] = c
+						f.Conditions = append(f.Conditions[:j], f.Conditions[j+1:]...)
+						j--
+						matchAll = true
 					}
 				}
 			}
 		}
+
+		if matchAll && !hasMatchAll(f.Conditions) {
+			f.Conditions = append(f.Conditions, traceql.Condition{Attribute: traceql.NewIntrinsic(traceql.IntrinsicSpanStartTime), Op: traceql.OpNone})
+		}
 	}
+}
+
+// coalesceExistence turns an exists check together with its opposite, or with an unfiltered fetch,
+// into an unfiltered fetch. Together they match every span, so the caller has to add a condition
+// that does. With every value fetched, a span without an entry is the one missing the attribute.
+func coalesceExistence(c1, c2 traceql.Condition) (traceql.Condition, bool) {
+	if c1.Attribute != c2.Attribute || c1.Attribute.Intrinsic != traceql.IntrinsicNone {
+		return traceql.Condition{}, false
+	}
+	if c1.Op != traceql.OpNotExists {
+		c1, c2 = c2, c1
+	}
+	if c1.Op != traceql.OpNotExists {
+		return traceql.Condition{}, false
+	}
+	if c2.Op == traceql.OpExists || (c2.Op == traceql.OpNone && len(c2.Operands) == 0) {
+		return traceql.Condition{Attribute: c1.Attribute, Op: traceql.OpNone}, true
+	}
+	return traceql.Condition{}, false
+}
+
+// hasMatchAll returns true if a condition matches every span.
+func hasMatchAll(conditions []traceql.Condition) bool {
+	for _, c := range conditions {
+		if c.Attribute.Intrinsic != traceql.IntrinsicNone && c.Op == traceql.OpNone {
+			return true
+		}
+	}
+	return false
 }
 
 // coalesce takes two conditions and turns them into one. it returns a bool to indicate
@@ -65,6 +106,11 @@ func coalesce(c1, c2 traceql.Condition) (traceql.Condition, bool) {
 		return traceql.Condition{Attribute: c1.Attribute, Op: traceql.OpNone, Operands: nil}, true
 	}
 
+	// The same goes for the other opposite operators. They pull every value of the operands' type.
+	if op, ok := complementOps[c1.Op]; ok && op == c2.Op && operandsEqual(c1, c2) {
+		return traceql.Condition{Attribute: c1.Attribute, Op: traceql.OpNone, Operands: c1.Operands}, true
+	}
+
 	// Anything + OpNone can be coalesced into just OpNone, except for OpNotExists.
 	if (c1.Op == traceql.OpNone || c2.Op == traceql.OpNone) &&
 		c1.Op != traceql.OpNotExists && c2.Op != traceql.OpNotExists {
@@ -72,6 +118,19 @@ func coalesce(c1, c2 traceql.Condition) (traceql.Condition, bool) {
 	}
 
 	return traceql.Condition{}, false
+}
+
+var complementOps = map[traceql.Operator]traceql.Operator{
+	traceql.OpGreater:        traceql.OpLessEqual,
+	traceql.OpLessEqual:      traceql.OpGreater,
+	traceql.OpLess:           traceql.OpGreaterEqual,
+	traceql.OpGreaterEqual:   traceql.OpLess,
+	traceql.OpRegex:          traceql.OpNotRegex,
+	traceql.OpNotRegex:       traceql.OpRegex,
+	traceql.OpIn:             traceql.OpNotIn,
+	traceql.OpNotIn:          traceql.OpIn,
+	traceql.OpRegexMatchAny:  traceql.OpRegexMatchNone,
+	traceql.OpRegexMatchNone: traceql.OpRegexMatchAny,
 }
 
 func operandsEqual(c1, c2 traceql.Condition) bool {

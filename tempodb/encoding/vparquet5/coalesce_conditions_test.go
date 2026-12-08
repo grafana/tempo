@@ -118,7 +118,8 @@ func TestCoalesceConditions(t *testing.T) {
 			},
 		},
 		{
-			// OpNone only pulls spans that have the attribute, so it can't replace OpNotExists
+			// OpNone and OpNotExists together pull every span. OpNone only pulls the spans that have the
+			// attribute, so a condition that matches every span is added.
 			f: &traceql.FetchSpansRequest{
 				Conditions: []traceql.Condition{
 					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone},
@@ -128,7 +129,7 @@ func TestCoalesceConditions(t *testing.T) {
 			expected: &traceql.FetchSpansRequest{
 				Conditions: []traceql.Condition{
 					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone},
-					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNotExists},
+					{Attribute: traceql.NewIntrinsic(traceql.IntrinsicSpanStartTime), Op: traceql.OpNone},
 				},
 			},
 		},
@@ -136,13 +137,61 @@ func TestCoalesceConditions(t *testing.T) {
 			f: &traceql.FetchSpansRequest{
 				Conditions: []traceql.Condition{
 					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNotExists},
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpExists},
+					{Attribute: traceql.NewIntrinsic(traceql.IntrinsicDuration), Op: traceql.OpNone},
+				},
+			},
+			expected: &traceql.FetchSpansRequest{
+				Conditions: []traceql.Condition{
 					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone},
+					{Attribute: traceql.NewIntrinsic(traceql.IntrinsicDuration), Op: traceql.OpNone},
+				},
+			},
+		},
+		{
+			// OpNone of one type doesn't pull the values of the others, so OpNotExists is kept
+			f: &traceql.FetchSpansRequest{
+				Conditions: []traceql.Condition{
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNotExists},
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone, Operands: []traceql.Static{traceql.NewStaticInt(1)}},
 				},
 			},
 			expected: &traceql.FetchSpansRequest{
 				Conditions: []traceql.Condition{
 					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNotExists},
-					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone},
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone, Operands: []traceql.Static{traceql.NewStaticInt(1)}},
+				},
+			},
+		},
+		{
+			// opposite operators pull every value of the operand's type
+			f: &traceql.FetchSpansRequest{
+				Conditions: []traceql.Condition{
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpGreater, Operands: []traceql.Static{traceql.NewStaticInt(5)}},
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpLessEqual, Operands: []traceql.Static{traceql.NewStaticInt(5)}},
+					{Attribute: traceql.NewAttribute("bar"), Op: traceql.OpNotRegex, Operands: []traceql.Static{traceql.NewStaticString("a.*")}},
+					{Attribute: traceql.NewAttribute("bar"), Op: traceql.OpRegex, Operands: []traceql.Static{traceql.NewStaticString("a.*")}},
+				},
+			},
+			expected: &traceql.FetchSpansRequest{
+				Conditions: []traceql.Condition{
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpNone, Operands: []traceql.Static{traceql.NewStaticInt(5)}},
+					{Attribute: traceql.NewAttribute("bar"), Op: traceql.OpNone, Operands: []traceql.Static{traceql.NewStaticString("a.*")}},
+				},
+			},
+		},
+		{
+			// not opposite: the operands differ
+			f: &traceql.FetchSpansRequest{
+				Conditions: []traceql.Condition{
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpGreater, Operands: []traceql.Static{traceql.NewStaticInt(5)}},
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpLessEqual, Operands: []traceql.Static{traceql.NewStaticInt(3)}},
+				},
+			},
+			expected: &traceql.FetchSpansRequest{
+				Conditions: []traceql.Condition{
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpGreater, Operands: []traceql.Static{traceql.NewStaticInt(5)}},
+					{Attribute: traceql.NewAttribute("foo"), Op: traceql.OpLessEqual, Operands: []traceql.Static{traceql.NewStaticInt(3)}},
 				},
 			},
 		},
