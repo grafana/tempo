@@ -52,10 +52,18 @@ func (r RootExpr) validate() error {
 }
 
 func (p Pipeline) validate() error {
-	for _, p := range p.Elements {
-		err := p.validate()
-		if err != nil {
+	seenSelect := false
+	for _, e := range p.Elements {
+		if err := e.validate(); err != nil {
 			return err
+		}
+		switch e.(type) {
+		case SelectOperation:
+			seenSelect = true
+		case *SpansetFilter:
+			if seenSelect {
+				return newUnsupportedError("spanset filter after select")
+			}
 		}
 	}
 	return nil
@@ -245,6 +253,30 @@ func (o *BinaryOperation) validate() error {
 		}
 	}
 
+	// Static on the LHS of ordering comparisons is not flipped during condition extraction.
+	if _, lhsStatic := o.LHS.(Static); lhsStatic {
+		if _, rhsAttr := o.RHS.(Attribute); rhsAttr && o.Op.isOrdering() {
+			return newUnsupportedError("static on lhs of ordering comparison")
+		}
+	}
+
+	// Static boolean operands in || do not fetch all spans or clear AllConditions properly.
+	if o.Op == OpOr && o.referencesSpan() {
+		_, lhsStatic := o.LHS.(Static)
+		_, rhsStatic := o.RHS.(Static)
+		if lhsStatic || rhsStatic {
+			return newUnsupportedError("static boolean in OR expression")
+		}
+	}
+
+	// Negated comparisons on multi-value event/link attributes push down per-element and match wrong spans.
+	switch o.Op {
+	case OpNotEqual, OpNotRegex, OpNotIn, OpRegexMatchNone:
+		if containsMultiValueAttr(o.LHS) || containsMultiValueAttr(o.RHS) {
+			return newUnsupportedError("negated comparison on event or link attribute")
+		}
+	}
+
 	// this condition may not be possible to hit since it's not parseable.
 	// however, if we did somehow end up this situation, it would be good to return
 	// a reasonable error
@@ -271,32 +303,93 @@ func (o *BinaryOperation) validate() error {
 }
 
 func (o UnaryOperation) validate() error {
+	if o.Op == OpNot {
+		return o.validateNot()
+	}
+
 	if err := o.Expression.validate(); err != nil {
 		return err
 	}
 
-	// Disallow intrinsic=nil
 	if o.Op == OpNotExists {
 		if attr, ok := o.Expression.(Attribute); ok {
-			switch {
-			case attr.Intrinsic != IntrinsicNone:
-				return fmt.Errorf("%s=nil is not valid because intrinsics cannot be nil", attr.String())
-			case attr == NewScopedAttribute(AttributeScopeResource, false, "service.name"):
-				return fmt.Errorf("%s=nil is not valid because resource.service.name cannot be nil", attr.String())
+			if err := validateNotExistsAttr(attr); err != nil {
+				return err
 			}
 		}
 	}
 
 	t := o.Expression.impliedType()
-	if t == TypeAttribute {
-		return nil
-	}
-
-	if !o.Op.unaryTypesValid(t) {
+	if t != TypeAttribute && !o.Op.unaryTypesValid(t) {
 		return fmt.Errorf("illegal operation for the given type: %s", o.String())
 	}
 
 	return nil
+}
+
+func validateNotExistsAttr(attr Attribute) error {
+	switch {
+	case attr.Intrinsic != IntrinsicNone:
+		return fmt.Errorf("%s=nil is not valid because intrinsics cannot be nil", attr.String())
+	case attr == NewScopedAttribute(AttributeScopeResource, false, "service.name"):
+		return fmt.Errorf("%s=nil is not valid because resource.service.name cannot be nil", attr.String())
+	case attr.Scope == AttributeScopeNone:
+		return newUnsupportedError("unscoped attribute nil check")
+	case hasMultipleValues(attr):
+		return newUnsupportedError("event or link attribute nil check")
+	}
+	return nil
+}
+
+func (o UnaryOperation) validateNot() error {
+	depth := 1
+	inner := o.Expression
+	for u, ok := inner.(UnaryOperation); ok && u.Op == OpNot; u, ok = inner.(UnaryOperation) {
+		depth++
+		inner = u.Expression
+	}
+
+	// Check nil/exists parity before recursing so validity does not depend on whether demorgan ran:
+	// !(.a = nil) is equivalent to .a != nil (exists), while !(.a != nil) and !!(.a = nil) are nil checks.
+	if u, ok := inner.(UnaryOperation); ok {
+		if attr, ok := u.Expression.(Attribute); ok {
+			if (u.Op == OpNotExists && depth%2 == 0) || (u.Op == OpExists && depth%2 == 1) {
+				if err := validateNotExistsAttr(attr); err != nil {
+					return err
+				}
+			}
+			if u.Op == OpNotExists && depth%2 == 1 && attr.Scope == AttributeScopeNone && attr.Intrinsic == IntrinsicNone {
+				return attr.validate()
+			}
+		}
+	}
+
+	if err := inner.validate(); err != nil {
+		return err
+	}
+
+	t := inner.impliedType()
+	if t != TypeAttribute && !OpNot.unaryTypesValid(t) {
+		return fmt.Errorf("illegal operation for the given type: %s", o.String())
+	}
+
+	// Double negation of an OR expression cannot safely keep AllConditions=true.
+	if depth >= 2 && containsOp(inner, OpOr) {
+		return newUnsupportedError("double negation of OR expression")
+	}
+
+	if containsMultiValueAttr(inner) {
+		return newUnsupportedError("negation of event or link attribute")
+	}
+
+	return nil
+}
+
+func containsMultiValueAttr(e FieldExpression) bool {
+	return anyFieldExpr(e, func(fe FieldExpression) bool {
+		a, ok := fe.(Attribute)
+		return ok && hasMultipleValues(a)
+	})
 }
 
 func (s Static) validate() error {

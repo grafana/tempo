@@ -117,41 +117,13 @@ func negateComparison(b *BinaryOperation) (Operator, bool) {
 		return OpNone, false
 	}
 
-	switch b.Op {
-	case OpEqual:
-		return OpNotEqual, true
-	case OpNotEqual:
-		return OpEqual, true
-	case OpRegex:
-		return OpNotRegex, true
-	case OpNotRegex:
-		return OpRegex, true
-	case OpIn:
-		return OpNotIn, true
-	case OpNotIn:
-		return OpIn, true
-	case OpRegexMatchAny:
-		return OpRegexMatchNone, true
-	case OpRegexMatchNone:
-		return OpRegexMatchAny, true
-	}
-
 	// Attributes can be arrays, which match when any element matches. For them the opposite ordering
 	// operator is not the complement, so it's only flipped for the intrinsics that are never arrays.
-	if onlyScalarAttributes {
-		switch b.Op {
-		case OpLess:
-			return OpGreaterEqual, true
-		case OpLessEqual:
-			return OpGreater, true
-		case OpGreater:
-			return OpLessEqual, true
-		case OpGreaterEqual:
-			return OpLess, true
-		}
+	if b.Op.isOrdering() && !onlyScalarAttributes {
+		return OpNone, false
 	}
 
-	return OpNone, false
+	return b.Op.Complement()
 }
 
 // hasMultipleValues returns true for attributes that can have a value per event or link of a span.

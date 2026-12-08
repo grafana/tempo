@@ -76,12 +76,48 @@ func (op Operator) isBoolean() bool {
 
 // isComparison returns true for the operators that compare two values and return a boolean.
 func (op Operator) isComparison() bool {
+	_, ok := op.Complement()
+	return ok
+}
+
+// isOrdering returns true for the ordering comparison operators (<, <=, >, >=).
+func (op Operator) isOrdering() bool {
 	switch op {
-	case OpEqual, OpNotEqual, OpRegex, OpNotRegex, OpGreater, OpGreaterEqual, OpLess, OpLessEqual,
-		OpIn, OpNotIn, OpRegexMatchAny, OpRegexMatchNone:
+	case OpGreater, OpGreaterEqual, OpLess, OpLessEqual:
 		return true
 	}
 	return false
+}
+
+// Complement returns the opposite comparison operator, if op is a comparison.
+func (op Operator) Complement() (Operator, bool) {
+	switch op {
+	case OpEqual:
+		return OpNotEqual, true
+	case OpNotEqual:
+		return OpEqual, true
+	case OpRegex:
+		return OpNotRegex, true
+	case OpNotRegex:
+		return OpRegex, true
+	case OpIn:
+		return OpNotIn, true
+	case OpNotIn:
+		return OpIn, true
+	case OpRegexMatchAny:
+		return OpRegexMatchNone, true
+	case OpRegexMatchNone:
+		return OpRegexMatchAny, true
+	case OpLess:
+		return OpGreaterEqual, true
+	case OpLessEqual:
+		return OpGreater, true
+	case OpGreater:
+		return OpLessEqual, true
+	case OpGreaterEqual:
+		return OpLess, true
+	}
+	return OpNone, false
 }
 
 func (op Operator) binaryTypesValid(lhsT StaticType, rhsT StaticType) bool {

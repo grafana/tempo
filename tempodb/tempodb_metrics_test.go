@@ -165,7 +165,7 @@ var queryRangeTestCases = []struct {
 	},
 	{
 		name:       "rate_with_negated_missing_nil_check", // no span has the attribute
-		req:        requestWithDefaultRange(`{ !(.missing != nil) } | rate()`),
+		req:        requestWithDefaultRange(`{ !(span.missing != nil) } | rate()`),
 		expectedL1: rateOverIntervals(1, 15, 15, 15, 5),
 		expectedL2: rateOverIntervals(2, 15, 15, 15, 5),
 	},

@@ -273,10 +273,9 @@ func advancedTraceQLRunner(t *testing.T, wantTr *tempopb.Trace, wantMeta *tempop
 		// groupin' (.foo is a known attribute that is the same on both spans)
 		{Query: "{} | by(span.foo) | count() = 2"},
 		{Query: "{} | by(resource.service.name) | count() = 1"},
-		// Attribute == nil (current work-around version)
-		{Query: "{} | select(.missing) | { !(.missing != nil)}"},
-		{Query: "{} | select(span.missing) | { !(span.missing != nil)}"},
-		{Query: "{} | select(resource.missing) | { !(resource.missing != nil)}"},
+		// Attribute == nil (scoped)
+		{Query: "{ !(span.missing != nil) }"},
+		{Query: "{ !(resource.missing != nil) }"},
 		// search by traceID
 		{Query: fmt.Sprintf(`{trace:id="%s"}`, wantMeta.TraceID)},
 		{Query: "{ .numericString > ``}"}, // String comparison that was previously broken
@@ -491,13 +490,9 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(resource.cluster = "x") }`},
 		{Query: `{ !(.foo = "x") }`},
 		{Query: `{ !(.cluster = "x") }`},
-		// not flippable: two attributes, expressions, events and links
+		// not flippable: two attributes and expressions
 		{Query: `{ !(span.foo = span.http.method) }`},
 		{Query: `{ !(span.http.status_code * 2 > 5000) }`},
-		{Query: `{ !(event:name = "x") }`},
-		{Query: `{ !(event.exception.message = "x") }`},
-		{Query: `{ !(link.relation = "x") }`},
-		{Query: `{ !(event:name =~ "x.*") }`},
 		// double negation
 		{Query: `{ !(!(span.foo = "Bar")) }`},
 		{Query: `{ !(!(span.foo != "x")) }`},
@@ -563,12 +558,9 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(span.child != false) }`},
 		{Query: `{ !(resource.cluster = "MyCluster") }`},
 		{Query: `{ !(.foo = "Bar") }`},
-		// not flippable: two attributes, expressions, events and links
+		// not flippable: two attributes and expressions
 		{Query: `{ !(span.foo = span.foo) }`},
 		{Query: `{ !(span.http.status_code + 1 > 100) }`},
-		{Query: `{ !(event.name = "x") }`}, // the event has no attribute name
-		{Query: `{ !(event.exception.message = "random error") }`},
-		{Query: `{ !(link.relation = "child-of") }`},
 		// double negation
 		{Query: `{ !(!(span.foo = "x")) }`},
 		{Query: `{ !(!(span.foo != "Bar")) }`},

@@ -413,15 +413,14 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	// Like NULL in SQL, a comparison with a missing attribute is unknown: neither true nor false.
 	// Only true matches a span, so "attr = x" and "!(attr = x)" both exclude spans without the attribute,
 	// and "!(attr = x)" is equal to "attr != x".
-	switch {
-	case o.Op == OpAnd || o.Op == OpOr:
-		if lhsT == TypeNil || rhsT == TypeNil || lhs.IsUnknown() || rhs.IsUnknown() {
+	if lhs.isUnknownOrNil() || rhs.isUnknownOrNil() {
+		if o.Op == OpAnd || o.Op == OpOr {
 			if res, ok := executeTriStateLogic(o.Op, lhs, rhs); ok {
 				return res, nil
 			}
+		} else if o.Op.isComparison() {
+			return StaticUnknown, nil
 		}
-	case (lhsT == TypeNil || rhsT == TypeNil || lhs.IsUnknown() || rhs.IsUnknown()) && o.Op.isComparison():
-		return StaticUnknown, nil
 	}
 
 	// ensure the resolved types are still valid
@@ -858,6 +857,10 @@ func binOp(op Operator, lhs, rhs Static) (bool, error) {
 	return false, errors.New("unexpected operator " + op.String())
 }
 
+func (s Static) isUnknownOrNil() bool {
+	return s.Type == TypeNil || s.IsUnknown()
+}
+
 // executeTriStateLogic applies the three-valued logic of SQL to && and ||, when an operand is unknown.
 // A missing boolean attribute (nil) is unknown too.
 //
@@ -870,7 +873,7 @@ func binOp(op Operator, lhs, rhs Static) (bool, error) {
 func executeTriStateLogic(op Operator, lhs, rhs Static) (Static, bool) {
 	lhsB, lhsOK := lhs.Bool()
 	rhsB, rhsOK := rhs.Bool()
-	if (!lhsOK && lhs.Type != TypeNil && !lhs.IsUnknown()) || (!rhsOK && rhs.Type != TypeNil && !rhs.IsUnknown()) {
+	if (!lhsOK && !lhs.isUnknownOrNil()) || (!rhsOK && !rhs.isUnknownOrNil()) {
 		return Static{}, false
 	}
 
@@ -890,7 +893,7 @@ func (o UnaryOperation) execute(span Span) (Static, error) {
 	}
 
 	if o.Op == OpNot {
-		if static.Type == TypeNil || static.IsUnknown() {
+		if static.isUnknownOrNil() {
 			// not unknown is unknown
 			return StaticUnknown, nil
 		}

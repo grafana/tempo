@@ -193,7 +193,7 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 	// attributes: !(.a > 1 && .b > 1) is true for a span with .a = 0 and no .b, and !(.a != nil)
 	// is true for a span without .a. A single comparison, or an || of them, is only true when
 	// all of its attributes are present, so those can keep requiring them.
-	allConditions := !containsAnd(o.Expression)
+	allConditions := !containsOp(o.Expression, OpAnd)
 
 	for _, c := range inner.Conditions {
 		if c.Attribute.Intrinsic == IntrinsicNone {
@@ -223,15 +223,26 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 	request.AllConditions = request.AllConditions && allConditions
 }
 
-// containsAnd returns true if there is an && anywhere in the expression.
-func containsAnd(e FieldExpression) bool {
+// anyFieldExpr reports whether pred holds for e or any of its child expressions.
+func anyFieldExpr(e FieldExpression, pred func(FieldExpression) bool) bool {
+	if pred(e) {
+		return true
+	}
 	switch e := e.(type) {
 	case *BinaryOperation:
-		return e.Op == OpAnd || containsAnd(e.LHS) || containsAnd(e.RHS)
+		return anyFieldExpr(e.LHS, pred) || anyFieldExpr(e.RHS, pred)
 	case UnaryOperation:
-		return containsAnd(e.Expression)
+		return anyFieldExpr(e.Expression, pred)
 	}
 	return false
+}
+
+// containsOp reports whether op appears anywhere in e.
+func containsOp(e FieldExpression, op Operator) bool {
+	return anyFieldExpr(e, func(fe FieldExpression) bool {
+		b, ok := fe.(*BinaryOperation)
+		return ok && b.Op == op
+	})
 }
 
 func (s Static) extractConditions(*FetchSpansRequest) {
