@@ -73,6 +73,10 @@ func negateExpression(e FieldExpression) (FieldExpression, bool) {
 		return newBinaryOperation(op, e.LHS, e.RHS), true
 
 	case UnaryOperation:
+		if e.Op == OpNot && e.Expression.impliedType() == TypeBoolean {
+			return e.Expression, true
+		}
+
 		// { .a != nil } and { .a = nil } check that the attribute exists. They are never false for both.
 		attr, ok := e.Expression.(Attribute)
 		if !ok || hasMultipleValues(attr) {

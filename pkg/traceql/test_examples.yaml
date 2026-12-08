@@ -331,6 +331,8 @@ valid:
   - '{ !(span.foo != nil) }'
   - '{ !(span.foo = nil) }'
   - '{ !(!(span.foo = nil)) }'
+  - '{ !(!(span.a > 1 || span.b > 1)) }'
+  - '{ !(!(span.a = span.b || span.c = span.d)) }'
   - '{ !(.foo = nil) }'
   - '{ !span.flag }'
   - '{ !span.flag || span.other = "yes" }'
@@ -582,9 +584,6 @@ unsupported:
   - '{} | select(span.foo) | { span.foo = "bar" }'
   - '{ name != "" } | select(span.foo) | { !(span.foo = "bar") }'
   - '{ name != "" } | select(span.foo) | { span.foo = nil }'
-  # double negation of OR expressions - will be valid when supported
-  - '{ !(!(span.a > 1 || span.b > 1)) }'
-  - '{ !(!(span.a = span.b || span.c = span.d)) }'
   # event and link negations and nil checks - will be valid when supported
   - '{ event.exception.message = nil }'
   - '{ link.rel = nil }'

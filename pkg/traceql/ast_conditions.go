@@ -189,11 +189,9 @@ func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
 	inner := &FetchSpansRequest{}
 	o.Expression.extractConditions(inner)
 
-	// Requiring every condition drops the spans that the negation can match without all of the
-	// attributes: !(.a > 1 && .b > 1) is true for a span with .a = 0 and no .b, and !(.a != nil)
-	// is true for a span without .a. A single comparison, or an || of them, is only true when
-	// all of its attributes are present, so those can keep requiring them.
-	allConditions := !containsOp(o.Expression, OpAnd)
+	// Requiring every condition drops spans that the negation can match when an attribute is
+	// missing (e.g. !(.a > 1 && .b > 1) or !!(.a > 1 || .b > 1)).
+	allConditions := !needsOptionalConditions(o.Expression, true)
 
 	for _, c := range inner.Conditions {
 		if c.Attribute.Intrinsic == IntrinsicNone {
@@ -237,12 +235,22 @@ func anyFieldExpr(e FieldExpression, pred func(FieldExpression) bool) bool {
 	return false
 }
 
-// containsOp reports whether op appears anywhere in e.
-func containsOp(e FieldExpression, op Operator) bool {
-	return anyFieldExpr(e, func(fe FieldExpression) bool {
-		b, ok := fe.(*BinaryOperation)
-		return ok && b.Op == op
-	})
+// needsOptionalConditions reports whether e (under the given negation parity) can match a span
+// when one of its referenced attributes is missing, requiring AllConditions to be false.
+func needsOptionalConditions(e FieldExpression, negated bool) bool {
+	switch e := e.(type) {
+	case *BinaryOperation:
+		if (e.Op == OpAnd && negated) || (e.Op == OpOr && !negated) {
+			return true
+		}
+		return needsOptionalConditions(e.LHS, negated) || needsOptionalConditions(e.RHS, negated)
+	case UnaryOperation:
+		if e.Op == OpNot {
+			return needsOptionalConditions(e.Expression, !negated)
+		}
+		return needsOptionalConditions(e.Expression, negated)
+	}
+	return false
 }
 
 func (s Static) extractConditions(*FetchSpansRequest) {

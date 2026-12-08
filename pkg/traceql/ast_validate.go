@@ -373,11 +373,6 @@ func (o UnaryOperation) validateNot() error {
 		return fmt.Errorf("illegal operation for the given type: %s", o.String())
 	}
 
-	// Double negation of an OR expression cannot safely keep AllConditions=true.
-	if depth >= 2 && containsOp(inner, OpOr) {
-		return newUnsupportedError("double negation of OR expression")
-	}
-
 	if containsMultiValueAttr(inner) {
 		return newUnsupportedError("negation of event or link attribute")
 	}

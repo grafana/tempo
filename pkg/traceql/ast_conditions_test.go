@@ -612,6 +612,15 @@ func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
 			conditions:    []Condition{newCondition(foo, OpNone), newCondition(foo, OpNotExists)},
 			allConditions: false,
 		},
+		{
+			// double negation flips || back to ||, so a span with only one attribute can match
+			query: `{ !(!(span.a > 1 || span.b > 1)) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNone, NewStaticInt(1)),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpNone, NewStaticInt(1)),
+			},
+			allConditions: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.query, func(t *testing.T) {

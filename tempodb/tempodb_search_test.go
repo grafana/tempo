@@ -497,6 +497,7 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(!(span.foo = "Bar")) }`},
 		{Query: `{ !(!(span.foo != "x")) }`},
 		{Query: `{ !(!(span.foo = "x") && !(span.foo = "Bar")) }`},
+		{Query: `{ !(!(span.http.status_code > 400 || span.missing > 1)) }`},
 		// nested, with some of the comparisons not flippable
 		{Query: `{ !(span.foo = "x" && (span.http.status_code > 1000 || name = "MySpan")) }`},
 		{Query: `{ !(name = "MySpan" || span.foo > "Z") }`},
