@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/dskit/services"
 	"github.com/grafana/tempo/v3/modules/backendscheduler/provider"
 	"github.com/grafana/tempo/v3/modules/backendscheduler/work"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
@@ -219,4 +220,31 @@ func TestNextErrorCodes(t *testing.T) {
 func TestProvidersFitStackBuffers(t *testing.T) {
 	_, s := newQuiescenceScheduler(t)
 	require.LessOrEqual(t, len(s.providers), maxStackProviders)
+}
+
+// A worker's Next is held open for up to job_timeout. It must end as soon as the service stops, or
+// the server's graceful shutdown waits it out and then cuts it off, possibly mid-assignment.
+func TestNextReturnsWhenServiceStops(t *testing.T) {
+	ctx, s := newQuiescenceScheduler(t)
+	s.cfg.JobTimeout = time.Minute
+	s.providers = nil
+	require.NoError(t, services.StartAndAwaitRunning(ctx, s))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Next(ctx, &tempopb.NextJobRequest{WorkerId: "w"})
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let Next() start waiting
+	s.StopAsync()
+
+	select {
+	case err := <-done:
+		require.Equal(t, codes.NotFound, status.Code(err))
+	case <-time.After(5 * time.Second):
+		t.Fatal("Next() was still held open after the service began stopping")
+	}
+
+	require.NoError(t, services.StopAndAwaitTerminated(ctx, s))
 }
