@@ -269,14 +269,6 @@ func (o *BinaryOperation) validate() error {
 		}
 	}
 
-	// Negated comparisons on event or link attributes push down per event/link and match wrong spans.
-	switch o.Op {
-	case OpNotEqual, OpNotRegex, OpNotIn, OpRegexMatchNone:
-		if containsEventOrLinkAttr(o) {
-			return newUnsupportedError("negated comparison on event or link attribute")
-		}
-	}
-
 	// this condition may not be possible to hit since it's not parseable.
 	// however, if we did somehow end up this situation, it would be good to return
 	// a reasonable error

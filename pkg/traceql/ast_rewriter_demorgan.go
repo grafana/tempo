@@ -28,7 +28,7 @@ func newDeMorganRewriter() *fieldExpressionRewriter {
 // Comparisons that can't be flipped keep their negation, and with it the evaluation as written.
 // For example { !(.a > 1) } still matches spans without .a, because an attribute can be an array
 // and the opposite operator is not the complement.
-func rewriteDeMorgan(fe FieldExpression) (FieldExpression, int) {
+func rewriteDeMorgan(fe FieldExpression) (rewritten FieldExpression, rewriteCount int) {
 	u, ok := fe.(UnaryOperation)
 	if !ok || u.Op != OpNot {
 		return fe, 0
@@ -70,7 +70,7 @@ func negateExpression(e FieldExpression) (FieldExpression, bool) {
 		return newBinaryOperation(op, e.LHS, e.RHS), true
 
 	case UnaryOperation:
-		if e.Op == OpNot && e.Expression.impliedType() == TypeBoolean {
+		if e.Op == OpNot && e.Expression.impliedType() == TypeBoolean && !containsEventOrLinkAttr(e.Expression) {
 			return e.Expression, true
 		}
 
