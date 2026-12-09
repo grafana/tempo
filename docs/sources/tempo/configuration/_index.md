@@ -1509,8 +1509,10 @@ backend_scheduler:
       # Maximum number of rescan attempts before requiring operator resubmission
       [max_rescan_generations: <int> | default = 5]
 
-  # How long to wait for a worker to complete a job before timing out internally
-  [job_timeout: <duration> | default = 15s]
+  # How long the scheduler holds a worker's request for the next job open before answering that
+  # there is none. A job is handed out as soon as one exists, so this only sets how often an idle
+  # worker re-polls.
+  [job_timeout: <duration> | default = 5m]
 
   # Path to store local work cache files
   [local_work_path: <string> | default = "/var/tempo"]

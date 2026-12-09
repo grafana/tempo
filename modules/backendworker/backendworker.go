@@ -203,7 +203,7 @@ func (w *BackendWorker) running(ctx context.Context) error {
 			case err := <-w.subservicesWatcher.Chan():
 				return fmt.Errorf("worker subservices failed: %w", err)
 			default:
-				if err := w.processJobs(jobCtx); err != nil {
+				if err := w.processJobs(ctx, jobCtx); err != nil {
 					level.Error(log.Logger).Log("msg", "error processing jobs", "err", err, "backoff", b.NextDelay())
 					b.Wait()
 					continue
@@ -218,7 +218,7 @@ func (w *BackendWorker) running(ctx context.Context) error {
 			case <-ctx.Done():
 				return nil
 			default:
-				if err := w.processJobs(jobCtx); err != nil {
+				if err := w.processJobs(ctx, jobCtx); err != nil {
 					level.Error(log.Logger).Log("msg", "error processing jobs", "err", err, "backoff", b.NextDelay())
 					b.Wait()
 					continue
@@ -230,14 +230,18 @@ func (w *BackendWorker) running(ctx context.Context) error {
 	}
 }
 
-func (w *BackendWorker) processJobs(ctx context.Context) error {
+// processJobs asks the scheduler for one job and runs it. The poll for the job uses pollCtx, which
+// ends as soon as the worker is asked to stop, so an idle worker does not sit in a long poll that
+// could hand it a job it has no time to finish. An accepted job runs under jobCtx, which outlives
+// pollCtx by FinishOnShutdownTimeout.
+func (w *BackendWorker) processJobs(pollCtx, jobCtx context.Context) error {
 	var (
 		resp *tempopb.NextJobResponse
 		err  error
 	)
 
 	// Request next job
-	err = w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
+	err = w.callSchedulerWithBackoff(pollCtx, func(ctx context.Context) error {
 		var funcErr error
 		resp, funcErr = w.backendScheduler.Next(ctx, &tempopb.NextJobRequest{
 			WorkerId: w.workerID,
@@ -254,6 +258,12 @@ func (w *BackendWorker) processJobs(ctx context.Context) error {
 
 		return nil
 	}, codes.NotFound)
+	// Stopping ends the poll without an answer, however it ended (a cancelled call, or the backoff
+	// giving up because pollCtx is done); that is not an error worth reporting.
+	if pollCtx.Err() != nil && (resp == nil || resp.JobId == "") {
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed processing jobs: %w", err)
 	}
@@ -264,7 +274,7 @@ func (w *BackendWorker) processJobs(ctx context.Context) error {
 
 	metricWorkerJobsTotal.WithLabelValues().Inc()
 
-	if err := w.processJob(ctx, resp); err != nil {
+	if err := w.processJob(jobCtx, resp); err != nil {
 		return err
 	}
 

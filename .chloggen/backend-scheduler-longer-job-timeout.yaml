@@ -1,0 +1,24 @@
+# Changelog entry. Generate a copy with `make chlog-new`, then fill in the fields.
+
+# One of: breaking | change | feature | enhancement | bug_fix | security
+change_type: change
+
+# Component or area of the change. Must be one of the components in .chloggen/config.yaml,
+# e.g. distributor, querier, query-frontend, storage, operations.
+component: backend-scheduler
+
+# A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
+note: "Raise the default `backend_scheduler.job_timeout` from 15s to 5m. A worker's request for work is held open until a job exists, so this only slows the re-poll of an idle worker, and idle clusters log far fewer empty-queue warnings."
+
+# (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
+# .chloggen/README.md.
+issues: [8600]
+
+# (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
+subtext: |
+  A held request now ends as soon as the scheduler or the worker begins stopping, so the longer
+  timeout does not lengthen shutdown. The worker polls under its own context and runs an accepted
+  job under the finish-on-shutdown context.
+
+# The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
+user: zalegrala

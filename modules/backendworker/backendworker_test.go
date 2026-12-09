@@ -3,6 +3,7 @@ package backendworker
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"net"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/gogo/status"
 	"github.com/google/uuid"
+	"github.com/grafana/dskit/backoff"
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/services"
@@ -53,7 +55,7 @@ func TestWorker(t *testing.T) {
 
 	w.backendScheduler = scheduler
 
-	err = w.processJobs(ctx)
+	err = w.processJobs(ctx, ctx)
 	require.Error(t, err, "no jobs found")
 
 	w.backendScheduler = &mockScheduler{
@@ -61,7 +63,7 @@ func TestWorker(t *testing.T) {
 		updateJob: updateJobNoop,
 	}
 
-	err = w.processJobs(ctx)
+	err = w.processJobs(ctx, ctx)
 	require.NoError(t, err)
 
 	err = services.StopAndAwaitTerminated(ctx, w)
@@ -363,7 +365,7 @@ func TestLastSuccessfulJobTimestamp(t *testing.T) {
 			w.backendScheduler = &mockScheduler{next: nextJob(tt.job), updateJob: updateJobNoop}
 
 			before := time.Now()
-			err := w.processJobs(ctx)
+			err := w.processJobs(ctx, ctx)
 			if tt.wantErr {
 				require.Error(t, err)
 			} else {
@@ -531,7 +533,7 @@ func TestWorkerRetriesJobReportOnTransientError(t *testing.T) {
 
 	retriesBefore := testutil.ToFloat64(metricWorkerCallRetries.WithLabelValues())
 	droppedBefore := testutil.ToFloat64(metricWorkerJobsDropped)
-	require.NoError(t, w.processJobs(ctx))
+	require.NoError(t, w.processJobs(ctx, ctx))
 
 	require.Len(t, reports, 2, "a report that failed with Unavailable must be sent again")
 	for _, r := range reports {
@@ -588,5 +590,68 @@ func TestIsSharded(t *testing.T) {
 			}
 			assert.Equal(t, tc.expected, w.isSharded())
 		})
+	}
+}
+
+// An idle worker holds a long poll open. Stopping must end that poll right away rather than
+// waiting for the scheduler to answer, and must not report the interrupted poll as a failure.
+// The job context is deliberately left alive: it outlives the poll by FinishOnShutdownTimeout.
+func TestProcessJobsStopsPollingWhenPollContextEnds(t *testing.T) {
+	w := &BackendWorker{cfg: Config{Backoff: backoff.Config{MinBackoff: time.Millisecond, MaxBackoff: 2 * time.Millisecond}}}
+	polling := make(chan struct{})
+	w.backendScheduler = &mockScheduler{
+		next: func(ctx context.Context, _ *tempopb.NextJobRequest, _ ...grpc.CallOption) (*tempopb.NextJobResponse, error) {
+			close(polling)
+			<-ctx.Done() // a long poll: only the caller's context ends it
+			return nil, ctx.Err()
+		},
+		updateJob: updateJobNoop,
+	}
+
+	pollCtx, stopPolling := context.WithCancel(context.Background())
+	jobCtx := context.Background()
+
+	done := make(chan error, 1)
+	go func() { done <- w.processJobs(pollCtx, jobCtx) }()
+
+	<-polling
+	stopPolling()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "an interrupted poll is not a failure")
+	case <-time.After(5 * time.Second):
+		t.Fatal("processJobs kept polling after the poll context ended")
+	}
+}
+
+// With the scheduler already gone, Next fails and the poll sits in its backoff. Stopping must end
+// that too, and not surface as "backoff terminated: context canceled".
+func TestProcessJobsStopsBackingOffWhenPollContextEnds(t *testing.T) {
+	w := &BackendWorker{cfg: Config{Backoff: backoff.Config{MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}}}
+	failed := make(chan struct{}, 1)
+	w.backendScheduler = &mockScheduler{
+		next: func(context.Context, *tempopb.NextJobRequest, ...grpc.CallOption) (*tempopb.NextJobResponse, error) {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("connection refused")
+		},
+		updateJob: updateJobNoop,
+	}
+
+	pollCtx, stopPolling := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.processJobs(pollCtx, context.Background()) }()
+
+	<-failed
+	stopPolling()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("processJobs kept backing off after the poll context ended")
 	}
 }
