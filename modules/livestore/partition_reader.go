@@ -280,9 +280,45 @@ func (r *PartitionReader) fetchLastCommittedOffset(ctx context.Context) (kgo.Off
 		if r.lookbackPeriod == 0 {
 			return kgo.NewOffset().AtEnd(), nil
 		}
-		return kgo.NewOffset().AfterMilli(time.Now().Add(-r.lookbackPeriod).UnixMilli()), nil
+		return r.lookbackOffset(ctx)
 	}
 	return r.cutoffOffset(ctx, offset)
+}
+
+// lookbackOffset returns offset value of the first record whose timestamp is at or after the lookback period
+//
+// It is added as a workaround for the problem that
+// kgo.NewOffset().AfterMilli() returns offset value as timestamp
+// which can lead to wrong lag calculation in live-store
+func (r *PartitionReader) lookbackOffset(ctx context.Context) (kgo.Offset, error) {
+	millis := time.Now().Add(-r.lookbackPeriod).UnixMilli()
+	client := ingest.NewPartitionOffsetClient(r.client, r.topic)
+	partitions := []int32{r.partitionID}
+
+	// fetch end offset first so a no-match lookup cannot skip concurrent appends.
+	ends, err := client.FetchPartitionsLastProducedOffsets(ctx, partitions)
+	if err != nil {
+		return kgo.NewOffset(), fmt.Errorf("fetch end offset before lookback: %w", err)
+	}
+	end, found := ends.Lookup(r.topic, r.partitionID)
+	if !found || end.Offset < 0 {
+		return kgo.NewOffset(), fmt.Errorf("missing valid end offset for partition %d", r.partitionID)
+	}
+
+	starts, err := client.FetchPartitionsOffsetsAfterMilli(ctx, millis, partitions)
+	if err != nil {
+		return kgo.NewOffset(), fmt.Errorf("resolve lookback start offset: %w", err)
+	}
+	start, found := starts.Lookup(r.topic, r.partitionID)
+	if !found || start.Offset < -1 {
+		return kgo.NewOffset(), fmt.Errorf("missing valid lookback offset for partition %d", r.partitionID)
+	}
+
+	// no new records have been produced since the lookback period, use latest offset
+	if start.Offset == -1 {
+		start.Offset = end.Offset
+	}
+	return kgo.NewOffset().At(start.Offset), nil
 }
 
 func (r *PartitionReader) cutoffOffset(ctx context.Context, offset kadm.OffsetResponse) (kgo.Offset, error) {
