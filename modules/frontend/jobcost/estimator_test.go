@@ -229,16 +229,21 @@ func TestEstimatorCalibrationFollowsChanges(t *testing.T) {
 	e := NewEstimator(DefaultConfig())
 	cost := Cost{Kind: KindBlock, Base: 1_000_000}
 
+	query := func(actual uint64) {
+		e.StartQuery("tenant", OpMetrics)
+		e.Observe("tenant", OpMetrics, cost, actual)
+	}
+
 	for range 3 * sharedCalibratorCfg.minJobs {
-		e.Observe("tenant", OpMetrics, cost, 20_000)
+		query(20_000)
 	}
 	require.InDelta(t, 0.02, e.Factor(OpMetrics), 1e-9)
 
-	// after the jobs change, the factor follows them
+	// after the jobs change, the factor follows the last queries
 	for range 10_000 {
-		e.Observe("tenant", OpMetrics, cost, 40_000)
+		query(40_000)
 	}
-	require.InDelta(t, 0.04, e.Factor(OpMetrics), 1e-3)
+	require.InDelta(t, 0.04, e.Factor(OpMetrics), 1e-6)
 }
 
 func TestEstimatorUsesCalibratedFactor(t *testing.T) {
@@ -489,7 +494,7 @@ func TestEstimatorTenantsConvergeToTheirOwnFactors(t *testing.T) {
 		}
 	}
 
-	// the shared factor is the byte weighted mix of both tenants, its per-job decay weighs the last jobs a bit more
+	// the shared factor is the byte weighted mix of both tenants
 	require.InDelta(t, 0.11, e.Factor(OpMetrics), 1e-3)
 
 	a := e.Block("a", OpMetrics, base)

@@ -17,10 +17,10 @@ const (
 )
 
 var (
-	// sharedCalibratorCfg calibrates the factor of all tenants over the last ~1000 jobs.
+	// sharedCalibratorCfg calibrates the factor of all tenants over the last ~1000 queries. A decay per job would let
+	// a single query with thousands of jobs replace most samples.
 	sharedCalibratorCfg = calibratorCfg{
-		jobDecay:   0.999,
-		queryDecay: 1,
+		queryDecay: 0.999,
 		minJobs:    100,
 		minQueries: math.MaxUint64,
 	}
@@ -29,7 +29,6 @@ var (
 	// the error of an estimate varies between queries much more than between the jobs of one query. Big queries
 	// calibrate their tenant right away.
 	tenantCalibratorCfg = calibratorCfg{
-		jobDecay:     1,
 		queryDecay:   0.95,
 		minJobs:      100,
 		minQueries:   5,
@@ -39,8 +38,8 @@ var (
 
 // calibratorCfg sets how a calibrator weighs its samples and when its ratio is used.
 type calibratorCfg struct {
-	// jobDecay and queryDecay are applied to the samples seen so far with every job and every query.
-	jobDecay, queryDecay float64
+	// queryDecay is applied to the samples seen so far with every query.
+	queryDecay float64
 
 	// The ratio is used after minJobs jobs, or after minQueries queries with at least minQueryJobs jobs.
 	minJobs, minQueries, minQueryJobs uint64
@@ -104,8 +103,8 @@ func (c *calibrator) observe(base, actual uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.sumActual = c.sumActual*c.cfg.jobDecay + float64(actual)
-	c.sumBase = c.sumBase*c.cfg.jobDecay + float64(base)
+	c.sumActual += float64(actual)
+	c.sumBase += float64(base)
 	c.jobs++
 	c.publish()
 }

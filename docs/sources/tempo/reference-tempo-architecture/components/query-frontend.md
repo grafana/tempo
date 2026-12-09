@@ -141,7 +141,7 @@ Refer to [Tune search performance](https://grafana.com/docs/tempo/<TEMPO_VERSION
 The query-frontend estimates the bytes each querier job reads when it creates the job.
 The estimate of a job that reads blocks is the bytes of the block range it covers multiplied by a factor, or for trace by ID the number of blocks multiplied by the bytes per block.
 The factors are calibrated with the bytes that finished jobs read.
-A shared factor per operation follows the jobs of all tenants.
+A shared factor per operation follows the last 1,000 or so queries of all tenants.
 Each tenant also gets its own factor per operation once it ran 5 queries with at least 10 block jobs, or 100 block jobs.
 A tenant factor follows the last 20 or so queries of the tenant, is limited to between a tenth and 20 times the shared factor and then to `min_factor` and `max_factor`, and replaces the shared factor for the jobs of the tenant.
 

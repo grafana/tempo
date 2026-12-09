@@ -8,37 +8,51 @@ import (
 )
 
 func TestCalibratorDecaysPerQuery(t *testing.T) {
-	c := &calibrator{cfg: &tenantCalibratorCfg}
-
-	c.startQuery()
-	for range 1000 {
-		c.observe(100, 10)
+	tests := []struct {
+		name string
+		cfg  *calibratorCfg
+		// queries after which the ratio follows the new jobs
+		followQueries int
+	}{
+		{name: "shared", cfg: &sharedCalibratorCfg, followQueries: 10_000},
+		{name: "tenant", cfg: &tenantCalibratorCfg, followQueries: 100},
 	}
-	// the jobs of one query don't decay each other
-	require.InDelta(t, 1000*10.0, c.sumActual, 1e-9)
-	require.InDelta(t, 1000*100.0, c.sumBase, 1e-9)
 
-	// the next query decays all of them once
-	c.startQuery()
-	require.InDelta(t, tenantCalibratorCfg.queryDecay*1000*10, c.sumActual, 1e-9)
-	require.InDelta(t, tenantCalibratorCfg.queryDecay*1000*100, c.sumBase, 1e-9)
-	require.Equal(t, uint64(2), c.queries)
-	require.Equal(t, uint64(1000), c.jobs)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &calibrator{cfg: tc.cfg}
 
-	// decay doesn't change the ratio, jobs without base are ignored
-	ratio, ok := c.ratio()
-	require.True(t, ok)
-	require.InDelta(t, 0.1, ratio, 1e-12)
-	c.observe(0, 1000)
-	require.Equal(t, uint64(1000), c.jobs)
+			c.startQuery()
+			for range 1000 {
+				c.observe(100, 10)
+			}
+			// the jobs of one query don't decay each other
+			require.InDelta(t, 1000*10.0, c.sumActual, 1e-9)
+			require.InDelta(t, 1000*100.0, c.sumBase, 1e-9)
 
-	// the tenant follows its recent queries
-	for range 100 {
-		c.startQuery()
-		c.observe(100_000, 50_000)
+			// the next query decays all of them once
+			c.startQuery()
+			require.InDelta(t, tc.cfg.queryDecay*1000*10, c.sumActual, 1e-9)
+			require.InDelta(t, tc.cfg.queryDecay*1000*100, c.sumBase, 1e-9)
+			require.Equal(t, uint64(2), c.queries)
+			require.Equal(t, uint64(1000), c.jobs)
+
+			// decay doesn't change the ratio, jobs without base are ignored
+			ratio, ok := c.ratio()
+			require.True(t, ok)
+			require.InDelta(t, 0.1, ratio, 1e-12)
+			c.observe(0, 1000)
+			require.Equal(t, uint64(1000), c.jobs)
+
+			// the calibrator follows the recent queries
+			for range tc.followQueries {
+				c.startQuery()
+				c.observe(100_000, 50_000)
+			}
+			ratio, _ = c.ratio()
+			require.InDelta(t, 0.5, ratio, 1e-3)
+		})
 	}
-	ratio, _ = c.ratio()
-	require.InDelta(t, 0.5, ratio, 1e-3)
 }
 
 func TestTenantsCalibratorCleanup(t *testing.T) {
