@@ -2992,32 +2992,25 @@ For a complete per-tenant `metrics_generator` example, including `remote_write_h
 
 ##### Metadata-derived ingestion limits
 
-The `X-Scope-OrgID` header can carry [tenant metadata](https://grafana.com/docs/tempo/<TEMPO_VERSION>/configuration/tenant-ids/#tenant-metadata)
-after the tenant ID, in the format `<tenant-id>:<key>=<value>`.
-The distributor uses the full value, called the limits key, to select the ingestion rate limits,
-and gives every distinct limits key its own token bucket.
-Everything else, including the stored data, queries, metrics, and all other limits, uses the tenant ID alone.
+Use tenant metadata to give several writers that share one tenant their own ingestion rate limits.
+For example, when `team-a` and `team-b` both write into the tenant `common`,
+you can stop a burst from one team from using up the budget of the other.
 
-This lets several writers share one tenant while each gets its own ingestion budget.
-For example, a gateway can set `X-Scope-OrgID: common:source=team-a` for writes from `team-a` into the shared tenant `common`.
+To do this, add [tenant metadata](https://grafana.com/docs/tempo/<TEMPO_VERSION>/configuration/tenant-ids/#tenant-metadata)
+to the `X-Scope-OrgID` header of the write requests, in the format `<tenant-id>:<key>=<value>`.
+For example, send `X-Scope-OrgID: common:source=team-a` for writes from `team-a`.
 
-The limits for a limits key start from the tenant's own entry (or the `"*"` entry, or `defaults`),
-and are then overlaid, in order, by the following entries when they exist:
+Each distinct header value gets its own ingestion budget. Without any further configuration, that budget is the same size as the tenant's.
+The metadata only affects ingestion rate limits, the data is still stored and queried under the tenant ID, in this case `common`, and all other limits and metrics use the tenant ID too.
 
-1. `":<key>=<value>"` for each metadata pair, which matches that pair in any tenant.
-1. `"<tenant-id>:<key>=<value>"` for each metadata pair.
-1. The full limits key, for example `"common:env=prod:source=team-a"`.
+###### Set limits for a metadata value
 
-Only `ingestion.rate_limit_bytes` and `ingestion.burst_size_bytes` are read from these entries, and only when set to a non-zero value.
-Other fields in these entries are ignored.
-A limits key with no matching entry uses the tenant's limits as its own separate budget.
-The `"*"` entry is only used as the base; `"*:<key>=<value>"` isn't a supported key.
-Entries with malformed metadata fail to load.
+To give a metadata value different limits, add an entry for it to the runtime overrides:
 
 ```yaml
 # /conf/overrides.yaml
 overrides:
-  # Base limits for the shared tenant. Also the budget of any writer without its own entry.
+  # Limits for the shared tenant. Also the budget of any writer without its own entry.
   "common":
     ingestion:
       rate_limit_bytes: 1000000
@@ -3036,10 +3029,45 @@ overrides:
       burst_size_bytes: 20000000
 ```
 
-The `tempo_limits_overrides` metric reports these entries with the limits key as the `user` label.
-When the distributor rejects a request because of a limits key's rate limit,
-the error names both the tenant and the limits key,
-and the discarded spans are counted against the tenant.
+You can use the following keys.
+When more than one matches a request, the later one in this list wins for each limit it sets:
+
+1. `":<key>=<value>"` matches that metadata pair in any tenant.
+1. `"<tenant-id>:<key>=<value>"` matches that metadata pair in one tenant.
+1. The full header value, for example `"common:env=prod:source=team-a"`, matches exactly that combination.
+
+In these entries, you can only set `ingestion.rate_limit_bytes` and `ingestion.burst_size_bytes`.
+Tempo ignores any other field.
+A limit that you leave out keeps the tenant's value.
+
+Keep the following in mind when you write these entries:
+
+- You can't set a limit to `0`, because `0` means the limit isn't set.
+  To block a writer, set both limits to `1`.
+- If a request carries several metadata pairs and you have a single-pair entry for more than one of them,
+  the entry whose metadata key sorts last wins.
+  For example, a request for `common:a=1:b=2` uses the limits from `":b=2"` over those from `":a=1"`.
+  To avoid surprises, add an entry for the full header value.
+- You can't combine the wildcard with metadata.
+  Use `":<key>=<value>"` instead of `"*:<key>=<value>"`.
+- If a key has malformed metadata, for example unsorted pairs,
+  Tempo logs a warning when it loads the overrides and ignores that entry.
+  Your other entries still apply.
+
+###### Secure the header
+
+Only use tenant metadata when a component you trust, such as an authenticating gateway or a collector you operate, sets or validates the `X-Scope-OrgID` header. Don't let end clients set the header themselves.
+
+Tempo doesn't limit the combined ingestion rate of a tenant across its metadata values.
+A client that can choose the header value can get a fresh budget by sending a new metadata value, thus bypassing the tenant's rate limit.
+
+A fixed set of metadata values also keeps distributor memory usage predictable. Each distributor tracks every header value it receives for 24 hours after the last request.
+
+###### Monitor the limits
+
+When the distributor rate limits a request that carries metadata, the error message names both the tenant and the full header value. The discarded spans are counted against the tenant in `tempo_discarded_spans_total`.
+
+The `tempo_limits_overrides` metric reports each metadata entry with its key as the `user` label.
 
 ##### User-configurable overrides
 
