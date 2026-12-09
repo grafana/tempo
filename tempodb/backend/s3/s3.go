@@ -648,28 +648,20 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 		return "", err
 	}
 
-	rewind := rewinder(data)
 	info, err := rw.putObject(derivedCtx, name, keypath, data, size, options)
 	if err == nil {
 		return backend.Version(info.ETag), nil
 	}
 
 	err = conditionalWriteError(err, version)
-	if !errors.Is(err, errConditionalWritesUnsupported) {
-		span.SetStatus(codes.Error, "error writing object to s3 backend")
-		return "", err
+	if errors.Is(err, errConditionalWritesUnsupported) {
+		// The backend supported preconditions at startup but doesn't anymore. This request fails,
+		// the following ones use the best-effort implementation.
+		rw.conditionalWrites.Store(false)
+		level.Warn(rw.logger).Log("msg", "s3 backend rejected a conditional write, versioned writes are best-effort from now on", "err", err)
 	}
-
-	// The backend supported preconditions at startup but doesn't anymore. Use the best-effort
-	// implementation from now on, and for this request if its data can be sent again. This should never happen
-	// but protecting against it just in case
-	rw.conditionalWrites.Store(false)
-	level.Warn(rw.logger).Log("msg", "s3 backend rejected a conditional write, versioned writes are best-effort from now on", "err", err)
-	if rewind == nil || rewind() != nil {
-		span.SetStatus(codes.Error, "error writing object to s3 backend")
-		return "", err
-	}
-	return rw.writeVersionedBestEffort(ctx, name, keypath, data, size, version)
+	span.SetStatus(codes.Error, "error writing object to s3 backend")
+	return "", err
 }
 
 func (rw *readerWriter) writeVersionedBestEffort(ctx context.Context, name string, keypath backend.KeyPath, data io.Reader, size int64, version backend.Version) (backend.Version, error) {

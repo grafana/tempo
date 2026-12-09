@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -22,15 +21,7 @@ const probeTimeout = 30 * time.Second
 // errConditionalWritesUnsupported is returned when the backend rejects a request with a precondition.
 var errConditionalWritesUnsupported = errors.New("backend does not support conditional writes")
 
-// probeConditionalWrites checks if the backend honours the If-Match header of PutObject. S3 has no
-// API to ask, and S3-compatible backends either reject the header or silently ignore it, in which
-// case the write succeeds and overwrites the object. So the probe puts an object that doesn't
-// exist with an ETag that matches nothing. A backend that honours the header has to refuse, which
-// leaves nothing behind. If the object is created the backend ignored the header, and the probe
-// deletes it.
-//
-// Only a refusal enables conditional writes. Anything else, including errors that don't tell if
-// the header is supported, leaves WriteVersioned on its best-effort implementation.
+// probeConditionalWrites checks if the backend honors the If-Match header of PutObject.
 func (rw *readerWriter) probeConditionalWrites(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -113,20 +104,4 @@ func isPreconditionFailure(resp minio.ErrorResponse) bool {
 
 func isNotImplemented(resp minio.ErrorResponse) bool {
 	return resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusMethodNotAllowed
-}
-
-// rewinder returns a func to seek data back to where it is now, or nil if data can't be rewound.
-func rewinder(data io.Reader) func() error {
-	seeker, ok := data.(io.Seeker)
-	if !ok {
-		return nil
-	}
-	start, err := seeker.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return nil
-	}
-	return func() error {
-		_, err := seeker.Seek(start, io.SeekStart)
-		return err
-	}
 }
