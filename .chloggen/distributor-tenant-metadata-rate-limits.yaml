@@ -21,5 +21,10 @@ subtext: |
   distinct value gets its own token bucket. Data, queries, metrics and all other limits keep using
   the tenant ID alone. Rate limiters unused for 24 hours are now removed from memory.
 
+  **BREAKING CHANGE** Writes whose `X-Scope-OrgID` carries malformed tenant metadata, such as
+  `tenant:garbage`, are now rejected with `InvalidArgument` instead of being stored under `tenant`.
+  Metadata must be `<tenant-id>:<key>=<value>[:<key>=<value>...]`, with keys sorted and unique, and
+  keys and values can only include alphanumeric characters, `-` and `_`. Queries are unaffected.
+
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: CmdrSharp
