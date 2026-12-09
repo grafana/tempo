@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	gokitlog "github.com/go-kit/log"
 	dslog "github.com/grafana/dskit/log"
 	"github.com/grafana/dskit/services"
 	"github.com/grafana/dskit/user"
@@ -41,6 +42,7 @@ import (
 
 	"github.com/grafana/tempo/v3/modules/generator"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/pkg/util/log"
 )
 
 // These tests use the OpenTelemetry Collector Exporters to validate the different protocols
@@ -237,7 +239,8 @@ func (p *capturingPusher) RetryInfoEnabled(_ context.Context) (bool, error) {
 }
 
 type erroringPusher struct {
-	err error
+	err          error
+	retryInfoErr error
 }
 
 func (p *erroringPusher) PushTraces(context.Context, ptrace.Traces) (*tempopb.PushResponse, error) {
@@ -245,7 +248,25 @@ func (p *erroringPusher) PushTraces(context.Context, ptrace.Traces) (*tempopb.Pu
 }
 
 func (p *erroringPusher) RetryInfoEnabled(context.Context) (bool, error) {
-	return false, nil
+	return false, p.retryInfoErr
+}
+
+// A failed RetryInfoEnabled lookup must not replace the push error. The OTLP receiver maps an
+// error without a gRPC status to Unavailable, which clients retry.
+func TestConsumeTraces_KeepsPushErrorWhenRetryInfoFails(t *testing.T) {
+	t.Cleanup(func() {
+		metricPushDuration.Reset()
+	})
+
+	pushErr := status.Error(codes.InvalidArgument, "invalid tenant ID")
+	shim := &receiversShim{
+		logger: log.NewRateLimitedLogger(1, gokitlog.NewNopLogger()),
+		pusher: &erroringPusher{err: pushErr, retryInfoErr: errors.New("tenant ID lookup failed")},
+	}
+
+	err := shim.ConsumeTraces(user.InjectOrgID(context.Background(), "bad tenant"), testdata.GenerateTraces(1))
+	require.Equal(t, pushErr, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
 func TestConsumeTraces_RecordsPerTenantPushDuration(t *testing.T) {

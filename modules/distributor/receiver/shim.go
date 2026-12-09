@@ -372,7 +372,9 @@ func (r *receiversShim) ConsumeTraces(ctx context.Context, td ptrace.Traces) err
 		span.SetStatus(otelcodes.Error, err.Error())
 		retryInfoEnabled, e := r.pusher.RetryInfoEnabled(ctx)
 		if e != nil {
-			return e
+			// Keep the push error and its status code. e carries no gRPC status, so the OTLP
+			// receiver would map it to Unavailable and clients would retry a rejected write.
+			return err
 		}
 		err = wrapErrorIfRetryable(err, r.retryDelay, retryInfoEnabled)
 	}
