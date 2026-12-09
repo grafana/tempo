@@ -141,7 +141,7 @@ func loadPerTenantOverrides(validator Validator, typ ConfigType, expandEnv bool,
 
 		for key, tenantOverrides := range overrides.TenantLimits {
 			if err := validateOverridesKey(key); err != nil {
-				return nil, err
+				level.Warn(log.Logger).Log("msg", "per-tenant overrides key will never match a request and is ignored", "key", key, "err", err)
 			}
 			if tenantOverrides == nil {
 				continue
@@ -167,9 +167,8 @@ func loadPerTenantOverrides(validator Validator, typ ConfigType, expandEnv bool,
 	}
 }
 
-// validateOverridesKey checks that an overrides key is the wildcard, a tenant ID, or a tenant ID with
-// metadata ("tenant:key=value"). Malformed metadata fails the load because the key would never match.
-// An invalid plain tenant ID only logs a warning, since failing on it would break existing configs.
+// validateOverridesKey returns an error when an overrides key is not the wildcard, a tenant ID, or
+// a tenant ID with metadata ("tenant:key=value"), because such a key never matches a request.
 func validateOverridesKey(key string) error {
 	if key == wildcardTenant {
 		return nil
@@ -177,17 +176,17 @@ func validateOverridesKey(key string) error {
 
 	if !strings.Contains(key, ":") {
 		if err := tenant.ValidTenantID(key); err != nil {
-			level.Warn(log.Logger).Log("msg", "per-tenant overrides key is not a valid tenant ID and will never match a request", "key", key, "err", err)
+			return fmt.Errorf("invalid tenant ID: %w", err)
 		}
 		return nil
 	}
 
 	tenantID, _, err := tenant.ParseWithMetadata(key)
 	if err != nil {
-		return fmt.Errorf("invalid per-tenant overrides key %q: %w", key, err)
+		return fmt.Errorf("invalid tenant metadata: %w", err)
 	}
 	if tenantID == wildcardTenant {
-		return fmt.Errorf("invalid per-tenant overrides key %q: the wildcard tenant cannot carry metadata, use %q to match this metadata in any tenant", key, strings.TrimPrefix(key, wildcardTenant))
+		return fmt.Errorf("the wildcard tenant cannot carry metadata, use %q to match this metadata in any tenant", strings.TrimPrefix(key, wildcardTenant))
 	}
 	return nil
 }

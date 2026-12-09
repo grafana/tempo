@@ -1225,6 +1225,24 @@ overrides:
     ingestion:
       rate_limit_bytes: 300
 `
+	const edgeCases = `
+overrides:
+  t1:
+    ingestion:
+      rate_limit_bytes: 200
+      burst_size_bytes: 20
+  "t1:source=zero":
+    ingestion:
+      rate_limit_bytes: 0
+      burst_size_bytes: 0
+  ":a=1":
+    ingestion:
+      rate_limit_bytes: 700
+      burst_size_bytes: 70
+  ":b=2":
+    ingestion:
+      rate_limit_bytes: 800
+`
 
 	tcs := []struct {
 		name      string
@@ -1240,6 +1258,9 @@ overrides:
 		{name: "tenant metadata overlays win over later placeholders", overrides: withWildcard, limitsKey: "t1:env=dev:source=x", wantRate: 600, wantBurst: 30},
 		{name: "wildcard is the base for unknown tenants", overrides: withWildcard, limitsKey: "t2:source=y", wantRate: 500, wantBurst: 50},
 		{name: "placeholder overlays the wildcard base", overrides: withWildcard, limitsKey: "t2:source=x", wantRate: 300, wantBurst: 50},
+		{name: "zero in a metadata entry does not override the tenant", overrides: edgeCases, limitsKey: "t1:source=zero", wantRate: 200, wantBurst: 20},
+		{name: "later sorted key wins between two pairs", overrides: edgeCases, limitsKey: "t1:a=1:b=2", wantRate: 800, wantBurst: 70},
+		{name: "later sorted key wins between two placeholders", overrides: edgeCases, limitsKey: "t2:a=1:b=2", wantRate: 800, wantBurst: 70},
 		{name: "malformed metadata falls back to the tenant", overrides: withWildcard, limitsKey: "t1:garbage", wantRate: 200, wantBurst: 20},
 		{name: "defaults are the base without wildcard", overrides: withoutWildcard, limitsKey: "t2:source=y", wantRate: 100, wantBurst: 10},
 		{name: "placeholder overlays the defaults", overrides: withoutWildcard, limitsKey: "t2:source=x", wantRate: 300, wantBurst: 10},
@@ -1325,24 +1346,42 @@ func TestMergeIngestionLimits(t *testing.T) {
 	})
 }
 
-func TestLoadPerTenantOverrides_KeyValidation(t *testing.T) {
-	loader := loadPerTenantOverrides(nil, ConfigTypeNew, false, false)
-	load := func(key string) error {
-		yamlBytes := fmt.Sprintf("overrides:\n  %q:\n    ingestion:\n      rate_limit_bytes: 1\n", key)
-		_, err := loader(bytes.NewReader([]byte(yamlBytes)))
-		return err
-	}
-
-	for _, key := range []string{"foo", "*", ":source=x", "t:source=x", "t:a=1:b=2", "not a tenant id"} {
-		t.Run("accepts "+key, func(t *testing.T) {
-			require.NoError(t, load(key))
+func TestValidateOverridesKey(t *testing.T) {
+	for _, key := range []string{"foo", "*", ":source=x", "t:source=x", "t:a=1:b=2"} {
+		t.Run("valid "+key, func(t *testing.T) {
+			require.NoError(t, validateOverridesKey(key))
 		})
 	}
 
-	for _, key := range []string{"t:garbage", "t:b=1:a=2", "t:a=1:a=2", "t:source=a/b", "*:source=x"} {
-		t.Run("rejects "+key, func(t *testing.T) {
-			err := load(key)
-			require.ErrorContains(t, err, fmt.Sprintf("invalid per-tenant overrides key %q", key))
+	for _, key := range []string{"not a tenant id", "t:garbage", "t:b=1:a=2", "t:a=1:a=2", "t:source=a/b", "*:source=x"} {
+		t.Run("invalid "+key, func(t *testing.T) {
+			require.Error(t, validateOverridesKey(key))
+		})
+	}
+}
+
+// A key that never matches a request only logs a warning. Failing the load would stop every
+// other override from reloading, including in configs that predate tenant metadata.
+func TestLoadPerTenantOverrides_InvalidKeyDoesNotFailLoad(t *testing.T) {
+	for _, key := range []string{"not a tenant id", "t:garbage", "t:b=1:a=2", "t:a=1:a=2", "t:source=a/b", "*:source=x"} {
+		t.Run(key, func(t *testing.T) {
+			o := newTestRuntimeOverrides(t, fmt.Sprintf(`
+overrides:
+  %q:
+    ingestion:
+      rate_limit_bytes: 1
+  t:
+    ingestion:
+      rate_limit_bytes: 200
+  "t:source=x":
+    ingestion:
+      rate_limit_bytes: 300
+`, key))
+
+			// the other entries still apply
+			assert.Equal(t, float64(200), o.IngestionRateLimitBytes("t"))
+			assert.Equal(t, float64(300), o.IngestionRateLimitBytes("t:source=x"))
+			assert.Equal(t, float64(200), o.IngestionRateLimitBytes("t:source=y"))
 		})
 	}
 }
