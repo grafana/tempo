@@ -2,6 +2,7 @@ package vparquet5
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -128,9 +129,16 @@ func (b *backendBlock) FetchTagNames(ctx context.Context, req traceql.FetchTagsR
 	}
 	if iters == nil {
 		if planner != nil {
-			return planner.reader.searchTags(req.Scope, func(t string, scope traceql.AttributeScope) {
-				cb(t, scope)
-			}, opts)
+			if planner.expReader != nil {
+				return planner.expReader.searchTags(req.Scope, func(t string, scope traceql.AttributeScope) {
+					cb(t, scope)
+				}, opts)
+			}
+			if planner.reader != nil {
+				return planner.reader.searchTags(req.Scope, func(t string, scope traceql.AttributeScope) {
+					cb(t, scope)
+				}, opts)
+			}
 		}
 		return searchTags(ctx, req.Scope, func(t string, scope traceql.AttributeScope) {
 			cb(t, scope)
@@ -300,8 +308,18 @@ func (b *backendBlock) FetchTagValues(ctx context.Context, req traceql.FetchTagV
 	}
 	if iters == nil {
 		if planner != nil && req.TagName.Intrinsic == traceql.IntrinsicNone && nonTraceQLAttributes[req.TagName.Name] == "" {
-			_, err := planner.reader.searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), opts)
-			return err
+			var idxErr error
+			if planner.expReader != nil {
+				idxErr = planner.expReader.searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), opts)
+			} else if planner.reader != nil {
+				_, idxErr = planner.reader.searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), opts)
+			}
+			if idxErr == nil {
+				return nil
+			}
+			if !errors.Is(idxErr, errAttributeIndexRunSkipped) && !errors.Is(idxErr, errExpIndexRunSkipped) {
+				return idxErr
+			}
 		}
 		return searchTagValues(ctx, req.TagName, common.TagValuesCallbackV2(cb), pf, b.meta.DedicatedColumns, opts)
 	}

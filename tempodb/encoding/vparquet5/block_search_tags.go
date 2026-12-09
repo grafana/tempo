@@ -55,9 +55,13 @@ func (b *backendBlock) SearchTags(ctx context.Context, scope traceql.AttributeSc
 
 	if opts.AttributeIndexSize > 0 {
 		before := b.attributeIndexBytesRead()
-		index, err := b.getAttributeIndex(derivedCtx, opts)
+		index, expIndex, err := b.getAnyAttributeIndex(derivedCtx, opts)
 		if err == nil {
-			err = index.searchTags(scope, cb, opts)
+			if expIndex != nil {
+				err = expIndex.searchTags(scope, cb, opts)
+			} else {
+				err = index.searchTags(scope, cb, opts)
+			}
 		}
 		mcb(b.attributeIndexBytesRead() - before)
 		if err != nil {
@@ -253,15 +257,22 @@ func (b *backendBlock) SearchTagValuesV2(ctx context.Context, tag traceql.Attrib
 
 	if opts.AttributeIndexSize > 0 && tag.Intrinsic == traceql.IntrinsicNone && nonTraceQLAttributes[tag.Name] == "" {
 		before := b.attributeIndexBytesRead()
-		index, err := b.getAttributeIndex(derivedCtx, opts)
+		index, expIndex, err := b.getAnyAttributeIndex(derivedCtx, opts)
 		if err == nil {
-			_, err = index.searchTagValues(derivedCtx, tag, cb, opts)
+			if expIndex != nil {
+				err = expIndex.searchTagValues(derivedCtx, tag, cb, opts)
+			} else {
+				_, err = index.searchTagValues(derivedCtx, tag, cb, opts)
+			}
 		}
 		mcb(b.attributeIndexBytesRead() - before)
-		if err != nil {
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errAttributeIndexRunSkipped) && !errors.Is(err, errExpIndexRunSkipped) {
 			return fmt.Errorf("searching tag values with attribute index: %w", err)
 		}
-		return nil
+		// Fall back to Parquet for high-cardinality keys whose run payload was skipped.
 	}
 
 	pf, rr, err := b.openForSearch(derivedCtx, opts)

@@ -260,12 +260,13 @@ func buildExpBenchmarkFixture(tb testing.TB, numRGs, tracesPerRG, spansPerTrace 
 		pf:           pf,
 	}
 
-	// Build M3 Owner-Major index.
+	// Build M3 Owner-Major index (with GUID skip enabled for fair comparison).
 	var m3Buf bytes.Buffer
 	t0 := time.Now()
 	_, err = BuildAttributeIndexWithOptions(pf, meta, &m3Buf, [32]byte{}, attributeIndexWriterOptions{
-		FlushBudgetBytes: 256 * 1024 * 1024,
-		IncludeIterators: true,
+		FlushBudgetBytes:        256 * 1024 * 1024,
+		IncludeIterators:        true,
+		SkipHighCardinalityRuns: true,
 	})
 	require.NoError(tb, err)
 	fix.m3BuildDur = time.Since(t0)
@@ -400,7 +401,7 @@ func runQueryMode(t *testing.T, fix *expBenchmarkFixture, mode string, req trace
 		expTrack.reset()
 
 		t0 := time.Now()
-		planner := expReader.newExpPlanner(ctx, pf, fix.meta.DedicatedColumns)
+		planner := expReader.newExpPlanner(ctx, pf, fix.meta.DedicatedColumns, 0)
 		iter, err := fetchWithPlanner(ctx, req, pf, pf.RowGroups(), fix.meta.DedicatedColumns, planner)
 		require.NoError(t, err)
 		spans := collectSpansFromIter(iter)
@@ -600,5 +601,122 @@ func TestExpAttributeIndexEquivalenceAndBenchmark(t *testing.T) {
 		}
 		t.Logf("%-28s | %5d | %-20s | %-20s | %-20s",
 			tagExpr, len(pqVals), fmtRes(pqR), fmtRes(m3R), fmtRes(expR))
+	}
+}
+
+func TestExpAttributeIndexEndToEndAllModesSharded(t *testing.T) {
+	// Verify auto-detection via backendBlock across all 3 sidecar modes (owner-major, rg-bitset, inverted)
+	// for sharded Fetch, sharded FetchSpans (metrics path), SearchTags, and SearchTagValuesV2.
+	fix := buildExpBenchmarkFixture(t, 8, 50, 5)
+	ctx := context.Background()
+
+	files := map[string][]byte{
+		"attribute.owner-major.index": fix.m3Bytes,
+		"attribute.rg-bitset.index":   fix.expABytes,
+		"attribute.inverted.index":    fix.expBBytes,
+	}
+	baseTrack := &expTrackingBackendReader{
+		Reader: &bytesBackendReader{data: fix.parquetBytes},
+		files:  files,
+	}
+	parquetBlk := newBackendBlock(fix.meta, &expTrackingBackendReader{Reader: &bytesBackendReader{data: fix.parquetBytes}})
+
+	shards := []struct{ start, total int }{
+		{0, 8},
+		{0, 3},
+		{3, 3},
+		{6, 2},
+	}
+	queries := []string{
+		`{ name = "deadlock_retry" }`,
+		`{ status = error }`,
+		`{ span.http.status_code = 500 }`,
+		`{ span.http.status_code = 418 }`,
+		`{ resource.service.name = "frontend" }`,
+		`{ span.tenant.tier = "enterprise-vip" }`,
+		`{ span.error.code =~ "E_TIME.*" }`,
+		`{ span.http.status_code = 500 && span.tenant.tier = "enterprise-vip" }`,
+	}
+
+	collectFetch := func(b *backendBlock, req traceql.FetchSpansRequest, opts common.SearchOptions) []string {
+		resp, err := b.Fetch(ctx, req, opts)
+		require.NoError(t, err)
+		defer resp.Results.Close()
+		var ids []string
+		for {
+			ss, err := resp.Results.Next(ctx)
+			require.NoError(t, err)
+			if ss == nil {
+				break
+			}
+			for _, sp := range ss.Spans {
+				ids = append(ids, fmt.Sprintf("%x:%x", ss.TraceID, sp.ID()))
+			}
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	collectFetchSpans := func(b *backendBlock, req traceql.FetchSpansRequest, opts common.SearchOptions) []string {
+		resp, err := b.FetchSpans(ctx, req, opts)
+		require.NoError(t, err)
+		defer resp.Results.Close()
+		var ids []string
+		for {
+			sp, err := resp.Results.Next(ctx)
+			require.NoError(t, err)
+			if sp == nil {
+				break
+			}
+			ids = append(ids, fmt.Sprintf("%x", sp.ID()))
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	for _, sidecar := range []string{"attribute.owner-major.index", "attribute.rg-bitset.index", "attribute.inverted.index"} {
+		t.Run(sidecar, func(t *testing.T) {
+			idxBlk := newBackendBlock(fix.meta, baseTrack)
+			for _, sh := range shards {
+				pqOpts := common.DefaultSearchOptions()
+				pqOpts.StartPage, pqOpts.TotalPages = sh.start, sh.total
+				idxOpts := pqOpts
+				idxOpts.AttributeIndexFile = sidecar
+				idxOpts.AttributeIndexSize = uint64(len(files[sidecar]))
+
+				// SearchTags across all scopes
+				for _, sc := range []traceql.AttributeScope{
+					traceql.AttributeScopeNone,
+					traceql.AttributeScopeResource,
+					traceql.AttributeScopeSpan,
+					traceql.AttributeScopeEvent,
+					traceql.AttributeScopeLink,
+					traceql.AttributeScopeInstrumentation,
+				} {
+					pqTags := map[string]struct{}{}
+					idxTags := map[string]struct{}{}
+					require.NoError(t, parquetBlk.SearchTags(ctx, sc, func(k string, s traceql.AttributeScope) { pqTags[s.String()+"."+k] = struct{}{} }, func(uint64) {}, pqOpts))
+					require.NoError(t, idxBlk.SearchTags(ctx, sc, func(k string, s traceql.AttributeScope) { idxTags[s.String()+"."+k] = struct{}{} }, func(uint64) {}, idxOpts))
+					require.Equal(t, pqTags, idxTags, "SearchTags scope=%s shard=%+v", sc, sh)
+				}
+
+				// SearchTagValuesV2 including skipped GUID fallback
+				for _, tagExpr := range []string{"resource.service.name", "span.http.status_code", "span.tenant.tier", "span.request.id"} {
+					tag := traceql.MustParseIdentifier(tagExpr)
+					pqVals := map[string]struct{}{}
+					idxVals := map[string]struct{}{}
+					require.NoError(t, parquetBlk.SearchTagValuesV2(ctx, tag, func(v traceql.Static) bool { pqVals[v.EncodeToString(false)] = struct{}{}; return false }, func(uint64) {}, pqOpts))
+					require.NoError(t, idxBlk.SearchTagValuesV2(ctx, tag, func(v traceql.Static) bool { idxVals[v.EncodeToString(false)] = struct{}{}; return false }, func(uint64) {}, idxOpts))
+					require.Equal(t, pqVals, idxVals, "SearchTagValuesV2 tag=%s shard=%+v", tagExpr, sh)
+				}
+
+				// Fetch & FetchSpans equivalence
+				for _, q := range queries {
+					req := parseTestFetchRequest(q)
+					require.Equal(t, collectFetch(parquetBlk, req, pqOpts), collectFetch(idxBlk, req, idxOpts), "Fetch q=%s shard=%+v", q, sh)
+					require.Equal(t, collectFetchSpans(parquetBlk, req, pqOpts), collectFetchSpans(idxBlk, req, idxOpts), "FetchSpans q=%s shard=%+v", q, sh)
+				}
+			}
+		})
 	}
 }

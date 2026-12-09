@@ -50,6 +50,8 @@ type SearchOptions struct {
 	// AttributeIndexSize enables the experimental vParquet5 attribute index and records its object size.
 	// This is intended for offline benchmarking; production discovery is not implemented.
 	AttributeIndexSize uint64
+	// AttributeIndexFile optionally overrides the sidecar object name (defaults to "attribute.index").
+	AttributeIndexFile string
 }
 
 // DefaultSearchOptions is used in a lot of places such as local ingester searches. It is important

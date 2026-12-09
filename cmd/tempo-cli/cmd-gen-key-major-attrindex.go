@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
@@ -16,7 +17,8 @@ import (
 type keyMajorAttrIndexCmd struct {
 	In          string `arg:"" help:"The input vParquet5 block directory or data.parquet file."`
 	Out         string `short:"o" help:"Output index path. Defaults to attribute.index in the block directory."`
-	FlushBudget string `help:"Approximate buffered bytes per scope before flushing at a row-group boundary." default:"256MiB"`
+	Mode        string `help:"Index format variant: owner-major, rg-bitset, or inverted." enum:"owner-major,rg-bitset,inverted" default:"owner-major"`
+	FlushBudget string `help:"Approximate buffered bytes per scope before flushing at a row-group boundary (owner-major mode)." default:"256MiB"`
 	Force       bool   `help:"Overwrite an existing output index."`
 }
 
@@ -71,14 +73,13 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 		_ = os.Remove(temporaryPath)
 	}()
 
-	fmt.Printf("Generating key-major attribute index from %s\n", filepath.Join(cmd.In, vparquet5.DataFileName))
-	stats, err := vparquet5.BuildAttributeIndex(pf, meta, output, vparquet5.AttributeIndexBuildOptions{
-		FlushBudgetBytes: int(flushBudget),
-		FooterHash:       footerHash,
-	})
+	fmt.Printf("Generating %s attribute index from %s\n", cmd.Mode, filepath.Join(cmd.In, vparquet5.DataFileName))
+	start := time.Now()
+	stats, err := vparquet5.BuildAttributeIndexByMode(pf, meta, output, vparquet5.AttributeIndexMode(cmd.Mode), int(flushBudget), footerHash)
 	if err != nil {
 		return fmt.Errorf("building attribute index: %w", err)
 	}
+	elapsed := time.Since(start)
 	if err := output.Sync(); err != nil {
 		return fmt.Errorf("syncing attribute index: %w", err)
 	}
@@ -89,9 +90,15 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 		return fmt.Errorf("publishing attribute index: %w", err)
 	}
 
-	fmt.Printf("Successfully generated %s\n", outputPath)
-	fmt.Printf("Index size: %s; directory: %s; entries: %d; runs: %d; flushes: %d; row groups: %d\n",
-		humanize.Bytes(stats.SizeBytes), humanize.Bytes(stats.DirectoryBytes), stats.Entries, stats.Runs, stats.Flushes, stats.RowGroups)
+	pct := 0.0
+	if meta.Size_ > 0 {
+		pct = float64(stats.SizeBytes) / float64(meta.Size_) * 100
+	}
+	fmt.Printf("Successfully generated %s (%s) in %s\n", outputPath, cmd.Mode, elapsed.Round(time.Millisecond))
+	fmt.Printf("Index size: %s (%.2f%% of data.parquet); directory: %s; dicts: %s; postings: %s; keys/runs: %d; skipped high-card: %d; skipped dense: %d\n",
+		humanize.Bytes(stats.SizeBytes), pct, humanize.Bytes(stats.DirectoryBytes),
+		humanize.Bytes(stats.DictionaryBytes), humanize.Bytes(stats.PostingBytes),
+		stats.Keys, stats.SkippedHighCardKeys, stats.SkippedDenseValues)
 	return nil
 }
 

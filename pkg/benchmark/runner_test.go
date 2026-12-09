@@ -3,6 +3,7 @@ package benchmark
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -419,4 +420,48 @@ func byAPI(t *testing.T, result *Result, api string) CaseResult {
 	}
 	require.Len(t, found, 1, "expected one %s case", api)
 	return found[0]
+}
+
+func TestRunAllAttributeIndexModes(t *testing.T) {
+	ctx := context.Background()
+	meta, r, bucket := benchtest.Block(t, 200)
+	dir := blockPath(bucket, meta)
+
+	prof, err := profile.Build(ctx, meta, r, profile.Options{NumTraceIDs: 10})
+	require.NoError(t, err)
+
+	base, err := Run(ctx, dir, prof, RunOptions{})
+	require.NoError(t, err)
+
+	dataPath := filepath.Join(dir, vparquet5.DataFileName)
+	f, err := os.Open(dataPath)
+	require.NoError(t, err)
+	defer f.Close()
+	stat, err := f.Stat()
+	require.NoError(t, err)
+	pf, err := parquet.OpenFile(f, stat.Size())
+	require.NoError(t, err)
+
+	for _, mode := range []vparquet5.AttributeIndexMode{
+		vparquet5.AttributeIndexModeOwnerMajor,
+		vparquet5.AttributeIndexModeRGBitset,
+		vparquet5.AttributeIndexModeInverted,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			sidecar := "attribute." + string(mode) + ".index"
+			out, err := os.Create(filepath.Join(dir, sidecar))
+			require.NoError(t, err)
+			_, err = vparquet5.BuildAttributeIndexByMode(pf, meta, out, mode, 0, [32]byte{})
+			require.NoError(t, err)
+			require.NoError(t, out.Close())
+
+			got, err := Run(ctx, dir, prof, RunOptions{AttributeIndexFile: sidecar})
+			require.NoError(t, err)
+			require.Len(t, got.Cases, len(base.Cases))
+			for i := range base.Cases {
+				require.Empty(t, got.Cases[i].Error, "case %s", got.Cases[i].ID)
+				require.Equal(t, base.Cases[i].Matched, got.Cases[i].Matched, "matched mismatch on case %s", base.Cases[i].ID)
+			}
+		})
+	}
 }

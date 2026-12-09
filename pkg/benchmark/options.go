@@ -41,8 +41,10 @@ type RunOptions struct {
 
 	ReadBufferSize int `json:"readBufferSize,omitempty"`
 
-	// AttributeIndex enables the experimental vParquet5 metadata index.
+	// AttributeIndex enables the experimental vParquet5 attribute index.
 	AttributeIndex bool `json:"attributeIndex,omitempty"`
+	// AttributeIndexFile optionally selects a custom sidecar filename inside the block directory.
+	AttributeIndexFile string `json:"attributeIndexFile,omitempty"`
 	// AttributeIndexSize is discovered from the local sidecar before execution.
 	AttributeIndexSize uint64 `json:"-"`
 
@@ -72,5 +74,6 @@ func (opts RunOptions) searchOptions() common.SearchOptions {
 		readOpts.ReadBufferSize = opts.ReadBufferSize
 	}
 	readOpts.AttributeIndexSize = opts.AttributeIndexSize
+	readOpts.AttributeIndexFile = opts.AttributeIndexFile
 	return readOpts
 }

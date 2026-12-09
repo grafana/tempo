@@ -16,6 +16,7 @@ import (
 type attributeIndexPlanner struct {
 	ctx        context.Context
 	reader     *attributeIndexReader
+	expReader  *expAttributeIndexReader
 	job        attributeIndexJob
 	pf         *parquet.File
 	forceIndex bool
@@ -32,9 +33,16 @@ func (b *backendBlock) openAttributeIndexPlanner(ctx context.Context, pf *parque
 	if opts.AttributeIndexSize == 0 {
 		return nil, nil
 	}
-	index, err := b.getAttributeIndex(ctx, opts)
+	index, expIndex, err := b.getAnyAttributeIndex(ctx, opts)
 	if err != nil {
 		return nil, err
+	}
+	if expIndex != nil {
+		startRG := 0
+		if opts.TotalPages > 0 && opts.StartPage > 0 {
+			startRG = opts.StartPage
+		}
+		return expIndex.newExpPlanner(ctx, pf, b.meta.DedicatedColumns, startRG), nil
 	}
 	if !index.hasIterators() {
 		return nil, nil
@@ -259,7 +267,7 @@ func (p *attributeIndexPlanner) planDistinctCondition(
 	keyPath, valPath string,
 	selectKey, selectVal string,
 ) (parquetquery.Iterator, bool, error) {
-	if p == nil || !p.reader.hasIterators() {
+	if p == nil || p.reader == nil || !p.reader.hasIterators() {
 		return nil, false, nil
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)
@@ -289,7 +297,7 @@ func (p *attributeIndexPlanner) planDistinctCondition(
 }
 
 func (p *attributeIndexPlanner) planGenericKeyExists(keyName string, definitionLevel int, keyPath string) (parquetquery.Iterator, bool, error) {
-	if p == nil || !p.reader.hasIterators() {
+	if p == nil || p.reader == nil || !p.reader.hasIterators() {
 		return nil, false, nil
 	}
 	scope, ok := attributeIndexScopeForKeyPath(keyPath)

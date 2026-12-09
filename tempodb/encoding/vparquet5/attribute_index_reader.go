@@ -17,6 +17,7 @@ import (
 
 type attributeIndexReader struct {
 	reader        backend.Reader
+	fileName      string
 	blockID       uuid.UUID
 	tenantID      string
 	objectSize    uint64
@@ -56,14 +57,22 @@ func (i *attributeIndexReader) hasAnyKey(scope attributeIndexScope, keyName stri
 }
 
 func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.BlockMeta, objectSize uint64) (*attributeIndexReader, error) {
+	return openAttributeIndexNamed(ctx, r, AttributeIndexFileName, meta, objectSize)
+}
+
+func openAttributeIndexNamed(ctx context.Context, r backend.Reader, fileName string, meta *backend.BlockMeta, objectSize uint64) (*attributeIndexReader, error) {
 	if meta == nil {
 		return nil, errors.New("attribute index block metadata is nil")
 	}
 	if objectSize < attributeIndexHeaderSize+attributeIndexTrailerSize {
 		return nil, errors.New("attribute index object is too small")
 	}
+	if fileName == "" {
+		fileName = AttributeIndexFileName
+	}
 	index := &attributeIndexReader{
 		reader:     r,
+		fileName:   fileName,
 		blockID:    uuid.UUID(meta.BlockID),
 		tenantID:   meta.TenantID,
 		objectSize: objectSize,
@@ -130,7 +139,7 @@ func (i *attributeIndexReader) readRange(ctx context.Context, offset, length uin
 		return nil, nil
 	}
 	data := make([]byte, int(length))
-	err := i.reader.ReadRange(ctx, AttributeIndexFileName, i.blockID, i.tenantID, offset, data, nil)
+	err := i.reader.ReadRange(ctx, i.fileName, i.blockID, i.tenantID, offset, data, nil)
 	i.bytesRead.Add(length)
 	if err != nil {
 		return nil, err
@@ -235,25 +244,32 @@ func (i *attributeIndexReader) validate(meta *backend.BlockMeta) error {
 		if remainingLength != 0 {
 			return errors.New("attribute index run sections do not cover its body")
 		}
-		if hasIterators && (run.OwnersLength == 0 || run.OwnersRawLength == 0) {
-			return errors.New("attribute index iterator run has no owners")
-		}
-		if hasIterators && !run.Column && (run.AttrIndexLength == 0 || run.AttrIndexRawLength == 0) {
-			return errors.New("attribute index generic iterator run has no attribute indexes")
-		}
-		if run.ValueType == attributeIndexPresence {
-			if run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {
-				return errors.New("attribute index presence run has a value payload")
+		if run.Skipped {
+			if run.Dictionary || run.Length != 0 || run.DictionaryLength != 0 || run.ValuesLength != 0 ||
+				run.OwnersLength != 0 || run.AttrIndexLength != 0 || run.ElemIndexLength != 0 {
+				return errors.New("attribute index skipped run has a value payload")
 			}
 		} else {
-			if run.ValuesLength == 0 || run.ValuesRawLength == 0 {
-				return errors.New("attribute index typed run has no values")
+			if hasIterators && (run.OwnersLength == 0 || run.OwnersRawLength == 0) {
+				return errors.New("attribute index iterator run has no owners")
 			}
-			if run.Dictionary && (run.DictionaryLength == 0 || run.DictionaryRawLength == 0) {
-				return errors.New("attribute index dictionary run has no dictionary")
+			if hasIterators && !run.Column && (run.AttrIndexLength == 0 || run.AttrIndexRawLength == 0) {
+				return errors.New("attribute index generic iterator run has no attribute indexes")
 			}
-			if !run.Dictionary && (run.DictionaryLength != 0 || run.DictionaryRawLength != 0) {
-				return errors.New("attribute index raw run has a dictionary")
+			if run.ValueType == attributeIndexPresence {
+				if run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {
+					return errors.New("attribute index presence run has a value payload")
+				}
+			} else {
+				if run.ValuesLength == 0 || run.ValuesRawLength == 0 {
+					return errors.New("attribute index typed run has no values")
+				}
+				if run.Dictionary && (run.DictionaryLength == 0 || run.DictionaryRawLength == 0) {
+					return errors.New("attribute index dictionary run has no dictionary")
+				}
+				if !run.Dictionary && (run.DictionaryLength != 0 || run.DictionaryRawLength != 0) {
+					return errors.New("attribute index raw run has a dictionary")
+				}
 			}
 		}
 		summary := i.directory.Keys[run.KeyID].GenericTypes[run.Scope]

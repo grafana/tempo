@@ -43,6 +43,9 @@ type attributeIndexWriterOptions struct {
 	// IncludeIterators writes per-RG topology and per-run owners/attrIdx/elemIdx sections
 	// gated by attributeIndexFeatureIterators.
 	IncludeIterators bool
+	// SkipHighCardinalityRuns drops value/posting payloads for near-unique (GUID-like) runs
+	// while keeping key presence and row-group metadata in the directory.
+	SkipHighCardinalityRuns bool
 }
 
 // attributeIndexWriter builds an attribute index incrementally from stored Trace or raw parquet.Row inputs.
@@ -96,6 +99,7 @@ type attributeIndexRunBuilder struct {
 	lastRG      uint32
 	hasRG       bool
 	useDict     bool
+	skipped     bool
 	strDict     map[string]uint32
 	strVals     []string
 	lastStr     string
@@ -424,6 +428,7 @@ func (w *attributeIndexWriter) recycleRunBuilder(run *attributeIndexRunBuilder) 
 	run.attrIdxBuf = resetBuf(run.attrIdxBuf)
 	run.elemIdxBuf = resetBuf(run.elemIdxBuf)
 	run.rowGroups = nil // transferred to directory.Runs
+	run.skipped = false
 	if len(w.runFreeList) < 1024 {
 		w.runFreeList = append(w.runFreeList, run)
 	}
@@ -516,6 +521,26 @@ func appendSmallUvarint(buf []byte, v uint64) []byte {
 	return binary.AppendUvarint(buf, v)
 }
 
+func (w *attributeIndexWriter) markRunSkipped(run *attributeIndexRunBuilder) {
+	run.skipped = true
+	run.useDict = false
+	run.strDict = nil
+	run.strVals = nil
+	run.lastStr = ""
+	run.hasLastStr = false
+	run.intDict = nil
+	run.intVals = nil
+	run.dblDict = nil
+	run.dblVals = nil
+	run.boolVals = nil
+	run.codesBuf = nil
+	run.rawBuf = nil
+	run.ownersBuf = nil
+	run.attrIdxBuf = nil
+	run.elemIdxBuf = nil
+	run.hasArray = false
+}
+
 func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, owner uint32, attrIdx int32, elemIdx uint32) int {
 	if !run.hasRG || run.lastRG != w.currentRowGroup {
 		run.rowGroups = append(run.rowGroups, attributeIndexRunRowGroup{
@@ -524,6 +549,10 @@ func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, ow
 		})
 		run.lastRG = w.currentRowGroup
 		run.hasRG = true
+	}
+	if run.skipped {
+		run.count++
+		return 0
 	}
 	added := 0
 	if w.options.IncludeIterators {
@@ -576,6 +605,9 @@ func shouldSwitchDictToRaw(count, distinct uint64) bool {
 func (w *attributeIndexWriter) addString(scope attributeIndexScope, keyBytes []byte, keyStr string, column bool, owner uint32, attrIdx int32, elemIdx uint32, valBytes []byte, valStr string) {
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexString, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	if run.useDict {
 		var code uint32
 		if run.hasLastStr && ((valBytes != nil && string(valBytes) == run.lastStr) || (valBytes == nil && valStr == run.lastStr)) {
@@ -612,6 +644,10 @@ func (w *attributeIndexWriter) addString(scope attributeIndexScope, keyBytes []b
 		added += len(run.codesBuf) - before
 
 		if shouldSwitchDictToRaw(run.count, uint64(len(run.strVals))) {
+			if w.options.SkipHighCardinalityRuns {
+				w.markRunSkipped(run)
+				return
+			}
 			run.switchStringToRaw()
 		}
 	} else {
@@ -651,6 +687,9 @@ func (r *attributeIndexRunBuilder) switchStringToRaw() {
 func (w *attributeIndexWriter) addInt(scope attributeIndexScope, keyBytes []byte, keyStr string, column bool, owner uint32, attrIdx int32, elemIdx uint32, val int64) {
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexInt, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	if run.useDict {
 		if run.intDict == nil {
 			run.intDict = make(map[int64]uint32, 8)
@@ -667,6 +706,10 @@ func (w *attributeIndexWriter) addInt(scope attributeIndexScope, keyBytes []byte
 		added += len(run.codesBuf) - before
 
 		if shouldSwitchDictToRaw(run.count, uint64(len(run.intVals))) {
+			if w.options.SkipHighCardinalityRuns {
+				w.markRunSkipped(run)
+				return
+			}
 			run.switchIntToRaw()
 		}
 	} else {
@@ -697,6 +740,9 @@ func (w *attributeIndexWriter) addDouble(scope attributeIndexScope, keyBytes []b
 	bits := math.Float64bits(val)
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexDouble, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	if run.useDict {
 		if run.dblDict == nil {
 			run.dblDict = make(map[uint64]uint32, 8)
@@ -713,6 +759,10 @@ func (w *attributeIndexWriter) addDouble(scope attributeIndexScope, keyBytes []b
 		added += len(run.codesBuf) - before
 
 		if shouldSwitchDictToRaw(run.count, uint64(len(run.dblVals))) {
+			if w.options.SkipHighCardinalityRuns {
+				w.markRunSkipped(run)
+				return
+			}
 			run.switchDoubleToRaw()
 		}
 	} else {
@@ -1101,6 +1151,32 @@ func (w *attributeIndexWriter) flushScope(scope attributeIndexScope) error {
 
 func (w *attributeIndexWriter) writeRun(r *attributeIndexRunBuilder) (attributeIndexRun, error) {
 	runOffset := w.output.offset
+	if !r.skipped && w.options.SkipHighCardinalityRuns && r.useDict && r.count >= 64 && r.valueType != attributeIndexPresence && r.valueType != attributeIndexBool {
+		var distinct uint64
+		switch r.valueType {
+		case attributeIndexString:
+			distinct = uint64(len(r.strVals))
+		case attributeIndexInt:
+			distinct = uint64(len(r.intVals))
+		case attributeIndexDouble:
+			distinct = uint64(len(r.dblVals))
+		}
+		if distinct*20 >= r.count*19 {
+			r.skipped = true
+		}
+	}
+	if r.skipped {
+		return attributeIndexRun{
+			key:        r.key,
+			Scope:      r.scope,
+			ValueType:  r.valueType,
+			EntryCount: r.count,
+			Offset:     runOffset,
+			Column:     r.column,
+			Skipped:    true,
+			RowGroups:  r.rowGroups,
+		}, nil
+	}
 	var (
 		dictLen, dictRawLen       uint64
 		dictChecksum              uint32

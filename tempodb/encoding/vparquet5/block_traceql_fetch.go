@@ -68,7 +68,20 @@ func fetchSpans(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.
 }
 
 func fetchSpansWithPlanner(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns, planner *attributeIndexPlanner) (*spanOnlyIterator, error) {
+	if planner != nil && planner.pruneRowGroups != nil {
+		pruned, err := planner.pruneRowGroups(req, rowGroups, dc)
+		if err != nil {
+			return nil, fmt.Errorf("pruning row groups: %w", err)
+		}
+		if len(pruned) == 0 {
+			return &spanOnlyIterator{iter: &attributeIndexEmptyIterator{}, span: &span{}}, nil
+		}
+		rowGroups = pruned
+	}
 	makeIter := makeIterFunc(ctx, rowGroups, pf)
+	if planner != nil && planner.wrapMakeIter != nil {
+		makeIter = planner.wrapMakeIter(makeIter, rowGroups)
+	}
 	makeNilIter := makeNilIterFunc(ctx, rowGroups, pf)
 	iter, span, err := create(makeIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllConditions, false, dc, req.SpanSampler, planner)
 	if err != nil {

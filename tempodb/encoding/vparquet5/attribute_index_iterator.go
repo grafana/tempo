@@ -235,6 +235,15 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 		return &attributeIndexEmptyIterator{}, nil
 	}
 
+	for _, fp := range plans {
+		for _, run := range fp.runs {
+			if run.Skipped {
+				i.iteratorsFallbackParquet.Add(1)
+				return nil, nil
+			}
+		}
+	}
+
 	if !forceIndex && pf != nil {
 		// Include topology bytes in estimated index cost.
 		var topoBytes uint64

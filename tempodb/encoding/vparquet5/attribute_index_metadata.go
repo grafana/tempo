@@ -1,31 +1,85 @@
 package vparquet5
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
 
-func (b *backendBlock) getAttributeIndex(ctx context.Context, opts common.SearchOptions) (*attributeIndexReader, error) {
+var errAttributeIndexRunSkipped = errors.New("attribute index run skipped due to high cardinality")
+
+func attributeIndexFileName(opts common.SearchOptions) string {
+	if opts.AttributeIndexFile != "" {
+		return opts.AttributeIndexFile
+	}
+	return AttributeIndexFileName
+}
+
+func (b *backendBlock) getAnyAttributeIndex(ctx context.Context, opts common.SearchOptions) (*attributeIndexReader, *expAttributeIndexReader, error) {
+	fileName := attributeIndexFileName(opts)
 	b.attributeIndexMu.Lock()
 	defer b.attributeIndexMu.Unlock()
-	if b.attributeIndexOpened {
-		return b.attributeIndex, b.attributeIndexErr
+	if b.attributeIndexOpened && b.attributeIndexFile == fileName {
+		return b.attributeIndex, b.expAttributeIndex, b.attributeIndexErr
 	}
 	b.attributeIndexOpened = true
-	b.attributeIndex, b.attributeIndexErr = openAttributeIndex(ctx, b.r, b.meta, opts.AttributeIndexSize)
-	return b.attributeIndex, b.attributeIndexErr
+	b.attributeIndexFile = fileName
+	b.attributeIndex = nil
+	b.expAttributeIndex = nil
+	b.attributeIndexErr = nil
+
+	if opts.AttributeIndexSize < 32 {
+		b.attributeIndexErr = errors.New("attribute index object is too small")
+		return nil, nil, b.attributeIndexErr
+	}
+	// Auto-detect format from the trailing 8-byte magic in a single tail read.
+	tailLen := min(opts.AttributeIndexSize, uint64(64*1024))
+	tailOff := opts.AttributeIndexSize - tailLen
+	tail := make([]byte, int(tailLen))
+	if err := b.r.ReadRange(ctx, fileName, uuid.UUID(b.meta.BlockID), b.meta.TenantID, tailOff, tail, nil); err != nil {
+		b.attributeIndexErr = fmt.Errorf("reading attribute index trailer: %w", err)
+		return nil, nil, b.attributeIndexErr
+	}
+	magic := tail[len(tail)-8:]
+	if bytes.Equal(magic, []byte("TEXPEND1")) {
+		idx := &expAttributeIndexReader{
+			reader:     b.r,
+			fileName:   fileName,
+			blockID:    uuid.UUID(b.meta.BlockID),
+			tenantID:   b.meta.TenantID,
+			objectSize: opts.AttributeIndexSize,
+			dictCache:  make(map[expKeyID]*expDecodedDict),
+		}
+		idx.bytesRead.Add(tailLen)
+		idx.rangeReads.Add(1)
+		b.expAttributeIndex, b.attributeIndexErr = idx.finishOpenFromTail(ctx, tail, tailOff)
+		return nil, b.expAttributeIndex, b.attributeIndexErr
+	}
+	b.attributeIndex, b.attributeIndexErr = openAttributeIndexNamed(ctx, b.r, fileName, b.meta, opts.AttributeIndexSize)
+	return b.attributeIndex, nil, b.attributeIndexErr
+}
+
+func (b *backendBlock) getAttributeIndex(ctx context.Context, opts common.SearchOptions) (*attributeIndexReader, error) {
+	idx, _, err := b.getAnyAttributeIndex(ctx, opts)
+	return idx, err
 }
 
 func (b *backendBlock) attributeIndexBytesRead() uint64 {
 	b.attributeIndexMu.Lock()
 	defer b.attributeIndexMu.Unlock()
-	if b.attributeIndex == nil {
-		return 0
+	var total uint64
+	if b.attributeIndex != nil {
+		total += b.attributeIndex.bytesRead.Load()
 	}
-	return b.attributeIndex.bytesRead.Load()
+	if b.expAttributeIndex != nil {
+		total += b.expAttributeIndex.bytesRead.Load()
+	}
+	return total
 }
 
 func (i *attributeIndexReader) searchTags(scope traceql.AttributeScope, callback common.TagsCallback, opts common.SearchOptions) error {
@@ -125,6 +179,9 @@ func (i *attributeIndexReader) searchTagValues(ctx context.Context, tag traceql.
 			}
 			if start == end {
 				continue
+			}
+			if run.Skipped {
+				return false, errAttributeIndexRunSkipped
 			}
 			emit := func(entry attributeIndexEntry) bool {
 				return callback(attributeIndexStatic(entry))

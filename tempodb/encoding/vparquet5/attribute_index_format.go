@@ -72,6 +72,7 @@ type attributeIndexRun struct {
 	Length              uint64
 	Dictionary          bool
 	Column              bool
+	Skipped             bool
 	DictionaryLength    uint64
 	DictionaryRawLength uint64
 	DictionaryChecksum  uint32
@@ -405,6 +406,9 @@ func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 		if run.Column {
 			flags |= 2
 		}
+		if run.Skipped {
+			flags |= 4
+		}
 		e.uint8(flags)
 		e.uvarint(run.EntryCount)
 		e.uint64(run.Offset)
@@ -646,11 +650,12 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		if err != nil {
 			return directory, err
 		}
-		if flags&^3 != 0 {
+		if flags&^7 != 0 {
 			return directory, errors.New("unsupported attribute index run flags")
 		}
 		run.Dictionary = flags&1 != 0
 		run.Column = flags&2 != 0
+		run.Skipped = flags&4 != 0
 		if run.EntryCount, err = d.uvarint(); err != nil {
 			return directory, err
 		}

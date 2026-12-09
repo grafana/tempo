@@ -41,6 +41,15 @@ const (
 
 var errExpIndexRunSkipped = errors.New("exp attribute index run skipped due to high cardinality")
 
+// AttributeIndexMode names the index format written by offline generation tooling.
+type AttributeIndexMode string
+
+const (
+	AttributeIndexModeOwnerMajor AttributeIndexMode = "owner-major"
+	AttributeIndexModeRGBitset   AttributeIndexMode = "rg-bitset"
+	AttributeIndexModeInverted   AttributeIndexMode = "inverted"
+)
+
 type expAttrClass uint8
 
 const (
@@ -65,16 +74,56 @@ type expPosting struct {
 	attrIdx int32
 }
 
+// expPostingWriter encodes postings incrementally into compact delta-varints
+// to keep writer memory small on multi-GB blocks.
+type expPostingWriter struct {
+	buf       []byte
+	prevRG    uint32
+	prevTrace uint32
+	count     uint64
+	skipped   bool
+}
+
+func (w *expPostingWriter) append(class expAttrClass, scope attributeIndexScope, p expPosting) {
+	w.count++
+	if w.skipped {
+		return
+	}
+	deltaRG := p.rg - w.prevRG
+	w.buf = appendSmallUvarint(w.buf, uint64(deltaRG))
+	if deltaRG > 0 {
+		w.prevRG = p.rg
+		w.prevTrace = 0
+	}
+	deltaTrace := p.trace - w.prevTrace
+	w.buf = appendSmallUvarint(w.buf, uint64(deltaTrace))
+	w.prevTrace = p.trace
+	w.buf = appendSmallUvarint(w.buf, uint64(p.res))
+	if scope == attributeIndexScopeSpan {
+		w.buf = appendSmallUvarint(w.buf, uint64(p.scope))
+		w.buf = appendSmallUvarint(w.buf, uint64(p.span))
+	}
+	if class == expClassGeneric {
+		w.buf = appendSmallUvarint(w.buf, uint64(p.attrIdx))
+	}
+}
+
+func (w *expPostingWriter) drop() {
+	w.skipped = true
+	w.buf = nil
+}
+
 type expBuildOptions struct {
 	Mode expIndexMode
-	// DensePostingMaxRatio skips storing postings for an individual dictionary value
-	// when its count exceeds DensePostingMaxRatio * scopeOwnerCount (e.g. 0.25 skips
-	// status=ok or http.status_code=200 while keeping rare values like 500 indexed).
+	// DensePostingMaxRatio skips storing postings for an individual dedicated/intrinsic
+	// dictionary value when its count exceeds DensePostingMaxRatio * scopeOwnerCount
+	// (e.g. 0.25 skips status=ok or http.status_code=200 while keeping rare values indexed).
 	// Zero disables dense-value skipping.
 	DensePostingMaxRatio float64
 }
 
-type expBuildStats struct {
+// ExpAttributeIndexBuildStats describes one generated experimental index.
+type ExpAttributeIndexBuildStats struct {
 	SizeBytes           uint64
 	DirectoryBytes      uint64
 	DictionaryBytes     uint64
@@ -83,6 +132,39 @@ type expBuildStats struct {
 	SkippedHighCardKeys uint64
 	SkippedDenseValues  uint64
 	IndexedPostings     uint64
+}
+
+type expBuildStats = ExpAttributeIndexBuildStats
+
+// BuildAttributeIndexByMode builds an offline index in one of the supported benchmark modes:
+// "owner-major" (Milestone 3 with GUID skip), "rg-bitset" (ExpA), or "inverted" (ExpB).
+func BuildAttributeIndexByMode(pf *parquet.File, meta *backend.BlockMeta, output io.Writer, mode AttributeIndexMode, flushBudgetBytes int, footerHash [32]byte) (ExpAttributeIndexBuildStats, error) {
+	switch mode {
+	case "", AttributeIndexModeOwnerMajor:
+		if flushBudgetBytes == 0 {
+			flushBudgetBytes = defaultAttributeIndexFlushBudgetBytes
+		}
+		st, err := BuildAttributeIndexWithOptions(pf, meta, output, footerHash, attributeIndexWriterOptions{
+			FlushBudgetBytes:        flushBudgetBytes,
+			IncludeIterators:        true,
+			SkipHighCardinalityRuns: true,
+		})
+		if err != nil {
+			return ExpAttributeIndexBuildStats{}, err
+		}
+		return ExpAttributeIndexBuildStats{
+			SizeBytes:       st.SizeBytes,
+			DirectoryBytes:  st.DirectoryBytes,
+			Keys:            st.Runs,
+			IndexedPostings: st.Entries,
+		}, nil
+	case AttributeIndexModeRGBitset:
+		return buildExpAttributeIndex(pf, meta, output, expBuildOptions{Mode: expModeRGBitset})
+	case AttributeIndexModeInverted:
+		return buildExpAttributeIndex(pf, meta, output, expBuildOptions{Mode: expModeInverted, DensePostingMaxRatio: 0.25})
+	default:
+		return ExpAttributeIndexBuildStats{}, fmt.Errorf("unknown attribute index mode %q (want owner-major, rg-bitset, or inverted)", mode)
+	}
 }
 
 type expDirKey struct {
@@ -132,7 +214,7 @@ type expRunAccum struct {
 	valToCode  map[attributeIndexValueIdentity]int
 	vals       []attributeIndexValueIdentity
 	valBitsets [][]uint64
-	postings   [][]expPosting
+	postings   []expPostingWriter
 	skipped    bool
 }
 
@@ -148,6 +230,7 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 	dedicated := map[attributeIndexScope]dedicatedColumnMapping{
 		attributeIndexScopeResource: dedicatedColumnsToColumnMapping(meta.DedicatedColumns, backend.DedicatedColumnScopeResource),
 		attributeIndexScopeSpan:     dedicatedColumnsToColumnMapping(meta.DedicatedColumns, backend.DedicatedColumnScopeSpan),
+		attributeIndexScopeEvent:    dedicatedColumnsToColumnMapping(meta.DedicatedColumns, backend.DedicatedColumnScopeEvent),
 	}
 	schema, _, _ := SchemaWithDynamicChanges(TraceSchemaConfig{DedicatedColumns: meta.DedicatedColumns, Options: meta.Options})
 
@@ -165,6 +248,10 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 			runs[id] = r
 		}
 		return r
+	}
+
+	supportsPostings := func(id expKeyID) bool {
+		return opts.Mode == expModeInverted && (id.scope == attributeIndexScopeResource || id.scope == attributeIndexScopeSpan)
 	}
 
 	addVal := func(id expKeyID, val attributeIndexValueIdentity, p expPosting) {
@@ -192,13 +279,21 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 			r.valToCode[val] = code
 			r.vals = append(r.vals, val)
 			r.valBitsets = append(r.valBitsets, make([]uint64, bitsetWords))
-			if opts.Mode == expModeInverted {
-				r.postings = append(r.postings, nil)
+			if supportsPostings(id) {
+				r.postings = append(r.postings, expPostingWriter{})
 			}
 		}
 		r.valBitsets[code][p.rg/64] |= 1 << (p.rg % 64)
-		if opts.Mode == expModeInverted {
-			r.postings[code] = append(r.postings[code], p)
+		if supportsPostings(id) {
+			pw := &r.postings[code]
+			pw.append(id.class, id.scope, p)
+			// Early-drop ultra-dense dedicated/intrinsic values (e.g. status=ok, http 200)
+			// so multi-GB blocks don't buffer millions of postings that will be skipped anyway.
+			if !pw.skipped && opts.DensePostingMaxRatio > 0 && id.class != expClassGeneric &&
+				pw.count >= 50_000 && scopeOwners[id.scope] >= 100_000 &&
+				float64(pw.count) > float64(scopeOwners[id.scope])*(opts.DensePostingMaxRatio+0.10) {
+				pw.drop()
+			}
 		}
 	}
 
@@ -276,6 +371,8 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 
 					for si := range rs.ScopeSpans {
 						ss := &rs.ScopeSpans[si]
+						scopeOwners[attributeIndexScopeInstrumentation]++
+						addGenericAttrs(attributeIndexScopeInstrumentation, uint32(rgIdx), localTrace, uint32(ri), uint32(si), 0, ss.Scope.Attrs)
 						for spi := range ss.Spans {
 							sp := &ss.Spans[spi]
 							scopeOwners[attributeIndexScopeSpan]++
@@ -298,6 +395,17 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 							)
 							addGenericAttrs(attributeIndexScopeSpan, uint32(rgIdx), localTrace, uint32(ri), uint32(si), uint32(spi), sp.Attrs)
 							addDedicated(attributeIndexScopeSpan, uint32(rgIdx), localTrace, uint32(ri), uint32(si), uint32(spi), &sp.DedicatedAttributes)
+
+							for ei := range sp.Events {
+								ev := &sp.Events[ei]
+								scopeOwners[attributeIndexScopeEvent]++
+								addGenericAttrs(attributeIndexScopeEvent, uint32(rgIdx), localTrace, uint32(ri), uint32(si), uint32(spi), ev.Attrs)
+								addDedicated(attributeIndexScopeEvent, uint32(rgIdx), localTrace, uint32(ri), uint32(si), uint32(spi), &ev.DedicatedAttributes)
+							}
+							for li := range sp.Links {
+								scopeOwners[attributeIndexScopeLink]++
+								addGenericAttrs(attributeIndexScopeLink, uint32(rgIdx), localTrace, uint32(ri), uint32(si), uint32(spi), sp.Links[li].Attrs)
+							}
 						}
 					}
 				}
@@ -364,6 +472,8 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 		Keys:        make([]expDirKey, 0, len(sortedRuns)),
 	}
 
+	var rawPostScratch []byte
+	var snappyScratch []byte
 	for _, r := range sortedRuns {
 		dk := expDirKey{
 			Class:       r.id.class,
@@ -389,6 +499,7 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 			skipped bool
 		}
 		var postMetas []codePostMeta
+		hasPostings := supportsPostings(r.id)
 		if opts.Mode == expModeInverted {
 			postMetas = make([]codePostMeta, len(r.vals))
 			totalScopeOwners := scopeOwners[r.id.scope]
@@ -397,23 +508,32 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 				denseLimit = uint64(float64(totalScopeOwners) * opts.DensePostingMaxRatio)
 			}
 			for code := range r.vals {
-				ps := r.postings[code]
-				postMetas[code].count = uint64(len(ps))
-				if uint64(len(ps)) > denseLimit {
+				if !hasPostings {
 					postMetas[code].skipped = true
+					continue
+				}
+				pw := &r.postings[code]
+				postMetas[code].count = pw.count
+				if pw.skipped || pw.count > denseLimit {
+					postMetas[code].skipped = true
+					pw.buf = nil
 					stats.SkippedDenseValues++
 					continue
 				}
-				raw := encodeExpPostings(r.id.class, r.id.scope, ps)
-				comp := snappy.Encode(nil, raw)
+				rawPostScratch = rawPostScratch[:0]
+				rawPostScratch = binary.AppendUvarint(rawPostScratch, pw.count)
+				rawPostScratch = append(rawPostScratch, pw.buf...)
+				pw.buf = nil
+				comp := snappy.Encode(snappyScratch[:cap(snappyScratch)], rawPostScratch)
+				snappyScratch = comp[:0]
 				postMetas[code].offset = cw.offset
 				postMetas[code].length = uint64(len(comp))
-				postMetas[code].rawLen = uint64(len(raw))
+				postMetas[code].rawLen = uint64(len(rawPostScratch))
 				if err := writeAttributeIndexBytes(cw, comp); err != nil {
 					return stats, err
 				}
 				stats.PostingBytes += uint64(len(comp))
-				stats.IndexedPostings += uint64(len(ps))
+				stats.IndexedPostings += pw.count
 			}
 		}
 
@@ -484,32 +604,6 @@ func buildExpAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io
 	stats.DirectoryBytes = uint64(len(dirComp))
 	stats.Keys = uint64(len(dir.Keys))
 	return stats, nil
-}
-
-func encodeExpPostings(class expAttrClass, scope attributeIndexScope, ps []expPosting) []byte {
-	var enc attributeIndexEncoder
-	enc.uvarint(uint64(len(ps)))
-	var prevRG, prevTrace uint32
-	for _, p := range ps {
-		deltaRG := p.rg - prevRG
-		enc.uvarint(uint64(deltaRG))
-		if deltaRG > 0 {
-			prevRG = p.rg
-			prevTrace = 0
-		}
-		deltaTrace := p.trace - prevTrace
-		enc.uvarint(uint64(deltaTrace))
-		prevTrace = p.trace
-		enc.uvarint(uint64(p.res))
-		if scope == attributeIndexScopeSpan {
-			enc.uvarint(uint64(p.scope))
-			enc.uvarint(uint64(p.span))
-		}
-		if class == expClassGeneric {
-			enc.uvarint(uint64(p.attrIdx))
-		}
-	}
-	return enc.Bytes()
 }
 
 func decodeExpPostings(comp []byte, rawLen uint64, class expAttrClass, scope attributeIndexScope) ([]expPosting, error) {
@@ -689,6 +783,12 @@ type expAttributeIndexReader struct {
 }
 
 func openExpAttributeIndex(ctx context.Context, r backend.Reader, fileName string, meta *backend.BlockMeta, objectSize uint64) (*expAttributeIndexReader, error) {
+	if objectSize < 48 {
+		return nil, errors.New("exp attribute index object is too small")
+	}
+	if fileName == "" {
+		fileName = AttributeIndexFileName
+	}
 	idx := &expAttributeIndexReader{
 		reader:     r,
 		fileName:   fileName,
@@ -703,6 +803,10 @@ func openExpAttributeIndex(ctx context.Context, r backend.Reader, fileName strin
 	if err != nil {
 		return nil, err
 	}
+	return idx.finishOpenFromTail(ctx, tail, tailOff)
+}
+
+func (r *expAttributeIndexReader) finishOpenFromTail(ctx context.Context, tail []byte, tailOff uint64) (*expAttributeIndexReader, error) {
 	tr := tail[len(tail)-32:]
 	if !bytes.Equal(tr[24:32], []byte("TEXPEND1")) {
 		return nil, errors.New("invalid exp index trailer magic")
@@ -711,11 +815,12 @@ func openExpAttributeIndex(ctx context.Context, r backend.Reader, fileName strin
 	dirLen := binary.LittleEndian.Uint64(tr[8:16])
 	dirRawLen := binary.LittleEndian.Uint64(tr[16:24])
 	var dirComp []byte
+	var err error
 	if dirOff >= tailOff {
 		start := dirOff - tailOff
 		dirComp = tail[start : start+dirLen]
 	} else {
-		dirComp, err = idx.readRange(ctx, dirOff, dirLen)
+		dirComp, err = r.readRange(ctx, dirOff, dirLen)
 		if err != nil {
 			return nil, err
 		}
@@ -728,13 +833,13 @@ func openExpAttributeIndex(ctx context.Context, r backend.Reader, fileName strin
 	if err != nil {
 		return nil, err
 	}
-	idx.dir = dir
-	idx.keyMap = make(map[expKeyID]*expDirKey, len(idx.dir.Keys))
-	for i := range idx.dir.Keys {
-		k := &idx.dir.Keys[i]
-		idx.keyMap[expKeyID{class: k.Class, scope: k.Scope, key: k.Key, valueType: k.ValueType}] = k
+	r.dir = dir
+	r.keyMap = make(map[expKeyID]*expDirKey, len(r.dir.Keys))
+	for i := range r.dir.Keys {
+		k := &r.dir.Keys[i]
+		r.keyMap[expKeyID{class: k.Class, scope: k.Scope, key: k.Key, valueType: k.ValueType}] = k
 	}
-	return idx, nil
+	return r, nil
 }
 
 func (r *expAttributeIndexReader) readRange(ctx context.Context, offset, length uint64) ([]byte, error) {
@@ -855,14 +960,12 @@ func (r *expAttributeIndexReader) loadDict(ctx context.Context, id expKeyID) (*e
 	return dd, dk, nil
 }
 
-// searchTagValues answers SearchTagValuesV2 (including sharded jobs!) directly from
-// the dictionary + per-value RG bitsets without reading or storing any valuesData.
-func (r *expAttributeIndexReader) searchTagValues(ctx context.Context, tag traceql.Attribute, cb common.TagValuesCallbackV2, opts common.SearchOptions) error {
+func (r *expAttributeIndexReader) jobRGMask(opts common.SearchOptions) ([]uint64, bool) {
 	firstRG := 0
 	endRG := int(r.dir.RowGroups)
 	if opts.TotalPages > 0 {
 		if opts.StartPage >= endRG {
-			return nil
+			return nil, false
 		}
 		firstRG = opts.StartPage
 		if opts.StartPage+opts.TotalPages < endRG {
@@ -872,6 +975,52 @@ func (r *expAttributeIndexReader) searchTagValues(ctx context.Context, tag trace
 	jobMask := make([]uint64, int(r.dir.BitsetWords))
 	for rg := firstRG; rg < endRG; rg++ {
 		jobMask[rg/64] |= 1 << (rg % 64)
+	}
+	return jobMask, true
+}
+
+// searchTags answers SearchTags (including sharded jobs) directly from the cached directory.
+func (r *expAttributeIndexReader) searchTags(scope traceql.AttributeScope, cb common.TagsCallback, opts common.SearchOptions) error {
+	jobMask, ok := r.jobRGMask(opts)
+	if !ok {
+		return nil
+	}
+	type seenKey struct {
+		scope traceql.AttributeScope
+		key   string
+	}
+	seen := make(map[seenKey]struct{})
+	for i := range r.dir.Keys {
+		k := &r.dir.Keys[i]
+		if k.Class == expClassIntrinsic {
+			continue
+		}
+		if k.Class == expClassDedicated && !attributeIndexTagNameColumnAllowed(k.Scope) {
+			continue
+		}
+		traceScope, ok := attributeIndexTraceQLScope(k.Scope)
+		if !ok || !attributeIndexScopeRequested(scope, traceScope) {
+			continue
+		}
+		if !bitsetIntersects(k.KeyRGBitset, jobMask) {
+			continue
+		}
+		sk := seenKey{scope: traceScope, key: k.Key}
+		if _, dup := seen[sk]; dup {
+			continue
+		}
+		seen[sk] = struct{}{}
+		cb(k.Key, traceScope)
+	}
+	return nil
+}
+
+// searchTagValues answers SearchTagValuesV2 (including sharded jobs!) directly from
+// the dictionary + per-value RG bitsets without reading or storing any valuesData.
+func (r *expAttributeIndexReader) searchTagValues(ctx context.Context, tag traceql.Attribute, cb common.TagValuesCallbackV2, opts common.SearchOptions) error {
+	jobMask, ok := r.jobRGMask(opts)
+	if !ok {
+		return nil
 	}
 
 	genericScopes, columnScopes := attributeIndexTagValueScopes(tag.Scope)
@@ -980,8 +1129,8 @@ func (r *expAttributeIndexReader) hasAnyKey(scope attributeIndexScope, key strin
 
 // newExpPlanner builds an attributeIndexPlanner backed by ExpA (row-group bitset pruning)
 // or ExpB (row-group bitset pruning + value-major inverted posting iterators).
-func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet.File, dc backend.DedicatedColumns) *attributeIndexPlanner {
-	// Map column paths -> (class, scope, key, valueType, defLevel) for dedicated & intrinsic columns.
+// startRG is the block row-group index of rowGroups[0] (0 for unsharded jobs, opts.StartPage for sharded jobs).
+func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet.File, dc backend.DedicatedColumns, startRG int) *attributeIndexPlanner {
 	type colInfo struct {
 		id       expKeyID
 		defLevel int
@@ -1020,18 +1169,18 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 	addDedicatedCols(attributeIndexScopeResource, backend.DedicatedColumnScopeResource, DefinitionLevelResourceSpans)
 	addDedicatedCols(attributeIndexScopeSpan, backend.DedicatedColumnScopeSpan, DefinitionLevelResourceSpansILSSpan)
 
-	// Track active RG -> jobTraceBase mapping after pruneRowGroups runs.
+	// Track active block RG indices -> jobTraceBase mapping after pruneRowGroups runs.
 	var (
-		activeRGs      []int
+		activeRGs      []int // block RG indices
 		activeRGToBase map[uint32]int32
 	)
-	setActiveRGs := func(selected []int, allRGs []parquet.RowGroup) {
-		activeRGs = selected
-		activeRGToBase = make(map[uint32]int32, len(selected))
+	setActiveRGs := func(selectedBlockRGs []int, selectedRGs []parquet.RowGroup) {
+		activeRGs = selectedBlockRGs
+		activeRGToBase = make(map[uint32]int32, len(selectedBlockRGs))
 		var base int32
-		for _, rgIdx := range selected {
-			activeRGToBase[uint32(rgIdx)] = base
-			base += int32(allRGs[rgIdx].NumRows())
+		for i, blockRG := range selectedBlockRGs {
+			activeRGToBase[uint32(blockRG)] = base
+			base += int32(selectedRGs[i].NumRows())
 		}
 	}
 
@@ -1090,6 +1239,12 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 			scopes = []attributeIndexScope{attributeIndexScopeSpan}
 		case traceql.AttributeScopeResource:
 			scopes = []attributeIndexScope{attributeIndexScopeResource}
+		case traceql.AttributeScopeInstrumentation:
+			scopes = []attributeIndexScope{attributeIndexScopeInstrumentation}
+		case traceql.AttributeScopeEvent:
+			scopes = []attributeIndexScope{attributeIndexScopeEvent}
+		case traceql.AttributeScopeLink:
+			scopes = []attributeIndexScope{attributeIndexScopeLink}
 		case traceql.AttributeScopeNone:
 			scopes = []attributeIndexScope{attributeIndexScopeSpan, attributeIndexScopeResource}
 		default:
@@ -1192,6 +1347,9 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 		if r.dir.Mode != expModeInverted || pred == nil || pred.KeepValue(parquet.NullValue()) {
 			return nil, false, nil
 		}
+		if id.scope != attributeIndexScopeResource && id.scope != attributeIndexScopeSpan {
+			return nil, false, nil
+		}
 		if _, isSkipNils := pred.(*parquetquery.SkipNilsPredicate); isSkipNils {
 			return nil, false, nil
 		}
@@ -1225,7 +1383,6 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 				continue
 			}
 			if e.postingSkipped {
-				// Dense value (>threshold): fall back to Parquet on pruned RGs.
 				return nil, false, nil
 			}
 			matched = append(matched, matchedCode{entry: e})
@@ -1243,7 +1400,6 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 		// Read matching posting slices (coalesce contiguous or near-contiguous slices).
 		slices := make([][]expPosting, len(matched))
 		vals := make([]parquet.Value, len(matched))
-		// Coalesce into range reads with max gap 4 KiB.
 		const maxCoalesceGap = 4 * 1024
 		for start := 0; start < len(matched); {
 			end := start + 1
@@ -1298,25 +1454,28 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 	p := &attributeIndexPlanner{
 		ctx:           ctx,
 		pf:            pf,
+		expReader:     r,
 		expHasGeneric: r.hasGenericKey,
 		expHasAny:     r.hasAnyKey,
 	}
 
 	p.pruneRowGroups = func(req traceql.FetchSpansRequest, rgs []parquet.RowGroup, _ backend.DedicatedColumns) ([]parquet.RowGroup, error) {
 		bw := int(r.dir.BitsetWords)
-		allSelected := make([]int, len(rgs))
+		allBlockRGs := make([]int, len(rgs))
 		for i := range rgs {
-			allSelected[i] = i
+			allBlockRGs[i] = startRG + i
 		}
-		setActiveRGs(allSelected, rgs)
+		setActiveRGs(allBlockRGs, rgs)
 
-		if len(req.Conditions) == 0 {
+		if len(req.Conditions) == 0 || len(rgs) == 0 {
 			return rgs, nil
 		}
 
 		allowed := make([]uint64, bw)
-		for i := range rgs {
-			allowed[i/64] |= 1 << (i % 64)
+		for _, blockRG := range allBlockRGs {
+			if blockRG >= 0 && blockRG < int(r.dir.RowGroups) {
+				allowed[blockRG/64] |= 1 << (blockRG % 64)
+			}
 		}
 
 		if req.AllConditions || len(req.Conditions) == 1 {
@@ -1351,18 +1510,19 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 		}
 
 		if !bitsetAny(allowed) {
-			setActiveRGs(nil, rgs)
+			setActiveRGs(nil, nil)
 			return nil, nil
 		}
-		var selectedIdx []int
+		var selectedBlockRGs []int
 		var selectedRGs []parquet.RowGroup
 		for i, rg := range rgs {
-			if allowed[i/64]&(1<<(i%64)) != 0 {
-				selectedIdx = append(selectedIdx, i)
+			blockRG := startRG + i
+			if blockRG >= 0 && blockRG < int(r.dir.RowGroups) && allowed[blockRG/64]&(1<<(blockRG%64)) != 0 {
+				selectedBlockRGs = append(selectedBlockRGs, blockRG)
 				selectedRGs = append(selectedRGs, rg)
 			}
 		}
-		setActiveRGs(selectedIdx, rgs)
+		setActiveRGs(selectedBlockRGs, selectedRGs)
 		return selectedRGs, nil
 	}
 
@@ -1383,7 +1543,6 @@ func (r *expAttributeIndexReader) newExpPlanner(ctx context.Context, pf *parquet
 			if !spec.innerJoin || len(spec.keys) != 1 {
 				return nil, false, nil
 			}
-			// Find the single active value type predicate.
 			var activeVT attributeIndexValueType
 			predCount := 0
 			for vt := range attributeIndexValueTypeCount {

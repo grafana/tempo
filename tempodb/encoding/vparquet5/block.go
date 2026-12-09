@@ -25,7 +25,9 @@ type backendBlock struct {
 
 	attributeIndexMu     sync.Mutex
 	attributeIndexOpened bool
+	attributeIndexFile   string
 	attributeIndex       *attributeIndexReader
+	expAttributeIndex    *expAttributeIndexReader
 	attributeIndexErr    error
 }
 
