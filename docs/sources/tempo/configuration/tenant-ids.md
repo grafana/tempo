@@ -52,6 +52,8 @@ Spans written with `common:source=team-a` are stored under `common`, are returne
 and are counted in the `common` tenant's metrics.
 The metadata is only used by the distributor to select ingestion rate limits,
 so that writers sharing one tenant can each get their own ingestion budget.
+Tempo trusts the metadata in the header and doesn't cap a tenant's combined ingestion rate across metadata values,
+so a trusted gateway must set or validate the header.
 Refer to [Metadata-derived ingestion limits](https://grafana.com/docs/tempo/<TEMPO_VERSION>/configuration/#metadata-derived-ingestion-limits) for how to configure them.
 
 ## Cross-tenant queries
