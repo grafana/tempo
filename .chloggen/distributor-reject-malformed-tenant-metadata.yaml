@@ -1,0 +1,23 @@
+# Changelog entry. Generate a copy with `make chlog-new`, then fill in the fields.
+
+# One of: breaking | change | feature | enhancement | bug_fix | security
+change_type: breaking
+
+# Component or area of the change. Must be one of the components in .chloggen/config.yaml,
+# e.g. distributor, querier, query-frontend, storage, operations.
+component: distributor
+
+# A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
+note: Writes whose `X-Scope-OrgID` carries malformed tenant metadata, such as `tenant:garbage`, are now rejected with `InvalidArgument` instead of being stored under `tenant`.
+
+# (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
+# .chloggen/README.md.
+issues: []
+
+# (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
+subtext: |
+  Tenant metadata must be `<tenant-id>:<key>=<value>[:<key>=<value>...]`, with keys sorted and unique.
+  Keys and values can only include alphanumeric characters, `-` and `_`. Queries are unaffected.
+
+# The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
+user: CmdrSharp

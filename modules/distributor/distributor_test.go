@@ -2279,7 +2279,7 @@ func TestCheckForRateLimits(t *testing.T) {
 			d := prepare(t, overridesConfig, logger)
 
 			// check if we can ingest the batch
-			err := d.checkForRateLimits(tc.tracesSize, 100, "test-user")
+			err := d.checkForRateLimits(tc.tracesSize, 100, "test-user", "test-user")
 			s, ok := status.FromError(err)
 			require.True(t, ok)
 			require.Equal(t, tc.errCode, s.Code())
@@ -2778,7 +2778,7 @@ func TestOversizedBatchIsNotRetryable(t *testing.T) {
 		},
 	}}, kitlog.NewNopLogger())
 
-	err := d.checkForRateLimits(501, 1, "issue-3831")
+	err := d.checkForRateLimits(501, 1, "issue-3831", "issue-3831")
 	require.Error(t, err)
 	t.Logf("501-byte batch, full 500-byte bucket: %v", err)
 	require.Equal(t, codes.InvalidArgument, status.Code(err),
@@ -2793,7 +2793,7 @@ func TestTemporaryIngestionRateLimitIsRetryable(t *testing.T) {
 			BurstSizeBytes: 500,
 		},
 	}}, kitlog.NewNopLogger())
-	require.NoError(t, d.checkForRateLimits(500, 1, "issue-3831"))
-	err := d.checkForRateLimits(500, 1, "issue-3831")
+	require.NoError(t, d.checkForRateLimits(500, 1, "issue-3831", "issue-3831"))
+	err := d.checkForRateLimits(500, 1, "issue-3831", "issue-3831")
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 }

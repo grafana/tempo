@@ -191,6 +191,19 @@ level=info msg="scanned bytes limit" tenant=b-fits op=metrics max_duration=3600 
 			wantSpans: map[string]string{"a": "", "b": ""},
 		},
 		{
+			// Tenant metadata ("tenant:key=value") only selects ingestion limits, so the tenant's own override applies.
+			name:  "tenant metadata is stripped",
+			orgID: "a:source=x",
+			cfg:   QueryRangeSharderConfig{MaxDuration: 24 * time.Hour},
+			perTenant: `overrides:
+  a:
+    read:
+      max_metrics_duration: 1h
+`,
+			wantErr:   "metrics query time range exceeds the maximum allowed duration of 1h0m0s",
+			wantSpans: map[string]string{"a": ""},
+		},
+		{
 			name:      "every rejection is returned",
 			orgID:     "c-over|a-over",
 			cfg:       QueryRangeSharderConfig{MaxScannedBytes: 350},
