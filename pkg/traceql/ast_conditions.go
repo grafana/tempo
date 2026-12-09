@@ -9,6 +9,7 @@ func (r RootExpr) extractConditions(request FetchSpansRequest) map[string]FetchS
 			sp.extractConditions(&req)
 		}
 		req.fetchNilCheckedValues()
+		req.CoalesceConditions()
 		out[key] = req
 	}
 	return out
@@ -51,7 +52,7 @@ func (f SpansetFilter) extractConditions(request *FetchSpansRequest) {
 		}
 
 		for _, c := range request.Conditions {
-			if c.Attribute.Intrinsic != IntrinsicNone && c.Op == OpNone {
+			if c.Op == OpNone && isMatchAllIntrinsic(c.Attribute.Intrinsic) {
 				// A different match-all intrinsic is already present.
 				return
 			}

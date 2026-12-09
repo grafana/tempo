@@ -544,21 +544,22 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 		},
 		{
 			// Spans can be returned for span.n without span.foo being fetched, so its values are
-			// fetched too. Otherwise those spans would look like they don't have it.
+			// fetched too. Coalescing merges OpNotExists + OpNone into OpNone plus a match-all
+			// intrinsic so spans without span.foo are still returned.
 			query: `{ span.foo = nil || span.n > 3 }`,
 			conditions: []Condition{
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNotExists),
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpGreater, NewStaticInt(3)),
 				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNone),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpGreater, NewStaticInt(3)),
+				newCondition(NewIntrinsic(IntrinsicSpanStartTime), OpNone),
 			},
 			allConditions: false,
 		},
 		{
 			query: `{ !(span.foo != nil) || !(span.n > 3) }`,
 			conditions: []Condition{
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNotExists),
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(3)),
 				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNone),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(3)),
+				newCondition(NewIntrinsic(IntrinsicSpanStartTime), OpNone),
 			},
 			allConditions: false,
 		},
@@ -615,12 +616,13 @@ func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
 			allConditions: true,
 		},
 		{
-			// negated AND needs AllConditions=false, so fetchNilCheckedValues appends OpNone for span.foo
+			// negated AND needs AllConditions=false, so fetchNilCheckedValues + CoalesceConditions
+			// turn span.foo OpNotExists into OpNone plus a match-all intrinsic
 			query: `{ !(span.foo != nil && span.bar = "a") }`,
 			conditions: []Condition{
-				newCondition(foo, OpNotExists),
-				newCondition(bar, OpNone, NewStaticString("a")),
 				newCondition(foo, OpNone),
+				newCondition(bar, OpNone, NewStaticString("a")),
+				newCondition(NewIntrinsic(IntrinsicSpanStartTime), OpNone),
 			},
 			allConditions: false,
 		},

@@ -28,6 +28,8 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 	))
 	defer span.End()
 
+	req.CoalesceConditions()
+
 	pf, rr, err := b.openForSearch(ctx, opts)
 	if err != nil {
 		return traceql.FetchSpansOnlyResponse{}, err

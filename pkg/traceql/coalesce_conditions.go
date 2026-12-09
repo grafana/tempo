@@ -1,14 +1,13 @@
-package vparquet5
+package traceql
 
-import "github.com/grafana/tempo/v3/pkg/traceql"
-
-// coalesceConditions reduces the amount of data pulled from the backend when the same column is used in multiple conditions
+// CoalesceConditions reduces the amount of data pulled from the backend when the same column is used
+// in multiple conditions.
 //
 //	todo: There is a lot that can be done with this method. for example we can coalesce conditions if they have equivalent
 //	operands. consider a query like: { span.foo >= 1 } && { span.foo = 1 } the conditions could be coalesced to only
 //	the >= condition. it also is currently ignoring situations where allconditions is true, but some of these
 //	improvements apply to that case as well.
-func coalesceConditions(f *traceql.FetchSpansRequest) {
+func (f *FetchSpansRequest) CoalesceConditions() {
 	// only do this if all conditions is false for now. it's safer and all conditions queries tend to be quite quick
 	if !f.AllConditions {
 		matchAll := false
@@ -30,29 +29,57 @@ func coalesceConditions(f *traceql.FetchSpansRequest) {
 		}
 
 		if matchAll && !hasMatchAll(f.Conditions) {
-			f.Conditions = append(f.Conditions, traceql.Condition{Attribute: traceql.NewIntrinsic(traceql.IntrinsicSpanStartTime), Op: traceql.OpNone})
+			f.Conditions = append(f.Conditions, Condition{Attribute: NewIntrinsic(IntrinsicSpanStartTime), Op: OpNone})
 		}
 	}
 }
 
 // hasMatchAll returns true if a condition matches every span.
-// Only real-column intrinsics at trace, resource, scope, or span level match every span;
-// event and link intrinsics only match spans that have events or links.
-func hasMatchAll(conditions []traceql.Condition) bool {
+func hasMatchAll(conditions []Condition) bool {
 	for _, c := range conditions {
-		if c.Attribute.Intrinsic == traceql.IntrinsicNone || c.Op != traceql.OpNone {
-			continue
-		}
-		lookup, ok := intrinsicColumnLookups[c.Attribute.Intrinsic]
-		if !ok || lookup.columnPath == "" {
-			continue
-		}
-		switch lookup.scope {
-		case intrinsicScopeTrace, traceql.AttributeScopeResource, intrinsicScopeInstrumentation, intrinsicScopeSpan:
+		if c.Op == OpNone && isMatchAllIntrinsic(c.Attribute.Intrinsic) {
 			return true
 		}
 	}
 	return false
+}
+
+// isMatchAllIntrinsic reports whether an intrinsic expands to span/scope/resource/trace columns
+// present for every span. Event and link intrinsics only match spans that have events or links.
+func isMatchAllIntrinsic(i Intrinsic) bool {
+	switch i {
+	// Trace level
+	case IntrinsicTraceRootService,
+		IntrinsicTraceRootSpan,
+		IntrinsicTraceDuration,
+		IntrinsicTraceID,
+		IntrinsicTraceStartTime:
+		return true
+	// Scope (instrumentation) level
+	case IntrinsicInstrumentationName,
+		IntrinsicInstrumentationVersion:
+		return true
+	// Span level
+	case IntrinsicName,
+		IntrinsicStatus,
+		IntrinsicStatusMessage,
+		IntrinsicDuration,
+		IntrinsicKind,
+		IntrinsicSpanID,
+		IntrinsicParentID,
+		IntrinsicSpanStartTime,
+		IntrinsicNestedSetLeft,
+		IntrinsicNestedSetRight,
+		IntrinsicNestedSetParent,
+		IntrinsicStructuralDescendant,
+		IntrinsicStructuralChild,
+		IntrinsicStructuralSibling,
+		IntrinsicChildCount,
+		IntrinsicSpanMultiplier:
+		return true
+	default:
+		return false
+	}
 }
 
 // coalesce takes two conditions and turns them into one. It returns whether the merged condition
@@ -68,9 +95,9 @@ func hasMatchAll(conditions []traceql.Condition) bool {
 // therefore! we will only coalesce conditions in the following cases:
 //   - they are exactly the same
 //   - they will pull every span anyway. example: { span.foo = "bar" } >> { span.foo != "bar" }
-func coalesce(c1, c2 traceql.Condition) (cond traceql.Condition, matchAll, ok bool) {
+func coalesce(c1, c2 Condition) (cond Condition, matchAll, ok bool) {
 	if c1.Attribute != c2.Attribute {
-		return traceql.Condition{}, false, false
+		return Condition{}, false, false
 	}
 
 	// if the conditions are exactly the same then we can just return one of them
@@ -80,39 +107,39 @@ func coalesce(c1, c2 traceql.Condition) (cond traceql.Condition, matchAll, ok bo
 
 	// OpNone conditions don't filter. Their operands only limit the fetched types, so those of the same
 	// type are the same fetch. Different types fall through to be merged into OpNone for every type.
-	if c1.Op == traceql.OpNone && c2.Op == traceql.OpNone && operandType(c1.Operands) == operandType(c2.Operands) {
+	if c1.Op == OpNone && c2.Op == OpNone && operandType(c1.Operands) == operandType(c2.Operands) {
 		return c1, false, true
 	}
 
 	// Opposite comparison operators with equal operands pull every value of that type.
 	if comp, ok := c1.Op.Complement(); ok && comp == c2.Op && operandsEqual(c1, c2) {
-		var operands traceql.Operands
-		if c1.Op != traceql.OpEqual && c1.Op != traceql.OpNotEqual {
+		var operands Operands
+		if c1.Op != OpEqual && c1.Op != OpNotEqual {
 			operands = c1.Operands
 		}
-		return traceql.Condition{Attribute: c1.Attribute, Op: traceql.OpNone, Operands: operands}, false, true
+		return Condition{Attribute: c1.Attribute, Op: OpNone, Operands: operands}, false, true
 	}
 
 	// Anything + OpNone can be coalesced into just OpNone, except for OpNotExists.
-	if (c1.Op == traceql.OpNone || c2.Op == traceql.OpNone) &&
-		c1.Op != traceql.OpNotExists && c2.Op != traceql.OpNotExists {
-		return traceql.Condition{Attribute: c1.Attribute, Op: traceql.OpNone, Operands: nil}, false, true
+	if (c1.Op == OpNone || c2.Op == OpNone) &&
+		c1.Op != OpNotExists && c2.Op != OpNotExists {
+		return Condition{Attribute: c1.Attribute, Op: OpNone, Operands: nil}, false, true
 	}
 
 	// OpNotExists together with OpExists or an unfiltered OpNone matches every span.
-	if c1.Attribute.Intrinsic == traceql.IntrinsicNone {
-		if c1.Op != traceql.OpNotExists {
+	if c1.Attribute.Intrinsic == IntrinsicNone {
+		if c1.Op != OpNotExists {
 			c1, c2 = c2, c1
 		}
-		if c1.Op == traceql.OpNotExists && (c2.Op == traceql.OpExists || (c2.Op == traceql.OpNone && len(c2.Operands) == 0)) {
-			return traceql.Condition{Attribute: c1.Attribute, Op: traceql.OpNone}, true, true
+		if c1.Op == OpNotExists && (c2.Op == OpExists || (c2.Op == OpNone && len(c2.Operands) == 0)) {
+			return Condition{Attribute: c1.Attribute, Op: OpNone}, true, true
 		}
 	}
 
-	return traceql.Condition{}, false, false
+	return Condition{}, false, false
 }
 
-func operandsEqual(c1, c2 traceql.Condition) bool {
+func operandsEqual(c1, c2 Condition) bool {
 	if len(c1.Operands) != len(c2.Operands) {
 		return false
 	}
@@ -125,4 +152,11 @@ func operandsEqual(c1, c2 traceql.Condition) bool {
 	}
 
 	return true
+}
+
+func operandType(operands Operands) StaticType {
+	if len(operands) > 0 {
+		return operands[0].Type
+	}
+	return TypeNil
 }
