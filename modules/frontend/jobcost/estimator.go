@@ -112,6 +112,7 @@ func (e *Estimator) StartQuery(tenant string, op Op) {
 	if !e.valid(op) || e.tenants == nil {
 		return
 	}
+	e.shared[op].startQuery()
 	e.tenants.startQuery(tenant, op)
 }
 
