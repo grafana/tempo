@@ -1236,12 +1236,19 @@ func createScopedAttributeIterator(makeIter makeIterFn, conditions []traceql.Con
 
 		switch cond.Op {
 		case traceql.OpNone:
-			// This means we have to scan all values, we don't know what type
-			// to expect
-			attrStringPreds = append(attrStringPreds, nil)
-			attrIntPreds = append(attrIntPreds, nil)
-			attrFltPreds = append(attrFltPreds, nil)
-			boolPreds = append(boolPreds, nil)
+			// No filtering. Scan the value columns of the operand types if there are any, else
+			// all of them since we don't know what type to expect.
+			str, num, boolean := opNoneColumns(cond.Operands)
+			if str {
+				attrStringPreds = append(attrStringPreds, nil)
+			}
+			if num {
+				attrIntPreds = append(attrIntPreds, nil)
+				attrFltPreds = append(attrFltPreds, nil)
+			}
+			if boolean {
+				boolPreds = append(boolPreds, nil)
+			}
 			continue
 		case traceql.OpExists:
 			// Similarly scan all value types, but we can skip nils.

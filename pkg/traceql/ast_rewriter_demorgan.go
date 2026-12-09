@@ -20,14 +20,13 @@ func newDeMorganRewriter() *fieldExpressionRewriter {
 //	{ !(.a = "a") }             => { .a != "a" }
 //	{ !(.a = "a" && .b = "b") } => { .a != "a" || .b != "b" }
 //
-// A comparison with a missing attribute or with a mismatched type is false. The negated comparison is
-// false as well, like NULL in SQL: { !(.a = "a") } doesn't match spans without .a. This differs from
-// evaluating the ! as written, which is true for a missing attribute. Only nil checks match a
-// missing attribute, and they are never false for both: { !(.a != nil) } is { .a = nil }.
+// Like NULL in SQL, a comparison with a missing attribute or a mismatched type evaluates to nil
+// (unknown), and so does its negation. Only true matches a span, so { !(.a = "a") } and
+// { .a != "a" } both exclude spans without .a. Only nil checks match a missing attribute, and they
+// are never unknown: { !(.a != nil) } is { .a = nil }.
 //
-// Comparisons that can't be flipped keep their negation, and with it the evaluation as written.
-// For example { !(.a > 1) } still matches spans without .a, because an attribute can be an array
-// and the opposite operator is not the complement.
+// Comparisons that can't be flipped (such as ordering on attributes that may be arrays) keep their
+// negation and are evaluated by the engine under the same three-valued logic.
 func rewriteDeMorgan(fe FieldExpression) (rewritten FieldExpression, rewriteCount int) {
 	u, ok := fe.(UnaryOperation)
 	if !ok || u.Op != OpNot {

@@ -36,9 +36,19 @@ func coalesceConditions(f *traceql.FetchSpansRequest) {
 }
 
 // hasMatchAll returns true if a condition matches every span.
+// Only real-column intrinsics at trace, resource, scope, or span level match every span;
+// event and link intrinsics only match spans that have events or links.
 func hasMatchAll(conditions []traceql.Condition) bool {
 	for _, c := range conditions {
-		if c.Attribute.Intrinsic != traceql.IntrinsicNone && c.Op == traceql.OpNone {
+		if c.Attribute.Intrinsic == traceql.IntrinsicNone || c.Op != traceql.OpNone {
+			continue
+		}
+		lookup, ok := intrinsicColumnLookups[c.Attribute.Intrinsic]
+		if !ok || lookup.columnPath == "" {
+			continue
+		}
+		switch lookup.scope {
+		case intrinsicScopeTrace, traceql.AttributeScopeResource, intrinsicScopeInstrumentation, intrinsicScopeSpan:
 			return true
 		}
 	}
