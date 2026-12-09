@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/grafana/dskit/tenant"
 	"github.com/grafana/e2e"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
@@ -35,12 +37,13 @@ import (
 )
 
 const (
-	configIngestPartialSucess = "config-ingest-partial-success.yaml"
-	configQueryRate           = "config-query-rate.yaml"
-	configIngest              = "config-ingest.yaml"
-	configTenantMetadata      = "config-tenant-metadata.yaml"
-	configQueryScannedBytes   = "config-query-scanned-bytes.yaml"
-	configQueryBudget         = "config-query-budget.yaml"
+	configIngestPartialSucess  = "config-ingest-partial-success.yaml"
+	configQueryRate            = "config-query-rate.yaml"
+	configIngest               = "config-ingest.yaml"
+	configTenantMetadata       = "config-tenant-metadata.yaml"
+	configTenantMetadataGlobal = "config-tenant-metadata-global.yaml"
+	configQueryScannedBytes    = "config-query-scanned-bytes.yaml"
+	configQueryBudget          = "config-query-budget.yaml"
 )
 
 func TestIngestionLimits(t *testing.T) {
@@ -153,6 +156,149 @@ func TestIngestionLimitsTenantMetadata(t *testing.T) {
 		st, ok := status.FromError(err)
 		require.True(t, ok)
 		require.Equal(t, codes.InvalidArgument, st.Code())
+
+		// a reload with keys that never match a request still applies the other entries
+		require.NoError(t, h.UpdateOverrides(map[string]*overrides.Overrides{
+			metadataKey: {
+				Ingestion: overrides.IngestionOverrides{
+					RateLimitBytes: 1_000_000,
+					BurstSizeBytes: 1_000_000,
+				},
+			},
+			tenant + ":garbage":        {Ingestion: overrides.IngestionOverrides{RateLimitBytes: 1, BurstSizeBytes: 1}},
+			tenant + ":source=b:env=a": {Ingestion: overrides.IngestionOverrides{RateLimitBytes: 1, BurstSizeBytes: 1}},
+			tenant + ":source=has.dot": {Ingestion: overrides.IngestionOverrides{RateLimitBytes: 1, BurstSizeBytes: 1}},
+			"*:source=foo":             {Ingestion: overrides.IngestionOverrides{RateLimitBytes: 1, BurstSizeBytes: 1}},
+			"not a tenant/id":          {Ingestion: overrides.IngestionOverrides{RateLimitBytes: 1, BurstSizeBytes: 1}},
+		}))
+
+		distributor := h.Services[util.ServiceDistributor]
+		require.NoError(t, distributor.WaitSumMetricsWithOptions(e2e.Equals(1), []string{"tempo_runtime_config_last_reload_successful"}, e2e.WaitMissingMetrics))
+
+		// the distributor rechecks the limits of a key every 10 seconds
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.NoError(c, h.WriteJaegerBatch(util.MakeThriftBatchWithSpanCount(10), metadataKey))
+		}, 30*time.Second, time.Second, "the reloaded limits were not applied")
+	})
+}
+
+// TestTenantMetadataOTLPReceivers checks the status codes of the OTLP gRPC and HTTP receivers for
+// org IDs with tenant metadata. An invalid org ID is a client error that must not be retried.
+func TestTenantMetadataOTLPReceivers(t *testing.T) {
+	util.RunIntegrationTests(t, util.TestHarnessConfig{
+		ConfigOverlay: configTenantMetadata,
+	}, func(h *util.TempoHarness) {
+		h.WaitTracesWritable(t)
+
+		testCases := []struct {
+			name     string
+			orgID    string
+			grpcCode codes.Code
+			httpCode int
+		}{
+			{name: "tenant", orgID: "tenant-a", grpcCode: codes.OK, httpCode: http.StatusOK},
+			{name: "tenant with metadata", orgID: "tenant-a:source=foo", grpcCode: codes.OK, httpCode: http.StatusOK},
+			{name: "tenant with two metadata pairs", orgID: "tenant-a:env=prod:source=foo", grpcCode: codes.OK, httpCode: http.StatusOK},
+			{name: "invalid tenant", orgID: "bad tenant", grpcCode: codes.InvalidArgument, httpCode: http.StatusBadRequest},
+			{name: "too long tenant", orgID: strings.Repeat("a", tenant.MaxTenantIDLength+1), grpcCode: codes.InvalidArgument, httpCode: http.StatusBadRequest},
+			{name: "invalid tenant with metadata", orgID: "bad tenant:source=foo", grpcCode: codes.InvalidArgument, httpCode: http.StatusBadRequest},
+			{name: "malformed metadata", orgID: "tenant-a:garbage", grpcCode: codes.InvalidArgument, httpCode: http.StatusBadRequest},
+			{name: "unsorted metadata", orgID: "tenant-a:source=foo:env=prod", grpcCode: codes.InvalidArgument, httpCode: http.StatusBadRequest},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name+" grpc", func(t *testing.T) {
+				client := otlptracegrpc.NewClient(
+					otlptracegrpc.WithEndpoint(h.Services[util.ServiceDistributor].Endpoint(4317)),
+					otlptracegrpc.WithInsecure(),
+					otlptracegrpc.WithRetry(otlptracegrpc.RetryConfig{Enabled: false}),
+					otlptracegrpc.WithHeaders(map[string]string{"x-scope-orgid": tc.orgID}),
+				)
+				require.NoError(t, client.Start(context.Background()))
+				defer func() { _ = client.Stop(context.Background()) }()
+
+				err := client.UploadTraces(context.Background(), test.MakeProtoSpans(1))
+				require.Equal(t, tc.grpcCode, status.Code(err), "error: %v", err)
+				require.Empty(t, status.Convert(err).Details(), "the response must not advertise retries")
+			})
+
+			t.Run(tc.name+" http", func(t *testing.T) {
+				payload, err := test.MakeTrace(1, nil).Marshal()
+				require.NoError(t, err)
+
+				req, err := http.NewRequest(http.MethodPost, "http://"+h.Services[util.ServiceDistributor].Endpoint(4318)+"/v1/traces", bytes.NewReader(payload))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/x-protobuf")
+				req.Header.Set("X-Scope-OrgID", tc.orgID)
+
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				defer func() { _ = resp.Body.Close() }()
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+
+				require.Equal(t, tc.httpCode, resp.StatusCode, "body: %s", body)
+				require.Empty(t, resp.Header.Get("Retry-After"), "the response must not advertise retries")
+			})
+		}
+	})
+}
+
+// TestTenantMetadataGlobalRateStrategy checks that with the global rate strategy the limits of an
+// org ID with tenant metadata are divided across the distributors, like the tenant's own limits.
+func TestTenantMetadataGlobalRateStrategy(t *testing.T) {
+	util.RunIntegrationTests(t, util.TestHarnessConfig{
+		ConfigOverlay: configTenantMetadataGlobal,
+	}, func(h *util.TempoHarness) {
+		const (
+			tenant      = "tenant-a"
+			metadataKey = "tenant-a:source=foo"
+		)
+
+		h.WaitTracesWritable(t)
+
+		secondDistributor := util.NewTempoService(
+			"distributor-2", "distributor",
+			e2e.NewHTTPReadinessProbe(3200, "/ready", 200, 299),
+			[]int{4317},
+		)
+		require.NoError(t, h.TestScenario.StartAndWaitReady(secondDistributor))
+
+		// a burst of 1 byte rejects every batch with an error that names the local and global rates
+		require.NoError(t, h.UpdateOverrides(map[string]*overrides.Overrides{
+			tenant: {
+				Ingestion: overrides.IngestionOverrides{
+					RateLimitBytes: 4000,
+					BurstSizeBytes: 1,
+				},
+			},
+			metadataKey: {
+				Ingestion: overrides.IngestionOverrides{
+					RateLimitBytes: 1000,
+				},
+			},
+		}))
+
+		for _, distributor := range []*e2e.HTTPService{h.Services[util.ServiceDistributor], secondDistributor} {
+			exporter, err := util.NewJaegerToOTLPExporterWithAuth(distributor.Endpoint(4317), metadataKey, "", false)
+			require.NoError(t, err)
+			tenantExporter, err := util.NewJaegerToOTLPExporterWithAuth(distributor.Endpoint(4317), tenant, "", false)
+			require.NoError(t, err)
+
+			// the distributors need a moment to see each other in the ring
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				err := exporter.EmitBatch(context.Background(), util.MakeThriftBatchWithSpanCount(1))
+				require.Error(c, err)
+				require.Equal(c, codes.InvalidArgument, status.Code(err))
+				require.Contains(c, err.Error(), "local: 500 bytes/s, global: 1000 bytes/s, burst: 1 bytes")
+				require.Contains(c, err.Error(), "for user "+tenant+" (limits key "+metadataKey+")")
+
+				err = tenantExporter.EmitBatch(context.Background(), util.MakeThriftBatchWithSpanCount(1))
+				require.Error(c, err)
+				require.Contains(c, err.Error(), "local: 2000 bytes/s, global: 4000 bytes/s, burst: 1 bytes")
+				require.Contains(c, err.Error(), "for user "+tenant+". ")
+			}, time.Minute, time.Second, "%s doesn't divide the limits across two distributors", distributor.Name())
+		}
 	})
 }
 

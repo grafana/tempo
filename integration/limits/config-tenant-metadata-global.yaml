@@ -1,0 +1,9 @@
+multitenancy_enabled: true
+
+distributor:
+  retry_after_on_resource_exhausted: 1s
+
+overrides:
+  defaults:
+    ingestion:
+      rate_strategy: global
