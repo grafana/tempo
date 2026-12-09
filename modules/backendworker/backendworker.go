@@ -258,13 +258,14 @@ func (w *BackendWorker) processJobs(pollCtx, jobCtx context.Context) error {
 
 		return nil
 	}, codes.NotFound)
-	if err != nil {
-		return fmt.Errorf("failed processing jobs: %w", err)
-	}
-
-	// Stopping ends the poll without an answer; that is not an error worth reporting.
+	// Stopping ends the poll without an answer, however it ended (a cancelled call, or the backoff
+	// giving up because pollCtx is done); that is not an error worth reporting.
 	if pollCtx.Err() != nil && (resp == nil || resp.JobId == "") {
 		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("failed processing jobs: %w", err)
 	}
 
 	if resp == nil || resp.JobId == "" {

@@ -3,6 +3,7 @@ package backendworker
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"net"
 	"sync"
@@ -621,5 +622,36 @@ func TestProcessJobsStopsPollingWhenPollContextEnds(t *testing.T) {
 		require.NoError(t, err, "an interrupted poll is not a failure")
 	case <-time.After(5 * time.Second):
 		t.Fatal("processJobs kept polling after the poll context ended")
+	}
+}
+
+// With the scheduler already gone, Next fails and the poll sits in its backoff. Stopping must end
+// that too, and not surface as "backoff terminated: context canceled".
+func TestProcessJobsStopsBackingOffWhenPollContextEnds(t *testing.T) {
+	w := &BackendWorker{cfg: Config{Backoff: backoff.Config{MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}}}
+	failed := make(chan struct{}, 1)
+	w.backendScheduler = &mockScheduler{
+		next: func(context.Context, *tempopb.NextJobRequest, ...grpc.CallOption) (*tempopb.NextJobResponse, error) {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("connection refused")
+		},
+		updateJob: updateJobNoop,
+	}
+
+	pollCtx, stopPolling := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.processJobs(pollCtx, context.Background()) }()
+
+	<-failed
+	stopPolling()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("processJobs kept backing off after the poll context ended")
 	}
 }
