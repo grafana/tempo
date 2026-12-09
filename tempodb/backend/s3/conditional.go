@@ -48,7 +48,7 @@ func (rw *readerWriter) probeConditionalWrites(ctx context.Context) {
 	switch {
 	case isResponse && isPreconditionFailure(resp):
 		rw.conditionalWrites.Store(true)
-		level.Debug(rw.logger).Log("msg", "s3 backend supports conditional writes", "bucket", rw.cfg.Bucket)
+		level.Info(rw.logger).Log("msg", "s3 backend supports conditional writes", "bucket", rw.cfg.Bucket)
 	case err == nil:
 		level.Warn(rw.logger).Log("msg", "s3 backend ignores conditional write headers, versioned writes are best-effort", "bucket", rw.cfg.Bucket)
 		if err := rw.core.RemoveObject(ctx, rw.cfg.Bucket, name, minio.RemoveObjectOptions{}); err != nil {
