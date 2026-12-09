@@ -403,34 +403,22 @@ func TestWriteVersionedFallsBackWhenRejected(t *testing.T) {
 		key     = conditionalPrefix + "/overrides/tenant/" + name
 	)
 
-	t.Run("seekable data is written by the fallback", func(t *testing.T) {
-		f, cfg := newFakeConditionalS3(t, modeHonour)
-		rw := newTestVersionedReaderWriter(t, cfg)
-		require.True(t, rw.conditionalWrites.Load())
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	rw := newTestVersionedReaderWriter(t, cfg)
+	require.True(t, rw.conditionalWrites.Load())
 
-		// the backend stops accepting preconditions after startup
-		f.setMode(modeNotImplemented)
-		version, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
-		require.NoError(t, err)
-		assert.NotEmpty(t, version)
-		assert.False(t, rw.conditionalWrites.Load())
+	// the backend stops accepting preconditions after startup, the request fails
+	f.setMode(modeNotImplemented)
+	_, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.ErrorIs(t, err, errConditionalWritesUnsupported)
+	assert.False(t, rw.conditionalWrites.Load())
 
-		stored, ok := f.object(key)
-		require.True(t, ok)
-		assert.Equal(t, "{}", string(stored.body))
-	})
+	// the next request uses the fallback
+	version, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.NoError(t, err)
+	assert.NotEmpty(t, version)
 
-	t.Run("data that can't be rewound fails the request", func(t *testing.T) {
-		f, cfg := newFakeConditionalS3(t, modeHonour)
-		rw := newTestVersionedReaderWriter(t, cfg)
-
-		f.setMode(modeNotImplemented)
-		_, err := rw.WriteVersioned(ctx, name, keypath, struct{ io.Reader }{strings.NewReader("{}")}, 2, backend.VersionNew)
-		require.ErrorIs(t, err, errConditionalWritesUnsupported)
-		assert.False(t, rw.conditionalWrites.Load())
-
-		// the next request uses the fallback
-		_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
-		require.NoError(t, err)
-	})
+	stored, ok := f.object(key)
+	require.True(t, ok)
+	assert.Equal(t, "{}", string(stored.body))
 }
