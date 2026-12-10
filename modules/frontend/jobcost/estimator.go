@@ -188,8 +188,11 @@ type opLimits struct {
 
 // tenantFactor limits the ratio of a tenant to a range around the shared factor and then to the op limits.
 func (l *opLimits) tenantFactor(ratio, shared float64) (float64, Source) {
-	if f := l.clamp(min(max(ratio, shared*tenantMinRelative), shared*tenantMaxRelative)); f != ratio {
-		return f, SourceTenantBounded
+	sharedMin, sharedMax := shared*tenantMinRelative, shared*tenantMaxRelative
+	nearShared := min(max(ratio, sharedMin), sharedMax)
+	limited := l.clamp(nearShared)
+	if limited != ratio {
+		return limited, SourceTenantBounded
 	}
 	return ratio, SourceTenant
 }
