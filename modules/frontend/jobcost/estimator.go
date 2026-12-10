@@ -197,6 +197,7 @@ func (l *opLimits) tenantFactor(ratio, shared float64) (float64, Source) {
 	return ratio, SourceTenant
 }
 
+// clamp limits a factor to [minFactor, maxFactor] of the op.
 func (l *opLimits) clamp(f float64) float64 {
 	return min(max(f, l.minFactor), l.maxFactor)
 }
