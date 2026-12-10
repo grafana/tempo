@@ -812,6 +812,59 @@ Example:
 tempo-cli parquet convert-4to5 ./block-in ./block-out "span.http.method" "int/span.http.status_code" "blob/span.db.statement"
 ```
 
+## Parquet rewrite command
+
+Rewrites an existing Parquet block in its own format,
+optionally with a new list of dedicated attribute columns or with trace fingerprints.
+The input block isn't changed.
+
+```bash
+tempo-cli parquet rewrite <in path> [<out path>] [<list of dedicated columns>]
+```
+
+Arguments:
+
+- `in path` Path to an existing block directory.
+- `out path` Folder to write the new block to. The default is `./out`.
+  The block is written to `<out path>/<tenant>/<block ID>` with the input's tenant and block ID.
+  That directory must not exist.
+- `list of dedicated columns` Optional list of columns to make dedicated,
+  in the same syntax as [Convert vParquet4 to vParquet5](#convert-vparquet4-to-vparquet5).
+  The list replaces the input block's dedicated columns.
+  If not specified, the input block's dedicated columns are kept.
+
+Options:
+
+- `--row-group-size-bytes <value>` Target row group size in bytes. The default is 100 MB.
+- `--bloom-fp <value>` Bloom filter false positive rate. The default is the input block's rate.
+- `--bloom-shard-size-bytes <value>` Bloom filter shard size in bytes. The default is the input block's shard size.
+- `--fingerprint <value>` Trace fingerprints to write.
+  `v1` computes a fingerprint for each trace and needs a vParquet5 block.
+  `none` writes no fingerprints.
+  Fingerprints are never copied from the input block,
+  so this option is required when the input block has fingerprints.
+- `--fingerprint-report <path>` After the rewrite, read the new block back
+  and write a JSON report of fingerprint measurements to this file.
+  Needs a vParquet5 block.
+  The file must not exist, and it can't be in the input or output block directory.
+
+A block written with `--fingerprint v1` is flagged `nocompact`,
+because compaction doesn't recompute fingerprints when it merges traces.
+
+The fingerprint report records the rewrite time and memory use,
+the size of the fingerprint columns,
+how many traces got a fingerprint,
+the time and allocations it took to compute them,
+and how close the estimated similarity of sampled trace pairs is to their exact similarity.
+Write a report with and without fingerprints to compare the two rewrites.
+If the rewrite fails, the report records the failure and how many input rows were read.
+
+Example:
+
+```bash
+tempo-cli parquet rewrite ./block-in ./out --fingerprint v1 --fingerprint-report ./report.json
+```
+
 ## Migrate tenant command
 
 Copy blocks from one backend and tenant to another. Blocks can be copied within the same backend or between two
