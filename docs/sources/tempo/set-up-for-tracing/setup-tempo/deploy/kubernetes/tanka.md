@@ -227,7 +227,7 @@ Install the `k.libsonnet`, Jsonnet, and Memcached libraries.
 
    tempo {
     _images+:: {
-          tempo: 'grafana/tempo:3.0.5',
+          tempo: 'grafana/tempo:3.0.6',
       },
 
        tempo_distributor_container+:: container.withPorts([

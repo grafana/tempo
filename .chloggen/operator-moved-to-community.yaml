@@ -1,7 +1,0 @@
-change_type: change
-component: operations
-note: The Tempo Operator moved to the `grafana-community` GitHub org and is community maintained. The Tempo docs now link to `grafana-community/tempo-operator`.
-issues: [8542]
-subtext: |
-  For details, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
-user: electron0zero
