@@ -109,7 +109,7 @@ func NewEstimator(cfg Config) *Estimator {
 // StartQuery marks the start of a query of tenant that reads blocks in the backend. Call it once per query and
 // tenant, before its jobs complete.
 func (e *Estimator) StartQuery(tenant string, op Op) {
-	if !e.valid(op) || e.tenants == nil {
+	if !e.valid(op) || !e.calibrating() {
 		return
 	}
 	e.shared[op].startQuery()
@@ -123,7 +123,7 @@ func (e *Estimator) Block(tenant string, op Op, base uint64) Cost {
 		return Cost{}
 	}
 	f, source := e.sharedFactor(op)
-	if e.tenants != nil {
+	if e.calibrating() {
 		if ratio, ok := e.tenants.ratio(tenant, op); ok {
 			f, source = e.limits[op].tenantFactor(ratio, f)
 		}
@@ -147,7 +147,7 @@ func (e *Estimator) LiveStore() Cost {
 
 // Observe adds a finished job of tenant with the bytes it actually read. Only block jobs calibrate the factors.
 func (e *Estimator) Observe(tenant string, op Op, cost Cost, actual uint64) {
-	if !e.valid(op) || e.tenants == nil || cost.Kind != KindBlock || cost.Base == 0 {
+	if !e.valid(op) || !e.calibrating() || cost.Kind != KindBlock || cost.Base == 0 {
 		return
 	}
 	e.shared[op].observe(cost.Base, actual)
@@ -166,6 +166,10 @@ func (e *Estimator) Factor(op Op) float64 {
 
 func (e *Estimator) valid(op Op) bool {
 	return e != nil && op < numOps
+}
+
+func (e *Estimator) calibrating() bool {
+	return e.tenants != nil
 }
 
 // sharedFactor returns the factor calibrated with the jobs of all tenants, or the initial one until it is calibrated.
