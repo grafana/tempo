@@ -17,17 +17,14 @@ const (
 )
 
 var (
-	// sharedCalibratorCfg calibrates the factor of all tenants over the last ~1000 queries. A decay per job would let
-	// a single query with thousands of jobs replace most samples.
+	// sharedCalibratorCfg calibrates the factor of all tenants over the last ~1000 queries.
 	sharedCalibratorCfg = calibratorCfg{
 		queryDecay: 0.999,
 		minJobs:    100,
 		minQueries: math.MaxUint64,
 	}
 
-	// tenantCalibratorCfg calibrates the factor of a tenant over its last ~20 queries, however many jobs they have:
-	// the error of an estimate varies between queries much more than between the jobs of one query. Big queries
-	// calibrate their tenant right away.
+	// tenantCalibratorCfg calibrates the factor of a tenant over its last ~20 queries, however many jobs they have.
 	tenantCalibratorCfg = calibratorCfg{
 		queryDecay:   0.95,
 		minJobs:      100,
