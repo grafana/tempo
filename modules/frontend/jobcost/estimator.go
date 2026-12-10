@@ -20,7 +20,6 @@ const (
 )
 
 // initialFactors are fleet wide first guesses, used until the factors are calibrated or if calibration is disabled.
-// Trace by ID is the bytes read per block, the others are the bytes read per byte of the block range.
 var initialFactors = [numOps]float64{
 	OpTraceByID: 128 * 1024,
 	OpSearch:    0.1,
@@ -38,7 +37,6 @@ type Config struct {
 	LiveStoreCost uint64 `yaml:"live_store_cost"`
 }
 
-// Validate returns an error if the configuration is invalid.
 func (c Config) Validate() error {
 	return c.Calibration.validate()
 }
@@ -62,12 +60,10 @@ func (c CalibrationConfig) validate() error {
 	return fmt.Errorf("query_frontend.job_cost.calibration: min_factor (%v) and max_factor (%v) must satisfy 0 < min_factor <= max_factor <= %v", c.MinFactor, c.MaxFactor, maxFactorLimit)
 }
 
-// boundsValid is false for NaN, infinite and negative values, as every comparison with them fails.
 func (c CalibrationConfig) boundsValid() bool {
 	return c.MinFactor > 0 && c.MinFactor <= c.MaxFactor && c.MaxFactor <= maxFactorLimit
 }
 
-// bounds returns the configured limits, or the defaults if they are invalid, so a zero Config works.
 func (c CalibrationConfig) bounds() (minFactor, maxFactor float64) {
 	if !c.boundsValid() {
 		return defaultMinFactor, defaultMaxFactor
