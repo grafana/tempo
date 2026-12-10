@@ -1,5 +1,17 @@
 <!-- next version -->
 
+# v3.1.2
+
+## 🔒 Security 🔒
+
+- `overrides`: Prevent race condition when status endpoints are read during user-configurable overrides reloads. ([#8598](https://github.com/grafana/tempo/issues/8598)) (@ruslan-mikhailov)
+
+## 🔧 Changes 🔧
+
+- `operations`: The Tempo Operator moved to the `grafana-community` GitHub org and is community maintained. The Tempo docs now link to `grafana-community/tempo-operator`. ([#8542](https://github.com/grafana/tempo/issues/8542)) (@electron0zero)
+  For details, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
+  
+
 # v3.1.1
 
 ## 🔒 Security 🔒
