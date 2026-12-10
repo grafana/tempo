@@ -17,8 +17,11 @@ import (
 	"github.com/grafana/tempo/v3/pkg/benchmark/profile"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/tempodb/backend"
+	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
+	"github.com/parquet-go/parquet-go"
 )
 
 func blockPath(bucket string, meta *backend.BlockMeta) string {
@@ -128,6 +131,35 @@ func TestRun(t *testing.T) {
 
 	// A scope with no attributes still costs a read, which is worth measuring.
 	require.Positive(t, byID["metadata/tagnames/instrumentation"].Metrics[metrics.PrefixResponse+"inspectedBytes"].Total)
+}
+
+func TestRunAttributeIndex(t *testing.T) {
+	ctx := context.Background()
+	meta, r, bucket := benchtest.Block(t, 300)
+
+	pf, err := parquet.OpenFile(vparquet5.NewBackendReaderAt(ctx, r, vparquet5.DataFileName, meta), int64(meta.Size_))
+	require.NoError(t, err)
+	var object bytes.Buffer
+	_, err = vparquet5.BuildAttributeIndex(pf, meta, &object, vparquet5.AttributeIndexBuildOptions{})
+	require.NoError(t, err)
+	_, rawW, _, err := local.New(&local.Config{Path: bucket})
+	require.NoError(t, err)
+	require.NoError(t, backend.NewWriter(rawW).Write(ctx, vparquet5.AttributeIndexFileName, uuid.UUID(meta.BlockID), meta.TenantID, object.Bytes(), nil))
+
+	prof, err := profile.Build(ctx, meta, r, profile.Options{NumTraceIDs: 5, NumAttributes: 100})
+	require.NoError(t, err)
+	cases := []string{"metadata/tagnames/*", "metadata/*/tagvalues/*"}
+	baseline, err := Run(ctx, blockPath(bucket, meta), prof, RunOptions{Cases: cases})
+	require.NoError(t, err)
+	indexed, err := Run(ctx, blockPath(bucket, meta), prof, RunOptions{Cases: cases, AttributeIndex: true})
+	require.NoError(t, err)
+	require.True(t, indexed.Options.AttributeIndex)
+	require.Len(t, indexed.Cases, len(baseline.Cases))
+	for i := range baseline.Cases {
+		require.Equal(t, baseline.Cases[i].ID, indexed.Cases[i].ID)
+		require.Empty(t, indexed.Cases[i].Error, indexed.Cases[i].ID)
+		require.Equal(t, baseline.Cases[i].Matched, indexed.Cases[i].Matched, indexed.Cases[i].ID)
+	}
 }
 
 // A block reports a tag name once per row group that has it, so the count

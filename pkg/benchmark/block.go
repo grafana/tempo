@@ -59,7 +59,7 @@ func openLocalBlock(ctx context.Context, path string) (*backend.BlockMeta, backe
 // once before the run, instead of landing on whichever case first touches each object.
 // It reads through the raw reader: the counted and simulated readers charge every request,
 // and warming is not one to bill.
-func warmBlock(ctx context.Context, raw backend.RawReader, meta *backend.BlockMeta) error {
+func warmBlock(ctx context.Context, raw backend.RawReader, meta *backend.BlockMeta, attributeIndex bool) error {
 	keyPath := backend.KeyPathForBlock(uuid.UUID(meta.BlockID), meta.TenantID)
 
 	var dataName string
@@ -72,8 +72,11 @@ func warmBlock(ctx context.Context, raw backend.RawReader, meta *backend.BlockMe
 		return fmt.Errorf("block %s is %s, which no supported encoding wrote", meta.BlockID, meta.Version)
 	}
 
-	names := make([]string, 0, int(meta.BloomShardCount)+2)
+	names := make([]string, 0, int(meta.BloomShardCount)+3)
 	names = append(names, dataName, common.NameIndex)
+	if attributeIndex {
+		names = append(names, vparquet5.AttributeIndexFileName)
+	}
 	for shard := range int(meta.BloomShardCount) {
 		names = append(names, common.BloomName(shard))
 	}
