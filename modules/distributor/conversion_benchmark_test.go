@@ -163,3 +163,67 @@ func BenchmarkPushTracesConversionLargeBytes(b *testing.B) {
 		}
 	}
 }
+
+// semconvFixture returns n HTTP server spans with the usual semantic-convention
+// attributes. Most of their values are strings.
+func semconvFixture(n int) ptrace.Traces {
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	ra := rs.Resource().Attributes()
+	ra.PutStr("service.name", "checkout")
+	ra.PutStr("service.version", "1.42.0")
+	ra.PutStr("service.namespace", "shop")
+	ra.PutStr("deployment.environment.name", "production")
+	ra.PutStr("host.name", "ip-10-0-12-34")
+	ra.PutStr("k8s.namespace.name", "shop")
+	ra.PutStr("k8s.pod.name", "checkout-7d9f8b6c5-x2kqz")
+	ra.PutStr("k8s.deployment.name", "checkout")
+	ra.PutStr("telemetry.sdk.language", "go")
+	ra.PutStr("telemetry.sdk.name", "opentelemetry")
+	ra.PutStr("telemetry.sdk.version", "1.38.0")
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().SetName("go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp")
+	ss.Scope().SetVersion("0.63.0")
+	for i := range n {
+		s := ss.Spans().AppendEmpty()
+		var tid pcommon.TraceID
+		var sid pcommon.SpanID
+		binary.BigEndian.PutUint64(tid[8:], uint64(i/10+1))
+		binary.BigEndian.PutUint64(sid[:], uint64(i+1))
+		s.SetTraceID(tid)
+		s.SetSpanID(sid)
+		s.SetParentSpanID(pcommon.SpanID{1})
+		s.SetName("GET /api/cart/{id}")
+		s.SetKind(ptrace.SpanKindServer)
+		s.SetStartTimestamp(pcommon.Timestamp(1700000000000000000 + i))
+		s.SetEndTimestamp(s.StartTimestamp() + 1000)
+		a := s.Attributes()
+		a.PutStr("http.request.method", "GET")
+		a.PutStr("http.route", "/api/cart/{id}")
+		a.PutInt("http.response.status_code", 200)
+		a.PutStr("url.path", "/api/cart/12345")
+		a.PutStr("url.scheme", "https")
+		a.PutStr("server.address", "checkout.shop.svc")
+		a.PutInt("server.port", 8080)
+		a.PutStr("client.address", "10.0.4.17")
+		a.PutStr("user_agent.original", "Mozilla/5.0 (X11; Linux x86_64)")
+		a.PutStr("network.protocol.version", "1.1")
+	}
+	return td
+}
+
+func BenchmarkPushTracesConversionSemconv(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("spans%d", n), func(b *testing.B) {
+			td := semconvFixture(n)
+			d := conversionDistributor(b)
+			ctx := user.InjectOrgID(context.Background(), "bench")
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := d.PushTraces(ctx, td); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
