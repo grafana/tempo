@@ -227,7 +227,7 @@ Install the `k.libsonnet`, Jsonnet, and Memcachd libraries.
 
    tempo {
        _images+:: {
-           tempo: 'grafana/tempo:2.10.10',
+           tempo: 'grafana/tempo:2.10.11',
            tempo_query: 'grafana/tempo-query:latest',
        },
 
