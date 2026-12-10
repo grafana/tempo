@@ -11,12 +11,9 @@ import (
 )
 
 // defaultShards is the number of Stores a Sharded store spreads edges across.
-// A Store runs its callbacks under its lock, so a push that waits on the
-// registry still holds its shard: up to every ingest worker can hold one at
-// once, whatever GOMAXPROCS is. Twice the default ingest concurrency keeps
-// pushes from often waiting on each other, while the fixed cost per tenant
-// stays a few tens of kilobytes. In benchmarks, fewer shards gave up much of
-// the gain and more gained little.
+// It was picked with BenchmarkServiceGraphsPushSpansParallel: fewer shards gave
+// up part of the throughput gain, and more shards added little. Together the
+// shards cost about 15 KB per tenant.
 const defaultShards = 32
 
 // Sharded spreads edges across independent Stores by trace and span ID, so a

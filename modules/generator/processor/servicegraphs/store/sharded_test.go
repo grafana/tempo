@@ -467,7 +467,9 @@ func TestSharded_idShapesPair(t *testing.T) {
 
 func TestSharded_shardForSpreadsKeys(t *testing.T) {
 	s := NewSharded(time.Hour, 1, noopCallback, noopCallback, newTestCounter())
-	const keys = 64 * defaultShards
+	// Fallback keys hash with a random seed. At 128 keys per shard, a shard
+	// falls outside the ±50% band in about 1 run in a million.
+	const keys = 128 * defaultShards
 
 	check := func(t *testing.T, ids func(i int) (traceID, spanID []byte)) {
 		counts := make(map[*Store]int)
@@ -504,6 +506,37 @@ func TestSharded_shardForSpreadsKeys(t *testing.T) {
 			return traceID, nil
 		})
 	})
+	t.Run("oversized IDs", func(t *testing.T) {
+		// Trace IDs one byte too long for the fixed-size key, varying only in
+		// their last eight bytes.
+		ids := func(i int) ([]byte, []byte) {
+			traceID := make([]byte, maxTraceIDLen+1)
+			binary.BigEndian.PutUint64(traceID[len(traceID)-8:], uint64(i))
+			return traceID, []byte{0, 0, 0, 0, 0, 0, 0, 1}
+		}
+		key := edgeKeyFromBytes(ids(0))
+		require.NotEmpty(t, key.fallback, "keys must take the fallback path")
+		check(t, ids)
+	})
+}
+
+func TestNewSharded_shardCount(t *testing.T) {
+	// The other tests derive their expectations from defaultShards, so they
+	// would still pass with a single shard.
+	require.Len(t, NewSharded(time.Hour, 1, noopCallback, noopCallback, newTestCounter()).shards, 32)
+
+	// The count rounds up to a power of two, and shardFor reaches every shard.
+	for _, tc := range []struct{ shards, want int }{{1, 1}, {3, 4}, {5, 8}, {32, 32}} {
+		s := newSharded(tc.shards, time.Hour, 1, noopCallback, noopCallback, newTestCounter())
+		require.Len(t, s.shards, tc.want, "newSharded(%d)", tc.shards)
+
+		reached := make(map[*Store]bool)
+		for i := 0; i < 64*tc.want; i++ {
+			key := edgeKeyFromBytes(testEdgeIDs(strconv.Itoa(i)))
+			reached[s.shardFor(&key)] = true
+		}
+		assert.Len(t, reached, tc.want, "shards reached by newSharded(%d)", tc.shards)
+	}
 }
 
 func BenchmarkShardedUpsertEdge(b *testing.B) {
