@@ -1,5 +1,25 @@
 <!-- next version -->
 
+# v2.10.11
+
+## 🔒 Security 🔒
+
+- `overrides`: Prevent race condition when status endpoints are read during user-configurable overrides reloads. ([#8596](https://github.com/grafana/tempo/issues/8596)) (@ruslan-mikhailov)
+
+## 💡 Enhancements 💡
+
+- `api`: Support configuring HTTP/gRPC server TLS curve preferences ([#8130](https://github.com/grafana/tempo/issues/8130)) (@andreasgerstmayr)
+
+## 🧰 Bug fixes 🧰
+
+- `storage`: Prevent a panic when reading block metadata that is not a JSON object. ([#8594](https://github.com/grafana/tempo/issues/8594)) (@ruslan-mikhailov)
+
+## 🔧 Changes 🔧
+
+- `operations`: The Tempo Operator moved to the `grafana-community` GitHub org and is community maintained. The Tempo docs now link to `grafana-community/tempo-operator`. ([#8542](https://github.com/grafana/tempo/issues/8542)) (@electron0zero)
+  For details, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
+  
+
 # v2.10.10
 
 ## 🔒 Security 🔒
