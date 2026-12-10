@@ -45,21 +45,6 @@ type calibratorCfg struct {
 	minJobs, minQueries, minQueryJobs uint64
 }
 
-// tenantState holds the calibrators of all ops of a tenant.
-type tenantState struct {
-	ops      [numOps]calibrator
-	lastSeen atomic.Int64 // unix nanos of the last query the tenant started
-}
-
-func newTenantState(now int64) *tenantState {
-	s := &tenantState{}
-	for op := range s.ops {
-		s.ops[op].cfg = &tenantCalibratorCfg
-	}
-	s.lastSeen.Store(now)
-	return s
-}
-
 // calibrator tracks the ratio of the decayed sums of the bytes jobs read and their Base, so big jobs weigh more.
 // Its cfg must be set before use.
 type calibrator struct {
@@ -119,6 +104,21 @@ func (c *calibrator) publish() {
 		c.ratioBits.Store(math.Float64bits(c.sumActual / c.sumBase))
 	}
 	c.ready.Store(true)
+}
+
+// tenantState holds the calibrators of all ops of a tenant.
+type tenantState struct {
+	ops      [numOps]calibrator
+	lastSeen atomic.Int64 // unix nanos of the last query the tenant started
+}
+
+func newTenantState(now int64) *tenantState {
+	s := &tenantState{}
+	for op := range s.ops {
+		s.ops[op].cfg = &tenantCalibratorCfg
+	}
+	s.lastSeen.Store(now)
+	return s
 }
 
 // tenantsCalibrator calibrates the ops of each tenant. Tenants are dropped when idle or when there are too many.
