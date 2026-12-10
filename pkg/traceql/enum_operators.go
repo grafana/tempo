@@ -83,8 +83,8 @@ func (op Operator) isOrdering() bool {
 	return false
 }
 
-// Complement returns the opposite comparison operator, if op is a comparison.
-func (op Operator) Complement() (Operator, bool) {
+// complement returns the opposite comparison operator and true, or (OpNone, false) if op is not a comparison.
+func (op Operator) complement() (comp Operator, ok bool) {
 	switch op {
 	case OpEqual:
 		return OpNotEqual, true
@@ -114,8 +114,9 @@ func (op Operator) Complement() (Operator, bool) {
 	return OpNone, false
 }
 
-// flipExistsOp returns the opposite existence operator (OpExists <-> OpNotExists).
-func flipExistsOp(op Operator) (Operator, bool) {
+// flipExistsOp returns the opposite existence operator (OpExists <-> OpNotExists) and true,
+// or (OpNone, false) if op is neither OpExists nor OpNotExists.
+func flipExistsOp(op Operator) (flipped Operator, ok bool) {
 	switch op {
 	case OpExists:
 		return OpNotExists, true

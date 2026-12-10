@@ -253,14 +253,16 @@ func (o *BinaryOperation) validate() error {
 		}
 	}
 
-	// Static on the LHS of ordering comparisons is not flipped during condition extraction.
+	// Static on the LHS of ordering comparisons is not flipped during condition extraction
+	// (e.g. `{ 2s < duration }`, `{ 5 > span.num }`).
 	if _, lhsStatic := o.LHS.(Static); lhsStatic {
 		if _, rhsAttr := o.RHS.(Attribute); rhsAttr && o.Op.isOrdering() {
 			return newUnsupportedError("static on lhs of ordering comparison")
 		}
 	}
 
-	// Static boolean operands in || do not fetch all spans or clear AllConditions properly.
+	// Static boolean operands in || do not fetch all spans or clear AllConditions properly
+	// (e.g. `{ .a || true }`, `{ span.foo = "bar" || true }`).
 	if o.Op == OpOr && o.referencesSpan() {
 		_, lhsStatic := o.LHS.(Static)
 		_, rhsStatic := o.RHS.(Static)

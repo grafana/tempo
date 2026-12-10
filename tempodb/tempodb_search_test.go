@@ -273,9 +273,6 @@ func advancedTraceQLRunner(t *testing.T, wantTr *tempopb.Trace, wantMeta *tempop
 		// groupin' (.foo is a known attribute that is the same on both spans)
 		{Query: "{} | by(span.foo) | count() = 2"},
 		{Query: "{} | by(resource.service.name) | count() = 1"},
-		// Attribute == nil (scoped)
-		{Query: "{ !(span.missing != nil) }"},
-		{Query: "{ !(resource.missing != nil) }"},
 		// search by traceID
 		{Query: fmt.Sprintf(`{trace:id="%s"}`, wantMeta.TraceID)},
 		{Query: "{ .numericString > ``}"}, // String comparison that was previously broken

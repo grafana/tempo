@@ -47,35 +47,12 @@ func hasMatchAll(conditions []Condition) bool {
 // isMatchAllIntrinsic reports whether an intrinsic expands to span/scope/resource/trace columns
 // present for every span. Event and link intrinsics only match spans that have events or links.
 func isMatchAllIntrinsic(i Intrinsic) bool {
-	switch i {
-	// Trace level
-	case IntrinsicTraceRootService,
-		IntrinsicTraceRootSpan,
-		IntrinsicTraceDuration,
-		IntrinsicTraceID,
-		IntrinsicTraceStartTime:
-		return true
-	// Scope (instrumentation) level
-	case IntrinsicInstrumentationName,
-		IntrinsicInstrumentationVersion:
-		return true
-	// Span level
-	case IntrinsicName,
-		IntrinsicStatus,
-		IntrinsicStatusMessage,
-		IntrinsicDuration,
-		IntrinsicKind,
-		IntrinsicSpanID,
-		IntrinsicParentID,
-		IntrinsicSpanStartTime,
-		IntrinsicNestedSetLeft,
-		IntrinsicNestedSetRight,
-		IntrinsicNestedSetParent,
-		IntrinsicStructuralDescendant,
-		IntrinsicStructuralChild,
-		IntrinsicStructuralSibling,
-		IntrinsicChildCount,
-		IntrinsicSpanMultiplier:
+	meta, ok := intrinsicMetadata[i]
+	if !ok {
+		return false
+	}
+	switch meta.scope {
+	case AttributeScopeTrace, AttributeScopeResource, AttributeScopeInstrumentation, AttributeScopeSpan:
 		return true
 	default:
 		return false
@@ -112,7 +89,7 @@ func coalesce(c1, c2 Condition) (cond Condition, matchAll, ok bool) {
 	}
 
 	// Opposite comparison operators with equal operands pull every value of that type.
-	if comp, ok := c1.Op.Complement(); ok && comp == c2.Op && operandsEqual(c1, c2) {
+	if comp, ok := c1.Op.complement(); ok && comp == c2.Op && operandsEqual(c1, c2) {
 		var operands Operands
 		if c1.Op != OpEqual && c1.Op != OpNotEqual {
 			operands = c1.Operands

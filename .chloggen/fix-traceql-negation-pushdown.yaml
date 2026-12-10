@@ -16,12 +16,13 @@ issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  The negation was pushed down to storage without being negated, so search returned no results
-  and metrics queries counted the spans that should have been excluded.
-  Negations are now pushed down to the comparisons with De Morgan's laws, which also speeds them up.
+  Previously, storage ignored `!` and filtered for the inner condition instead (e.g. `name = "foo"` for `{ !(name = "foo") }`),
+  so search returned no results and metrics queries counted the spans that should have been excluded.
+  Negations are now rewritten using De Morgan's laws so the inverted predicates are pushed down to storage,
+  and remaining negations are evaluated by the engine.
   Like NULL in SQL, a comparison with a missing attribute or a mismatched type doesn't match, and neither does its negation.
-  `{ !(span.foo = "a") }` no longer matches spans without `span.foo`. Use `{ span.foo = nil }` for those.
-  The results are the same without the rewrite, which can be disabled with the query hint `skip_ast_transformations` set to `demorgan`.
+  `{ !(span.foo = "a") }` does not match spans without `span.foo`; use `{ span.foo = nil || span.foo != "a" }` to include them.
+  Results are identical without the rewrite, which can be disabled by adding `demorgan` to `query_frontend.skip_ast_transformations` or the `skip_ast_transformations` query hint.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: mdisibio

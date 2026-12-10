@@ -87,6 +87,7 @@ func TestDeMorganRewriter(t *testing.T) {
 		},
 		{name: "kind ordering", query: "{ !(kind > server) }", want: "{ !(kind > server) }", optCount: 0},
 		{name: "status ordering", query: "{ !(status > error) }", want: "{ !(status > error) }", optCount: 0},
+		{name: "span id ordering", query: "{ !(span:id > `a`) }", want: "{ !(span:id > `a`) }", optCount: 0},
 		{name: "event attribute exists", query: "{ !(event.a != nil) }", want: "{ !(event.a != nil) }", optCount: 0},
 		{name: "event attribute", query: "{ !(event.a = `x`) }", want: "{ !(event.a = `x`) }", optCount: 0},
 		{name: "event name", query: "{ !(event:name = `x`) }", want: "{ !(event:name = `x`) }", optCount: 0},

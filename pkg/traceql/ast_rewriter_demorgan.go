@@ -104,41 +104,34 @@ func negateComparison(b *BinaryOperation) (Operator, bool) {
 		return OpNone, false
 	}
 
-	return b.Op.Complement()
+	return b.Op.complement()
 }
 
 // isEventOrLink reports whether the attribute belongs to a span's events or links
 // (a span can have multiple events or links, so one span can have multiple values).
 func (a Attribute) isEventOrLink() bool {
-	switch a.Scope {
-	case AttributeScopeEvent, AttributeScopeLink:
-		return true
+	scope := a.Scope
+	if meta, ok := intrinsicMetadata[a.Intrinsic]; ok {
+		scope = meta.scope
 	}
-
-	switch a.Intrinsic {
-	case IntrinsicEventName, IntrinsicEventTimeSinceStart, IntrinsicLinkSpanID, IntrinsicLinkTraceID:
-		return true
-	}
-
-	return false
+	return scope == AttributeScopeEvent || scope == AttributeScopeLink
 }
 
-// isScalarIntrinsic returns true for intrinsics that have a single scalar value, never an array.
+// isScalarIntrinsic returns true for intrinsics that have a single orderable scalar value
+// (never an array, never a byte ID).
 func isScalarIntrinsic(a Attribute) bool {
 	switch a.Intrinsic {
-	case IntrinsicDuration,
-		IntrinsicName,
-		IntrinsicStatusMessage,
-		IntrinsicChildCount,
-		IntrinsicTraceRootService,
-		IntrinsicTraceRootSpan,
-		IntrinsicTraceDuration,
-		IntrinsicNestedSetLeft,
-		IntrinsicNestedSetRight,
-		IntrinsicNestedSetParent,
-		IntrinsicInstrumentationName,
-		IntrinsicInstrumentationVersion:
-		return true
+	case IntrinsicTraceID, IntrinsicSpanID, IntrinsicParentID:
+		return false
 	}
-	return false
+	meta, ok := intrinsicMetadata[a.Intrinsic]
+	if !ok || meta.scope == AttributeScopeEvent || meta.scope == AttributeScopeLink {
+		return false
+	}
+	switch meta.typ {
+	case TypeInt, TypeFloat, TypeDuration, TypeString:
+		return true
+	default:
+		return false
+	}
 }

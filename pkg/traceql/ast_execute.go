@@ -911,7 +911,7 @@ func (o UnaryOperation) execute(span Span) (Static, error) {
 		return NewStaticBool(static.Type != TypeNil), nil
 	}
 	if o.Op == OpNotExists {
-		// The storage layer marks a missing attribute with the string "nil". Evaluating the
+		// TODO - Fix this: the storage layer marks a missing attribute with the string "nil". Evaluating the
 		// attribute of a span that doesn't have it, like in a later stage of a pipeline, returns nil.
 		staticNilString := NewStaticString(missingAttributePlaceholder)
 		return NewStaticBool(static.Type == TypeNil || static.Equals(&staticNilString)), nil
@@ -930,7 +930,7 @@ const missingAttributePlaceholder = "nil"
 func (a Attribute) execute(span Span) (Static, error) {
 	static, ok := span.AttributeFor(a)
 	if ok {
-		// The storage layer returns the string "nil" for the attributes that the span doesn't have,
+		// TODO - Fix this: the storage layer returns the string "nil" for the attributes that the span doesn't have,
 		// for example when they are only fetched. They are missing, so they must be unknown like in
 		// SQL, instead of a string that doesn't match.
 		if static.Type == TypeString && len(static.valBytes) == 3 && string(static.valBytes) == missingAttributePlaceholder {
