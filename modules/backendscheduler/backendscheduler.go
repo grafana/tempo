@@ -40,6 +40,8 @@ var tracer = otel.Tracer("modules/backendscheduler")
 // BackendScheduler manages scheduling and execution of backend jobs
 type BackendScheduler struct {
 	services.Service
+	// basic is Service, kept typed for ServiceContext, which Next uses to notice shutdown.
+	basic *services.BasicService
 
 	mtx sync.Mutex
 
@@ -119,7 +121,8 @@ func New(cfg Config, store storage.Store, overrides overrides.Interface, reader 
 		),
 	}
 
-	s.Service = services.NewBasicService(s.starting, s.running, s.stopping)
+	s.basic = services.NewBasicService(s.starting, s.running, s.stopping)
+	s.Service = s.basic
 	return s, nil
 }
 
@@ -252,6 +255,14 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 	timeoutCtx, cancel := context.WithTimeout(ctx, s.cfg.JobTimeout)
 	defer cancel()
 
+	// Next holds the request open for up to JobTimeout. Release it as soon as the service starts
+	// stopping, so a held poll neither outlives the server's graceful shutdown nor hands a job to a
+	// worker after stopping() has flushed. ServiceContext is nil until the service has started.
+	svcCtx := s.basic.ServiceContext()
+	if svcCtx != nil {
+		defer context.AfterFunc(svcCtx, cancel)()
+	}
+
 	select {
 	case <-s.providersReady:
 	case <-timeoutCtx.Done():
@@ -268,7 +279,8 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 		if err != nil {
 			metricJobsNotFound.WithLabelValues(req.WorkerId).Inc()
 
-			if errors.Is(err, errProvidersClosed) {
+			// Providers close their channels when the service stops; that is not an internal error.
+			if errors.Is(err, errProvidersClosed) && (svcCtx == nil || svcCtx.Err() == nil) {
 				return &tempopb.NextJobResponse{}, status.Error(codes.Internal, ErrNilJob.Error())
 			}
 			return &tempopb.NextJobResponse{}, status.Error(codes.NotFound, ErrNoJobsFound.Error())

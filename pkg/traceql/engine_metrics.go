@@ -1,6 +1,7 @@
 package traceql
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"errors"
@@ -8,7 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -2230,6 +2231,10 @@ func (h *HistogramAggregator) Combine(in []*tempopb.TimeSeries) {
 	}
 }
 
+func compareHistogramBuckets(a, b HistogramBucket) int {
+	return cmp.Compare(a.Max, b.Max)
+}
+
 func (h *HistogramAggregator) Results() SeriesSet {
 	results := make(SeriesSet, len(h.ss)*len(h.qs))
 
@@ -2255,9 +2260,7 @@ func (h *HistogramAggregator) Results() SeriesSet {
 		})
 	}
 
-	sort.Slice(buckets, func(i, j int) bool {
-		return buckets[i].Max < buckets[j].Max
-	})
+	slices.SortFunc(buckets, compareHistogramBuckets)
 
 	quantileValues := make([]float64, len(h.qs))
 	for i, q := range h.qs {
@@ -2269,9 +2272,7 @@ func (h *HistogramAggregator) Results() SeriesSet {
 		for i := range in.hist {
 			if len(in.hist[i].Buckets) > 0 {
 				// Sort interval buckets in place for performance
-				sort.Slice(in.hist[i].Buckets, func(a, b int) bool {
-					return in.hist[i].Buckets[a].Max < in.hist[i].Buckets[b].Max
-				})
+				slices.SortFunc(in.hist[i].Buckets, compareHistogramBuckets)
 			}
 		}
 

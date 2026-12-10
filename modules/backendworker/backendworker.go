@@ -2,6 +2,7 @@ package backendworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math/rand"
@@ -39,6 +40,8 @@ const (
 )
 
 var ringOp = ring.NewOp([]ring.InstanceState{ring.ACTIVE}, nil)
+
+var errJobUnknown = errors.New("scheduler has no record of the job")
 
 type BackendWorker struct {
 	services.Service
@@ -200,7 +203,7 @@ func (w *BackendWorker) running(ctx context.Context) error {
 			case err := <-w.subservicesWatcher.Chan():
 				return fmt.Errorf("worker subservices failed: %w", err)
 			default:
-				if err := w.processJobs(jobCtx); err != nil {
+				if err := w.processJobs(ctx, jobCtx); err != nil {
 					level.Error(log.Logger).Log("msg", "error processing jobs", "err", err, "backoff", b.NextDelay())
 					b.Wait()
 					continue
@@ -215,7 +218,7 @@ func (w *BackendWorker) running(ctx context.Context) error {
 			case <-ctx.Done():
 				return nil
 			default:
-				if err := w.processJobs(jobCtx); err != nil {
+				if err := w.processJobs(ctx, jobCtx); err != nil {
 					level.Error(log.Logger).Log("msg", "error processing jobs", "err", err, "backoff", b.NextDelay())
 					b.Wait()
 					continue
@@ -227,14 +230,18 @@ func (w *BackendWorker) running(ctx context.Context) error {
 	}
 }
 
-func (w *BackendWorker) processJobs(ctx context.Context) error {
+// processJobs asks the scheduler for one job and runs it. The poll for the job uses pollCtx, which
+// ends as soon as the worker is asked to stop, so an idle worker does not sit in a long poll that
+// could hand it a job it has no time to finish. An accepted job runs under jobCtx, which outlives
+// pollCtx by FinishOnShutdownTimeout.
+func (w *BackendWorker) processJobs(pollCtx, jobCtx context.Context) error {
 	var (
 		resp *tempopb.NextJobResponse
 		err  error
 	)
 
 	// Request next job
-	err = w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
+	err = w.callSchedulerWithBackoff(pollCtx, func(ctx context.Context) error {
 		var funcErr error
 		resp, funcErr = w.backendScheduler.Next(ctx, &tempopb.NextJobRequest{
 			WorkerId: w.workerID,
@@ -251,6 +258,12 @@ func (w *BackendWorker) processJobs(ctx context.Context) error {
 
 		return nil
 	}, codes.NotFound)
+	// Stopping ends the poll without an answer, however it ended (a cancelled call, or the backoff
+	// giving up because pollCtx is done); that is not an error worth reporting.
+	if pollCtx.Err() != nil && (resp == nil || resp.JobId == "") {
+		return nil
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed processing jobs: %w", err)
 	}
@@ -261,7 +274,7 @@ func (w *BackendWorker) processJobs(ctx context.Context) error {
 
 	metricWorkerJobsTotal.WithLabelValues().Inc()
 
-	if err := w.processJob(ctx, resp); err != nil {
+	if err := w.processJob(jobCtx, resp); err != nil {
 		return err
 	}
 
@@ -315,25 +328,18 @@ func (w *BackendWorker) processCompactionJob(ctx context.Context, resp *tempopb.
 	}
 
 	// Mark job as complete
-	err = w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
-		_, err = w.backendScheduler.UpdateJob(ctx, &tempopb.UpdateJobStatusRequest{
-			JobId:  resp.JobId,
-			Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
-			Compaction: &tempopb.CompactionDetail{
-				Output: newIDs,
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("failed marking job %q as complete: %w", resp.JobId, err)
-		}
-
-		return nil
+	err = w.updateJob(ctx, &tempopb.UpdateJobStatusRequest{
+		JobId:  resp.JobId,
+		Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+		Compaction: &tempopb.CompactionDetail{
+			Output: newIDs,
+		},
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errJobUnknown) {
 		return w.failJob(ctx, resp.JobId, fmt.Sprintf("error marking job as complete: %v", err))
 	}
 
-	return nil
+	return err
 }
 
 func (w *BackendWorker) processRetentionJob(ctx context.Context, resp *tempopb.NextJobResponse) error {
@@ -349,22 +355,15 @@ func (w *BackendWorker) processRetentionJob(ctx context.Context, resp *tempopb.N
 		w.store.RetainWithConfig(ctx, &w.cfg.Compactor, ownsEverythingSharder{}, w)
 	}
 
-	err := w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
-		_, err := w.backendScheduler.UpdateJob(ctx, &tempopb.UpdateJobStatusRequest{
-			JobId:  resp.JobId,
-			Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
-		})
-		if err != nil {
-			return fmt.Errorf("failed marking job %q as complete: %w", resp.JobId, err)
-		}
-
-		return nil
+	err := w.updateJob(ctx, &tempopb.UpdateJobStatusRequest{
+		JobId:  resp.JobId,
+		Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errJobUnknown) {
 		return w.failJob(ctx, resp.JobId, fmt.Sprintf("error marking job as complete: %v", err))
 	}
 
-	return nil
+	return err
 }
 
 func (w *BackendWorker) processRedactionJob(ctx context.Context, resp *tempopb.NextJobResponse) error {
@@ -429,18 +428,12 @@ func (w *BackendWorker) processRedactionJob(ctx context.Context, resp *tempopb.N
 }
 
 func (w *BackendWorker) completeRedactionJob(ctx context.Context, jobID string, tracesFound int) error {
-	return w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
-		_, err := w.backendScheduler.UpdateJob(ctx, &tempopb.UpdateJobStatusRequest{
-			JobId:  jobID,
-			Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
-			Redaction: &tempopb.RedactionResult{
-				TracesFound: int32(tracesFound),
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("failed marking redaction job %q as complete: %w", jobID, err)
-		}
-		return nil
+	return w.updateJob(ctx, &tempopb.UpdateJobStatusRequest{
+		JobId:  jobID,
+		Status: tempopb.JobStatus_JOB_STATUS_SUCCEEDED,
+		Redaction: &tempopb.RedactionResult{
+			TracesFound: int32(tracesFound),
+		},
 	})
 }
 
@@ -457,23 +450,32 @@ func (w *BackendWorker) stopping(_ error) error {
 func (w *BackendWorker) failJob(ctx context.Context, jobID string, errMsg string) error {
 	level.Error(log.Logger).Log("msg", "job failed", "job_id", jobID, "error", errMsg)
 
-	err := w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
-		_, err := w.backendScheduler.UpdateJob(ctx, &tempopb.UpdateJobStatusRequest{
-			JobId:  jobID,
-			Status: tempopb.JobStatus_JOB_STATUS_FAILED,
-			Error:  errMsg,
-		})
-		if err != nil {
-			return fmt.Errorf("failed marking job %q as failed: %w", jobID, err)
-		}
-
-		return nil
+	err := w.updateJob(ctx, &tempopb.UpdateJobStatusRequest{
+		JobId:  jobID,
+		Status: tempopb.JobStatus_JOB_STATUS_FAILED,
+		Error:  errMsg,
 	})
 	if err != nil {
-		return fmt.Errorf("error marking job %q as failed: %w", jobID, err)
+		return fmt.Errorf("error marking job as failed: %w", err)
 	}
 
 	return fmt.Errorf("%s", errMsg)
+}
+
+func (w *BackendWorker) updateJob(ctx context.Context, req *tempopb.UpdateJobStatusRequest) error {
+	return w.callSchedulerWithBackoff(ctx, func(ctx context.Context) error {
+		_, err := w.backendScheduler.UpdateJob(ctx, req)
+		if err == nil {
+			return nil
+		}
+		// Classify the raw RPC error: gogo status does not unwrap wrapped errors.
+		if status.Code(err) == codes.NotFound {
+			metricWorkerJobsDropped.Inc()
+			return fmt.Errorf("dropping job %q: %w: %w", req.JobId, errJobUnknown, err)
+		}
+
+		return fmt.Errorf("failed updating job %q to %s: %w", req.JobId, req.Status, err)
+	})
 }
 
 func (w *BackendWorker) compact(ctx context.Context, blockMetas []*backend.BlockMeta, tenantID string) ([]*backend.BlockMeta, error) {
@@ -498,7 +500,7 @@ func (w *BackendWorker) Owns(hash string) bool {
 	}
 
 	if len(rs.Instances) != 1 {
-		level.Error(log.Logger).Log("msg", "unexpected number of compactors in the shard (expected 1, got %d)", len(rs.Instances))
+		level.Error(log.Logger).Log("msg", "unexpected number of compactors in the shard", "expected", 1, "got", len(rs.Instances))
 		return false
 	}
 
@@ -548,6 +550,10 @@ func (w *BackendWorker) callSchedulerWithBackoff(ctx context.Context, f func(con
 				if ctx.Err() != nil {
 					// Parent was canceled while executing, return
 					return nil
+				}
+
+				if errors.Is(err, errJobUnknown) {
+					return err
 				}
 
 				if isExpectedSchedulerError(err, expectedErrors) {

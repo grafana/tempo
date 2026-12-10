@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"sort"
 
 	"github.com/grafana/tempo/v3/modules/frontend/shardtracker"
 	"github.com/grafana/tempo/v3/pkg/api"
@@ -251,31 +250,26 @@ func trimSeriesToCompletedWindow(series []*tempopb.TimeSeries, lastCompletedThro
 
 func sortResponse(res *tempopb.QueryRangeResponse) {
 	// Sort all output, series alphabetically, samples by time
-	sort.SliceStable(res.Series, func(i, j int) bool {
-		li := len(res.Series[i].Labels)
-		lj := len(res.Series[j].Labels)
-		if li != lj {
-			return li < lj
+	slices.SortStableFunc(res.Series, func(a, b *tempopb.TimeSeries) int {
+		if c := cmp.Compare(len(a.Labels), len(b.Labels)); c != 0 {
+			return c
 		}
-		for k := range res.Series[i].Labels {
-			ki := res.Series[i].Labels[k].Key
-			kj := res.Series[j].Labels[k].Key
-			if ki != kj {
-				return ki < kj
+		for k := range a.Labels {
+			if c := cmp.Compare(a.Labels[k].Key, b.Labels[k].Key); c != 0 {
+				return c
 			}
-
-			if order := compareAnyValues(res.Series[i].Labels[k].Value, res.Series[j].Labels[k].Value); order != 0 {
-				return order < 0
+			if c := compareAnyValues(a.Labels[k].Value, b.Labels[k].Value); c != 0 {
+				return c
 			}
 		}
-		return false
+		return 0
 	})
 	for _, series := range res.Series {
-		sort.Slice(series.Samples, func(i, j int) bool {
-			return series.Samples[i].TimestampMs < series.Samples[j].TimestampMs
+		slices.SortFunc(series.Samples, func(a, b tempopb.Sample) int {
+			return cmp.Compare(a.TimestampMs, b.TimestampMs)
 		})
-		sort.Slice(series.Exemplars, func(i, j int) bool {
-			return series.Exemplars[i].TimestampMs < series.Exemplars[j].TimestampMs
+		slices.SortFunc(series.Exemplars, func(a, b tempopb.Exemplar) int {
+			return cmp.Compare(a.TimestampMs, b.TimestampMs)
 		})
 	}
 }

@@ -1047,7 +1047,7 @@ backend_scheduler:
             poll_interval: 2s
             rescan_delay: 5m0s
             max_rescan_generations: 5
-    job_timeout: 15s
+    job_timeout: 5m0s
     local_work_path: /var/tempo
 backend_scheduler_client:
     grpc_client_config:

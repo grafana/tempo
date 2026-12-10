@@ -136,6 +136,9 @@ jobs:
           if [ "$BUMP" = true ]; then
             make bump-tempo-image-tag TEMPO_IMAGE_TAG="${IMAGE_TAG}"
             make jsonnet
+            # The tools container runs as root. Restore runner ownership so
+            # create-pull-request can clean and reset the worktree.
+            sudo chown -R "$(id -u):$(id -g)" operations/jsonnet-compiled
           fi
 
       - name: Verify changelog section exists

@@ -864,7 +864,7 @@ func defaultConfig(t testing.TB, tmpDir string) Config {
 	cfg.Ring.KVStore.Mock = mockStore
 	cfg.Ring.ListenPort = 0
 	cfg.Ring.InstanceAddr = "localhost"
-	cfg.Ring.InstanceID = "test-1"
+	cfg.Ring.InstanceID = "test-0" // Owns the fixture's only Kafka partition.
 	cfg.PartitionRing.KVStore.Mock = mockParititionStore
 	return cfg
 }

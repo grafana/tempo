@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: live-store
+note: Prevent the live-store from becoming ready too early when starting from a Kafka lookback.
+issues: []
+user: ruslan-mikhailov

@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/drone/envsubst"
@@ -34,6 +36,8 @@ type perTenantOverrides struct {
 	TenantLimits map[string]*Overrides `yaml:"overrides"`
 
 	ConfigType ConfigType `yaml:"-"` // ConfigType is the type of overrides config we are using: legacy or new
+
+	profiles map[string]*Overrides
 }
 
 func (o *perTenantOverrides) UnmarshalYAML(unmarshal func(interface{}) error) error {
@@ -42,18 +46,75 @@ func (o *perTenantOverrides) UnmarshalYAML(unmarshal func(interface{}) error) er
 	// (e.g. "max_traces_per_user"). If any tenant uses legacy fields the first-pass will error
 	// and we fall through to the legacy path below.
 	// If the error is an extensionError, the config is in the new format but misconfigured.
-	type rawConfig perTenantOverrides
-	err := unmarshal((*rawConfig)(o))
+	var rawConfig struct {
+		Profiles     map[string]*Overrides      `yaml:"profiles"`
+		TenantLimits map[string]runtimeOverride `yaml:"overrides"`
+	}
+	err := unmarshal(&rawConfig)
+	if isProfileKeyError(err) {
+		// Tenant entries handle the profile key themselves, so this one came from a profile definition.
+		return fmt.Errorf("profile definitions can't set %q: profiles can't reference other profiles", profileKey)
+	}
 	if err == nil {
-		o.ConfigType = ConfigTypeNew
+		for name, profile := range rawConfig.Profiles {
+			if name == "" {
+				return fmt.Errorf("profile name must not be empty")
+			}
+			if profile == nil {
+				return fmt.Errorf("profile %q must not be null", name)
+			}
+		}
+		var limits map[string]*Overrides
+		if rawConfig.TenantLimits != nil {
+			limits = make(map[string]*Overrides, len(rawConfig.TenantLimits))
+		}
+		// Collect errors by tenant and report the first tenant in sorted order, so the
+		// error doesn't depend on map iteration order when several tenants are invalid.
+		var tenantErrs map[string]error
+		for tenant, entry := range rawConfig.TenantLimits {
+			if entry.err != nil {
+				tenantErrs = addTenantError(tenantErrs, tenant, entry.err)
+				continue
+			}
+			if entry.profile == "" {
+				limits[tenant] = entry.overrides
+				continue
+			}
+			profile, ok := rawConfig.Profiles[entry.profile]
+			if !ok {
+				tenantErrs = addTenantError(tenantErrs, tenant, fmt.Errorf("references unknown profile %q", entry.profile))
+				continue
+			}
+			// Profiles are immutable and shared by all their tenants. Resolve each
+			// reload independently so readers can keep using the previous snapshot.
+			limits[tenant] = profile
+		}
+		if len(tenantErrs) > 0 {
+			tenant := slices.Min(slices.Collect(maps.Keys(tenantErrs)))
+			return fmt.Errorf("tenant %q %w", tenant, tenantErrs[tenant])
+		}
+		*o = perTenantOverrides{
+			TenantLimits: limits,
+			ConfigType:   ConfigTypeNew,
+			profiles:     rawConfig.Profiles,
+		}
 		return nil
 	}
 	if isExtensionError(err) || !isLegacyExtensionKeyError(err) {
 		return err
 	}
 
-	var legacyConfig perTenantLegacyOverrides
-	if err := unmarshal(&legacyConfig); err != nil {
+	// The legacy format has no profiles. Detect the key during the legacy decode, without
+	// decoding its value, and report it instead of the strict decoder's unknown field error.
+	var legacyConfig struct {
+		perTenantLegacyOverrides `yaml:",inline"`
+		Profiles                 keyPresence `yaml:"profiles"`
+	}
+	err = unmarshal(&legacyConfig)
+	if legacyConfig.Profiles {
+		return fmt.Errorf("profiles aren't supported in the legacy overrides format: convert the overrides to the scoped format to use profiles")
+	}
+	if err != nil {
 		return err
 	}
 
@@ -62,8 +123,95 @@ func (o *perTenantOverrides) UnmarshalYAML(unmarshal func(interface{}) error) er
 	return nil
 }
 
+// keyPresence records that a YAML key is present without decoding its value.
+type keyPresence bool
+
+func (p *keyPresence) UnmarshalYAML(func(any) error) error {
+	*p = true
+	return nil
+}
+
+// runtimeOverride accepts either an inline overrides block or a profile reference of the
+// form {profile: name}. A profile reference can't set any other field yet.
+type runtimeOverride struct {
+	profile   string
+	overrides *Overrides
+	// err is an invalid profile reference. perTenantOverrides reports it with the tenant ID,
+	// which isn't known here.
+	err error
+}
+
+func (l *runtimeOverride) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	// Decode as an inline block first so inline tenants only decode once. The profile key isn't
+	// an overrides field, so it surfaces as an unknown extension key.
+	err := unmarshal(&l.overrides)
+	if err == nil {
+		return nil
+	}
+	if !isProfileKeyError(err) {
+		return err
+	}
+	l.overrides = nil
+
+	// Valid references decode into this struct, so the common case stays a single extra decode.
+	// It fails on other keys or a non-scalar value: the slower path below explains why.
+	var ref struct {
+		Profile string `yaml:"profile"`
+	}
+	if err := unmarshal(&ref); err != nil {
+		l.err = invalidProfileReference(unmarshal, err)
+		return nil
+	}
+	if ref.Profile == "" {
+		l.err = fmt.Errorf("has an empty %q value: profile name must not be empty", profileKey)
+		return nil
+	}
+	l.profile = ref.Profile
+	return nil
+}
+
+// invalidProfileReference describes why a profile reference failed to decode into a name. It
+// decodes the keys in file order, so the error can name the other fields the entry sets.
+func invalidProfileReference(unmarshal func(interface{}) error, refErr error) error {
+	var entry yaml.MapSlice
+	if err := unmarshal(&entry); err != nil {
+		return err
+	}
+	var value any
+	var otherKeys []string
+	for _, item := range entry {
+		key := fmt.Sprint(item.Key)
+		if key == profileKey {
+			value = item.Value
+			continue
+		}
+		otherKeys = append(otherKeys, strconv.Quote(key))
+	}
+	if len(otherKeys) > 0 {
+		return fmt.Errorf("sets %s in addition to %q: a tenant entry with %q can't set other fields, field-level overrides on top of a profile aren't supported",
+			strings.Join(otherKeys, ", "), profileKey, profileKey)
+	}
+	switch value.(type) {
+	case []any:
+		return fmt.Errorf("has an invalid %q value: must be a profile name, not a list", profileKey)
+	case yaml.MapSlice, map[any]any:
+		return fmt.Errorf("has an invalid %q value: must be a profile name, not a map", profileKey)
+	}
+	return fmt.Errorf("has an invalid %q value: %w", profileKey, refErr)
+}
+
+// addTenantError records err for tenant, allocating errs on first use.
+func addTenantError(errs map[string]error, tenant string, err error) map[string]error {
+	if errs == nil {
+		errs = map[string]error{}
+	}
+	errs[tenant] = err
+	return errs
+}
+
 // UnmarshalPerTenantOverrides parses a per-tenant overrides file, handling both legacy
 // and new scoped formats. Returns a map of tenant ID to their overrides.
+// Profile-backed entries share pointers and must be treated as read-only.
 func UnmarshalPerTenantOverrides(data []byte) (map[string]*Overrides, error) {
 	var o perTenantOverrides
 	if err := yaml.UnmarshalStrict(data, &o); err != nil {
@@ -137,29 +285,50 @@ func loadPerTenantOverrides(validator Validator, typ ConfigType, expandEnv bool,
 			)
 		}
 
+		profileLimits := make(map[*Overrides]struct{}, len(overrides.profiles))
+		for name, profile := range overrides.profiles {
+			if err := validateRuntimeOverrides(validator, "profile", name, profile); err != nil {
+				return nil, err
+			}
+			profileLimits[profile] = struct{}{}
+		}
 		for tenant, tenantOverrides := range overrides.TenantLimits {
-			if tenantOverrides == nil {
+			if _, shared := profileLimits[tenantOverrides]; shared {
 				continue
 			}
-			if err := tenantOverrides.Forwarder.validate(); err != nil {
-				return nil, fmt.Errorf("validating overrides for %s failed: %w", tenant, err)
-			}
-		}
-
-		if validator != nil {
-			for tenant, tenantOverrides := range overrides.TenantLimits {
-				warnings, err := validator.Validate(tenantOverrides)
-				if err != nil {
-					return nil, fmt.Errorf("validating overrides for %s failed: %w", tenant, err)
-				}
-				for _, warning := range warnings {
-					level.Warn(log.Logger).Log("msg", "Overrides validation warning", "tenant", tenant, "warning", warning)
-				}
+			if err := validateRuntimeOverrides(validator, "tenant", tenant, tenantOverrides); err != nil {
+				return nil, err
 			}
 		}
 
 		return overrides, nil
 	}
+}
+
+// validateRuntimeOverrides validates the overrides of one tenant or profile. kind is "tenant" or
+// "profile" and is used as the log key for name, so profile names are never logged as tenants.
+func validateRuntimeOverrides(validator Validator, kind, name string, limits *Overrides) error {
+	if limits == nil {
+		return nil
+	}
+	subject := name
+	if kind != "tenant" {
+		subject = kind + " " + name
+	}
+	if err := limits.Forwarder.validate(); err != nil {
+		return fmt.Errorf("validating overrides for %s failed: %w", subject, err)
+	}
+	if validator == nil {
+		return nil
+	}
+	warnings, err := validator.Validate(limits)
+	if err != nil {
+		return fmt.Errorf("validating overrides for %s failed: %w", subject, err)
+	}
+	for _, warning := range warnings {
+		level.Warn(log.Logger).Log("msg", "Overrides validation warning", kind, name, "warning", warning)
+	}
+	return nil
 }
 
 // runtimeConfigOverridesManager periodically fetch a set of per-user overrides, and provides convenience
@@ -507,6 +676,22 @@ func (o *runtimeConfigOverridesManager) SpanPruningEnabled(userID string) *bool 
 	return o.getOverridesForUser(userID).Read.SpanPruningEnabled
 }
 
+// QueryBudgetMode is the mode of the tenant's query budget: "" (disabled), "dry_run" or "enabled".
+func (o *runtimeConfigOverridesManager) QueryBudgetMode(userID string) string {
+	return o.getOverridesForUser(userID).Read.QueryBudget.Mode
+}
+
+// QueryBudgetRate is the number of query budget units per second the tenant's bucket refills with in each
+// query-frontend. 0 means the tenant has no bucket.
+func (o *runtimeConfigOverridesManager) QueryBudgetRate(userID string) uint64 {
+	return o.getOverridesForUser(userID).Read.QueryBudget.Rate
+}
+
+// QueryBudgetBurst is the capacity of the tenant's query budget bucket in each query-frontend.
+func (o *runtimeConfigOverridesManager) QueryBudgetBurst(userID string) uint64 {
+	return o.getOverridesForUser(userID).Read.QueryBudget.Burst
+}
+
 func (o *runtimeConfigOverridesManager) CostAttributionMaxCardinality(userID string) uint64 {
 	return o.getOverridesForUser(userID).CostAttribution.MaxCardinality
 }
@@ -834,6 +1019,11 @@ func (o *runtimeConfigOverridesManager) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Global.MaxBytesPerTrace), MetricMaxBytesPerTrace, tenant)
 		ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Compaction.BlockRetention), MetricBlockRetention, tenant)
 		ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.MetricsGenerator.MaxActiveSeries), MetricMetricsGeneratorMaxActiveSeries, tenant)
+		// only tenants with a query budget mode, so that the experimental feature doesn't add series for every tenant.
+		if limits.Read.QueryBudget.Mode != "" {
+			ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Read.QueryBudget.Rate), MetricQueryBudgetRate, tenant)
+			ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(limits.Read.QueryBudget.Burst), MetricQueryBudgetBurst, tenant)
+		}
 
 		if limits.MetricsGenerator.DisableCollection {
 			ch <- prometheus.MustNewConstMetric(metricOverridesLimitsDesc, prometheus.GaugeValue, float64(1), MetricsGeneratorDryRunEnabled, tenant)

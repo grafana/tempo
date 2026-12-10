@@ -1,9 +1,9 @@
 package traceql
 
 import (
+	"cmp"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -95,8 +95,8 @@ func (c *anyCombiner) Metadata() []*tempopb.TraceSearchMetadata {
 	for _, tr := range c.trs {
 		m = append(m, tr)
 	}
-	sort.Slice(m, func(i, j int) bool {
-		return m[i].StartTimeUnixNano > m[j].StartTimeUnixNano
+	slices.SortFunc(m, func(a, b *tempopb.TraceSearchMetadata) int {
+		return cmp.Compare(b.StartTimeUnixNano, a.StartTimeUnixNano)
 	})
 	return m
 }

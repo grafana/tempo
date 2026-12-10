@@ -4,7 +4,7 @@ menuTitle: Query frontend
 description: How the query frontend shards and distributes queries.
 weight: 500
 topicType: concept
-versionDate: 2026-03-20
+versionDate: 2026-11-13
 ---
 
 # Query frontend
@@ -17,6 +17,9 @@ and distributes those jobs to queriers for execution.
 
 The query frontend handles the full lifecycle of a query.
 It shards a single query into many smaller jobs, each covering a subset of the data (for example, a subset of blocks or a time range).
+The frontend selects the backend blocks for each job from its blocklist, the list of blocks it knows exist in object storage,
+and sends their metadata with the job,
+so queriers don't need to look up blocks themselves.
 Jobs are placed in a per-tenant queue and dispatched to queriers in batches, reducing round-trip overhead.
 As queriers return partial results, the frontend merges and deduplicates them into a final response.
 If a querier fails to process a job, the frontend retries it on another querier.
@@ -98,6 +101,53 @@ This LogQL query lists queries of 7 days or less that `max_duration` rejects, bu
 {namespace="tempo", container="query-frontend"} |= "scanned bytes limit" | logfmt | result="rejected_max_duration" | requested_seconds <= 604800 | estimated_scanned_bytes <= 200000000000
 ```
 
+## Query budget
+
+{{< admonition type="caution" >}}
+The query budget is experimental. Its configuration and behavior may change.
+{{< /admonition >}}
+
+The query budget limits how many bytes a tenant's queries can read over time.
+It's a token bucket per tenant in each query frontend, measured in estimated bytes read.
+It's off by default.
+
+The budget works like this:
+
+- Each job sent to the queriers is charged with its estimated bytes, including retries. Cache hits aren't charged.
+- When a job that read backend blocks completes, its charge is corrected to the bytes it actually read. Live-store jobs keep their estimate.
+- Jobs that fail before a querier takes them, for example, because the queue is full, are refunded.
+- The bucket refills at `rate` bytes per second, up to `burst`.
+- A query is admitted while the tenant's bucket isn't in debt. A query that's already running isn't stopped.
+- Debt is capped at `burst`, so a single large query blocks its tenant for at most `burst / rate` seconds.
+
+A rejected query gets an HTTP 429 response with a `Retry-After` header, between 1 second and 1 hour.
+gRPC clients get a `ResourceExhausted` status with a `RetryInfo` detail.
+A multi-tenant query is rejected if any of its tenants is in debt.
+
+Each query frontend has its own bucket, so the total budget of a tenant grows with the number of query frontends.
+
+Configure the budget per tenant under `read.query_budget` in the overrides.
+`mode` is `""` (disabled), `dry_run`, or `enabled`.
+`burst` must be at least `rate`, otherwise the overrides fail validation.
+With a `rate` of `0`, the bytes are still counted in the metrics, but no query is rejected.
+
+```yaml
+overrides:
+  "<TENANT_ID>":
+    read:
+      query_budget:
+        mode: dry_run
+        rate: 50000000     # 50 MB per second
+        burst: 3000000000  # 3 GB
+```
+
+To calibrate, start with `mode: dry_run`.
+In dry run, Tempo tracks the budget and counts the queries it would reject in `tempo_query_frontend_query_budget_rejected_queries_total` with `mode="dry_run"`, but rejects none.
+The query frontend also logs `query_budget=dry_run_rejected` for those queries, or `query_budget=rejected` for queries it rejects.
+Use `tempo_query_frontend_query_budget_balance` to check how close tenants get to debt, then switch to `mode: enabled`.
+
+Refer to the [configuration reference](https://grafana.com/docs/tempo/<TEMPO_VERSION>/configuration/#overrides) for all options.
+
 ## Querier connections
 
 Queriers connect to the query frontend over streaming gRPC.
@@ -131,6 +181,10 @@ Refer to [Tune search performance](https://grafana.com/docs/tempo/<TEMPO_VERSION
 | `tempo_query_frontend_job_actual_to_estimated_bytes_ratio` | Histogram of the bytes a job inspected divided by the bytes it was estimated to read, per operation and `kind`, for jobs with an estimate greater than zero |
 | `tempo_query_frontend_job_cost_factor` | Share of the bytes of the block range a job covers that it is estimated to read, per operation. Not reported for trace by ID |
 | `tempo_query_frontend_job_cost_bytes_per_block` | Bytes a trace by ID job is estimated to read per block it looks into, always with `op="traces"` |
+| `tempo_query_frontend_query_budget_rejected_queries_total` | Queries rejected because the query budget of a tenant was in debt, per tenant, operation and `mode`. With `mode="dry_run"` the queries were admitted anyway |
+| `tempo_query_frontend_query_budget_charged_total` | Query budget units charged to a tenant, per operation: the estimates of the jobs sent to the queriers and the bytes block jobs read above their estimate |
+| `tempo_query_frontend_query_budget_refunded_total` | Query budget units given back to a tenant, per operation: the bytes block jobs read below their estimate and the estimates of jobs that failed before a querier took them |
+| `tempo_query_frontend_query_budget_balance` | Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back, or only counted as rejected with `mode="dry_run"` |
 
 ## Related resources
 

@@ -51,9 +51,11 @@ Refer to [Use polling to monitor the backend status](polling/) for Tempo.
 
 ## Dashboards
 
-The [Tempo mixin](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin) has ten Grafana dashboards in the `dashboards` folder that you can download and import into your Grafana UI.
+The [Tempo mixin](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin) has Grafana dashboards in the `dashboards` folder that you can download and import into your Grafana UI.
 These dashboards work well when you run Tempo in a Kubernetes (k8s) environment and metrics scraped have the
 `cluster` and `namespace` labels.
+Most dashboards use only Prometheus metrics.
+The [Slow queries dashboard](#tempo-slow-queries-dashboard) also uses query-frontend logs stored in Loki.
 
 ### Tempo Reads dashboard
 
@@ -104,6 +106,15 @@ This dashboard is included in the Tempo repository for two reasons:
 
 The Backend Work dashboard monitors blocklist maintenance, compaction jobs, and backend component resources.
 It tracks blocklist length and poll duration, active and completed compaction jobs, failure and retry rates, and objects written and combined during compaction.
+The **Compactions** row starts with two compactor health tables:
+**Backend-scheduler: time since last successful job** shows one row per job type, compaction and retention,
+and **Backend-worker: time since last successful job** shows one row per backend-worker.
+Each row has a status of **Ok** (less than 2h), **Delayed** (2h or more), **Late** (6h or more), or **Very late** (12h or more).
+**Idle** means the last success is 6h old or more, but no blocks are waiting for compaction, so no work is stuck.
+Retention rows in the backend-scheduler table don't use **Idle**.
+**Unknown** means the row has no status value.
+The **Last success** column shows **Never** when no job has succeeded since the component started.
+The status then counts from the component's start time, so a component that never succeeds still turns **Late**.
 It also includes a **Redaction** row with per-tenant **Traces Redacted / h** and **Dry-run Blast Radius / h** panels for [`tempo-cli redact`](/docs/tempo/<TEMPO_VERSION>/operations/tempo_cli/#redact-traces) jobs.
 The dashboard also shows CPU and memory usage for the backend-scheduler and backend-worker components.
 
@@ -154,6 +165,41 @@ The Livestore dashboard monitors the health and performance of the live-store co
 It's organized into a triage cockpit plus rows for read latency and query impact, ingest lag and throughput, backpressure and readiness, the WAL completion path, live trace and tenant pressure, resource usage, and autoscaling, with most rows broken down by live-store zone.
 
 Use this dashboard to diagnose read latency, ingest lag, and backpressure issues on the live-store path, and to monitor autoscaling behavior for live-store and its supporting Warpstream agents.
+
+### Tempo Slow queries dashboard
+
+> This is available as `tempo-slow-queries.json`.
+
+The Slow queries dashboard helps you find slow queries and understand what made them slow.
+It's built from the per-query log lines that the query-frontend writes,
+so it requires a Loki data source that collects the query-frontend logs.
+The **cluster** and **namespace** variables read the `tempo_build_info` metric from the Prometheus data source, like the other dashboards.
+Select a single namespace, because the dashboard doesn't allow all namespaces at once.
+
+A query counts as slow when it takes longer than the **Min duration** variable (default `5s`)
+and its throughput is below the **Throughput** variable (default `1 GB/s`).
+Trace ID lookups only use **Min duration**.
+You can also filter by **Tenant ID** and **Query type**.
+
+The dashboard has the following rows:
+
+- **Across tenants** shows p99 and p50 query latency, inspected spans, inspected bytes, response size, time span, and jobs per query.
+- **Top 10 tenants**, collapsed by default, shows the same measurements at p99 for the 10 highest tenants.
+- **Slow queries** shows the number of slow queries over time, by query type, above a table of individual queries with their tenant, duration, inspected bytes, throughput, time range, query text, and trace ID.
+  The trace ID identifies the query request in the [self-tracing](self-tracing/) data of Tempo.
+- **Series-limited queries**, collapsed by default, lists slow TraceQL metrics queries that returned a partial response or that returned at least the configured number of series.
+
+The dashboard selects logs with the `cluster` and `namespace` labels and a `container` label that matches the query-frontend.
+You can change these and other settings in the mixin `_config` and regenerate the dashboards:
+
+| Option | Default | Description |
+|---|---|---|
+| `per_component_loki_label` | `container` | Loki stream label that holds the component name. |
+| `tempo_datasource_uid` | `''` | UID of the Tempo data source that holds the traces of Tempo itself. When set, trace IDs in the tables link to the trace in Explore. When empty, the tables have no trace links. |
+| `query_frontend_max_response_series` | `10000` | Queries that return at least this many series appear in the **Series-limited queries** table. Set to `0` to list only partial responses. |
+
+Use this dashboard to identify which tenants and queries put the most load on the read path.
+If you set `log_query_request_headers` in the [query-frontend configuration](/docs/tempo/<TEMPO_VERSION>/configuration/#query-frontend), the per-query log lines also include those request headers.
 
 ## Rules and alerts
 

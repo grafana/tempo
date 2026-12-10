@@ -1511,8 +1511,10 @@ backend_scheduler:
       # Maximum number of rescan attempts before requiring operator resubmission
       [max_rescan_generations: <int> | default = 5]
 
-  # How long to wait for a worker to complete a job before timing out internally
-  [job_timeout: <duration> | default = 15s]
+  # How long the scheduler holds a worker's request for the next job open before answering that
+  # there is none. A job is handed out as soon as one exists, so this only sets how often an idle
+  # worker re-polls.
+  [job_timeout: <duration> | default = 5m]
 
   # Path to store local work cache files
   [local_work_path: <string> | default = "/var/tempo"]
@@ -2509,16 +2511,17 @@ overrides:
       # Per-user ingestion rate limit (bytes) used in ingestion.
       # Honored by both global and local strategies. With global, this value
       # is divided across healthy distributors.
-      # Results in errors like
-      #   RATE_LIMITED: ingestion rate limit (30000000 bytes) exceeded while
-      #   adding 10 bytes
+      # Results in retryable errors (gRPC ResourceExhausted, HTTP 429) like
+      #   RATE_LIMITED: ingestion rate limit (local: 30000000 bytes/s, global: 0 bytes/s,
+      #   burst: 30000000 bytes) exceeded while adding 10 bytes for user <TENANT>
       [rate_limit_bytes: <int> | default = 30000000 (30MB) ]
 
       # Burst size (bytes) used in ingestion.
-      # Results in errors like
-      #   RATE_LIMITED: ingestion rate limit (30000000 bytes) exceeded while
-      #   adding 10 bytes
       # Ignores rate strategy and is always local.
+      # A single batch larger than this value can never be accepted, so the distributor
+      # rejects it with a non-retryable error (gRPC InvalidArgument, HTTP 400) like
+      #   RATE_LIMITED: batch size (40000000 bytes) exceeds ingestion limit (local: 30000000 bytes/s,
+      #   global: 0 bytes/s, burst: 30000000 bytes) while adding 40000000 bytes for user <TENANT>
       [burst_size_bytes: <int> | default = 30000000 (30MB) ]
 
       # Maximum number of active traces per user, per live-store instance.
@@ -2551,6 +2554,7 @@ overrides:
       [artificial_delay: <duration> | default = 0ms]
 
       # When enabled, the distributor includes retry information in rate-limit responses.
+      # Batches larger than burst_size_bytes never include retry information.
       [retry_info_enabled: <bool> | default = true]
 
       # How far into the future a span's start or end time may be, compared to the
@@ -2643,6 +2647,23 @@ overrides:
       # that don't set their own span_pruning param. When not set, the cluster-wide config value
       # is used.
       [span_pruning_enabled: <bool>]
+
+      # EXPERIMENTAL
+      # Per-tenant query budget: limits how many bytes the queries of a tenant may read, per
+      # query-frontend. Queries spend the budget with the bytes they are estimated to read, corrected
+      # with the bytes they actually read. While a tenant has overspent its budget, its queries are
+      # rejected with HTTP 429 and a Retry-After header.
+      query_budget:
+        # "" (disabled), "dry_run" or "enabled". dry_run tracks the budget and counts the queries that
+        # would be rejected, but rejects none.
+        [mode: <string> | default = ""]
+
+        # Bytes per second added to the budget, per query-frontend. 0 means no limit, but with dry_run
+        # or enabled the bytes are still counted.
+        [rate: <int> | default = 0]
+
+        # Maximum budget a tenant can save up, per query-frontend. Must be at least rate.
+        [burst: <int> | default = 0]
 
     # Compaction related overrides
     compaction:
@@ -2973,6 +2994,70 @@ overrides:
 When a tenant matches a per-tenant override entry, Tempo doesn't merge that entry field-by-field with `defaults`. Most fields require you to set every value a tenant needs within its own block (some settings, such as `ingestion.rate_strategy`, always use `defaults`). A few metrics-generator fields fall back to `defaults` when unset, but most, including `processors` and `remote_write_headers`, don't.
 
 For a complete per-tenant `metrics_generator` example, including `remote_write_headers` for per-tenant authentication and environment variable expansion, refer to [Multi-tenancy support](https://grafana.com/docs/tempo/<TEMPO_VERSION>/metrics-from-traces/metrics-generator/multitenancy/).
+
+###### Named runtime override profiles
+
+When many tenants use the same limits,
+define a named profile once in the runtime overrides file
+and assign tenants to it by name.
+Tempo shares the decoded profile between its assigned tenants,
+reducing configuration size and memory use compared with repeated inline blocks.
+
+```yaml
+# /conf/overrides.yaml
+profiles:
+  standard:
+    ingestion:
+      rate_limit_bytes: 1000000
+      burst_size_bytes: 2000000
+    global:
+      max_bytes_per_trace: 5000000
+    compaction:
+      block_retention: 168h
+    metrics_generator:
+      processors: [service-graphs, span-metrics]
+
+overrides:
+  tenant-a:
+    profile: standard
+  tenant-b:
+    profile: standard
+  tenant-c:
+    ingestion:
+      rate_limit_bytes: 500000
+      burst_size_bytes: 1000000
+  "*":
+    profile: standard
+```
+
+A tenant entry can be either a profile reference, written as `profile: <name>`, or an inline override block.
+The wildcard entry can also reference a profile.
+Profile names and tenant IDs are separate,
+so they can use the same name.
+Profiles use the scoped override format shown above.
+They aren't supported in the legacy flat overrides format,
+and Tempo rejects `profile` in `defaults` and inside profile definitions,
+so a profile can't reference another profile.
+
+A tenant entry that sets `profile` can't set any other field.
+Tempo rejects the file instead of applying field-level overrides on top of the profile.
+To customize a single tenant, define another profile or use an inline block.
+
+Profiles have the same field semantics as inline overrides:
+Tempo doesn't merge them field-by-field with `overrides.defaults` or the wildcard entry.
+Existing fallback behavior for individual settings still applies.
+Set all the values required for the tier in its profile.
+An inline tenant block replaces the entire profile selected by the wildcard,
+so it must also include every value that tenant needs.
+
+Changing a profile updates all assigned tenants on the next successful runtime reload.
+An unknown profile reference or invalid profile rejects the reload,
+and Tempo continues to use the last valid configuration.
+At startup there is no previous configuration to keep,
+so the same errors fail the overrides module and Tempo doesn't start.
+The runtime configuration status endpoint and tenant status page
+show each tenant's resolved override values.
+These status responses expand shared profiles into individual tenant blocks.
 
 ##### User-configurable overrides
 

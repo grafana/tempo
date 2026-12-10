@@ -74,7 +74,7 @@ jobs:
 
       - name: Get Socket API token from Vault
         id: vault-secrets
-        uses: grafana/shared-workflows/actions/get-vault-secrets@2f1ddaf3ce1aa677356243d0dd584be33cfa35e3 # get-vault-secrets/v2.1
+        uses: grafana/shared-workflows/actions/get-vault-secrets@9db747257befb42b5a69e806d2eb3f722110e0e0 # get-vault-secrets/v2.2
         with:
           common_secrets: |
             SOCKET_API_TOKEN=socket:SOCKET_API_KEY
