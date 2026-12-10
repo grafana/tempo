@@ -1,5 +1,24 @@
 <!-- next version -->
 
+# v3.1.2
+
+## 🔒 Security 🔒
+
+- `deps`: Update `github.com/andybalholm/brotli` to v1.2.7, fixing excessive memory allocation when decompressing crafted streams (CVE-2026-111497). ([#8186](https://github.com/grafana/tempo/issues/8186)) (@electron0zero)
+- `deps`: Build Tempo with Go 1.27.4 to pick up upstream security and bug fixes. ([#8452](https://github.com/grafana/tempo/issues/8452)) (@carles-grafana)
+- `deps`: Update `github.com/go-jose/go-jose/v4` to v4.1.6 to pick up upstream security fixes (CVE-2026-116585, CVE-2026-116586, CVE-2026-116587). ([#8197](https://github.com/grafana/tempo/issues/8197)) (@renovate)
+- `deps`: Update `github.com/klauspost/compress` to v1.20.2, fixing a panic when decoding crafted two-block frames (CVE-2026-116591). ([#8327](https://github.com/grafana/tempo/issues/8327)) (@renovate)
+- `deps`: Update `go.opentelemetry.io/otel/sdk/log` to v1.47.0, fixing an `AttributeValueLengthLimit` bypass (CVE-2026-128085). ([#8432](https://github.com/grafana/tempo/issues/8432)) (@renovate)
+- `deps`: Update `golang.org/x/crypto` to v0.59.0 to pick up upstream security fixes (GO-2026-5932). ([#8403](https://github.com/grafana/tempo/issues/8403)) (@renovate)
+- `deps`: Update `golang.org/x/net` to v0.62.0 to pick up upstream security fixes (CVE-2026-78661, CVE-2026-97045). ([#8201](https://github.com/grafana/tempo/issues/8201)) (@renovate)
+- `overrides`: Prevent race condition when status endpoints are read during user-configurable overrides reloads. ([#8598](https://github.com/grafana/tempo/issues/8598)) (@ruslan-mikhailov)
+
+## 🔧 Changes 🔧
+
+- `operations`: The Tempo Operator moved to the `grafana-community` GitHub org and is community maintained. The Tempo docs now link to `grafana-community/tempo-operator`. ([#8542](https://github.com/grafana/tempo/issues/8542)) (@electron0zero)
+  For details, refer to the [move announcement](https://github.com/grafana-community/tempo-operator/issues/1721).
+  
+
 # v3.1.1
 
 ## 🔒 Security 🔒
