@@ -4,7 +4,7 @@ menuTitle: Metrics-generator
 description: How the metrics-generator derives metrics from trace data.
 weight: 800
 topicType: concept
-versionDate: 2026-03-20
+versionDate: 2026-12-01
 ---
 
 # Metrics-generator
@@ -97,6 +97,21 @@ The generator writes metrics to one or more remote-write endpoints. Monitor writ
 prometheus_remote_storage_samples_failed_total
 prometheus_remote_storage_samples_dropped_total
 ```
+
+### Stale series
+
+A series becomes stale when the generator hasn't updated it for longer than the registry's `stale_duration`, which defaults to 15 minutes.
+The generator checks for stale series every 5 minutes,
+so it removes a series between `stale_duration` and `stale_duration` plus 5 minutes after the series' last update.
+
+When the generator removes a stale series, it writes a [stale marker](https://prometheus.io/docs/prometheus/latest/querying/basics/#staleness) for that series to remote write.
+Prometheus, Grafana Mimir, and other backends that support Prometheus staleness then stop returning the series in queries,
+instead of returning its last value for up to 5 more minutes by default.
+For classic histograms, which produce `_count`, `_sum`, and `_bucket` series, the generator writes a stale marker for each of those series.
+For [native histograms](/docs/tempo/<TEMPO_VERSION>/metrics-from-traces/metrics-generator/#native-histograms), the generator writes a single stale marker for the native histogram series.
+
+The generator doesn't write stale markers for a tenant with the `disable_collection` override set, because it doesn't remote-write metrics for that tenant.
+If writing stale markers fails, the generator logs `some stale markers failed to be added` or `committing stale markers failed`.
 
 ## Related resources
 

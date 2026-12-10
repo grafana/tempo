@@ -82,7 +82,7 @@ replicas in each deployment.
 
 > This is available as `tempo-resources.json`.
 
-The Resources dashboard provides information on **CPU**, **Memory (working set)**, and **Memory (Go heap in use)**.
+The Resources dashboard shows **CPU**, **Memory (working set)**, and **Memory (Go heap in use)** panels for each Tempo component.
 This dashboard is useful for resource provisioning for the different Tempo components.
 
 Use this dashboard to see if any components are running close to their assigned limits.
