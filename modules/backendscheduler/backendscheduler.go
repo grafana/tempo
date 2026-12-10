@@ -314,6 +314,17 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 					s.work.UnregisterJob(j)
 					drop = true
 				}
+			case tempopb.JobType_JOB_TYPE_COMPACTION:
+				// A redaction batch may have been submitted after this job was emitted. Drop a job
+				// that would compact blocks the batch is redacting, and release its registration so
+				// the provider can emit a fresh job once the batch completes.
+				if s.compactionHeldByBatch(j) {
+					level.Debug(log.Logger).Log("msg", "dropping compaction job: input held by redaction batch",
+						"job_id", j.ID, "tenant", j.Tenant())
+					metricJobsDropped.WithLabelValues(j.Tenant(), j.GetType().String()).Inc()
+					s.work.UnregisterJob(j)
+					drop = true
+				}
 			case tempopb.JobType_JOB_TYPE_REDACTION:
 				// Resolve trace IDs from the batch manifest.
 				// Drop if the batch no longer exists (cancelled or already cleaned up).
@@ -370,6 +381,40 @@ func (s *BackendScheduler) Next(ctx context.Context, req *tempopb.NextJobRequest
 
 		return resp, nil
 	}
+}
+
+// compactionHeldByBatch reports whether the tenant's pending redaction batch holds back a compaction
+// job: an input is gated, or is no longer in the blocklist so cannot be placed. A job the batch
+// recorded as skipped at submission is never held back: its blocks have no redaction job, and the
+// rescan covers its output once it finishes.
+func (s *BackendScheduler) compactionHeldByBatch(j *work.Job) bool {
+	tenant := j.Tenant()
+	gate := s.work.BlockGate(tenant)
+	if gate == nil || s.work.BatchSkipsJob(tenant, j.ID) {
+		return false
+	}
+
+	// One pass over the blocklist against the job's few inputs. An unparsable input cannot be
+	// placed, so it fails closed like a missing one.
+	want := make(map[backend.UUID]struct{}, len(j.GetCompactionInput()))
+	for _, id := range j.GetCompactionInput() {
+		u, err := backend.ParseUUID(id)
+		if err != nil {
+			return true
+		}
+		want[u] = struct{}{}
+	}
+	for _, m := range s.store.BlockMetas(tenant) {
+		if _, ok := want[m.BlockID]; !ok {
+			continue
+		}
+		if gate(m) {
+			return true
+		}
+		delete(want, m.BlockID)
+	}
+	// Anything left is missing from the blocklist: fail closed.
+	return len(want) > 0
 }
 
 // maxStackProviders is how many providers' select cases fit in nextProviderJob's stack buffer.
@@ -563,8 +608,8 @@ func (s *BackendScheduler) SubmitRedaction(ctx context.Context, req *tempopb.Sub
 	var outOfWindowBlocks, indeterminateBlocks int
 	for _, meta := range metas {
 		// Skip blocks whose data range falls outside the requested window (no job created). Keyed
-		// on the block's real StartTime/EndTime — see blockOverlapsWindow on why not CompactedTime.
-		overlaps, indeterminate := blockOverlapsWindow(meta, req.StartTimeUnixNano, req.EndTimeUnixNano)
+		// on the block's real StartTime/EndTime — see RedactionWindow.OverlapsBlock on why not CompactedTime.
+		overlaps, indeterminate := tempodb.RedactionWindow{StartNano: req.StartTimeUnixNano, EndNano: req.EndTimeUnixNano}.OverlapsBlock(meta)
 		if !overlaps {
 			outOfWindowBlocks++
 			continue
@@ -732,9 +777,9 @@ func (s *BackendScheduler) cleanupOrphanedBatches(ctx context.Context) {
 
 // quiescenceSweeps is how many maintenance sweeps' worth of time a completed redaction batch is
 // held before removal. Entry records a deadline of now + quiescenceSweeps × MaintenanceInterval;
-// the batch is removed on the first tick at or after it. Holding the batch keeps the tenant's
-// compaction disabled (TenantPending stays true) long enough for the rescan to catch any block a
-// compaction produced just as the last redaction job finished, closing the cleanup-window race.
+// the batch is removed on the first tick at or after it. Holding the batch keeps compaction of its
+// window paused (the whole tenant's if it has no window) long enough for the rescan to catch any
+// block a compaction produced just as the last redaction job finished, closing the cleanup-window race.
 // A deadline (vs a decrementing counter) is static — stable across pod restarts / work reloads —
 // and lets the batch stay unwritten between entry and removal.
 const quiescenceSweeps = 2
@@ -777,7 +822,7 @@ func (s *BackendScheduler) cleanupBatchIfDone(ctx context.Context, tenantID stri
 }
 
 // enterQuiescence records the quiesce-until deadline (now + quiescenceSweeps × MaintenanceInterval)
-// once, leaving compaction disabled until then. It mutates in-memory state only; the caller flushes.
+// once, leaving the batch's compaction hold in place until then. It mutates in-memory state only; the caller flushes.
 func (s *BackendScheduler) enterQuiescence(tenantID string) {
 	until := time.Now().Add(quiescenceSweeps * s.cfg.MaintenanceInterval)
 	s.work.SetBatchQuiesceUntil(tenantID, until.UnixNano())
@@ -919,7 +964,7 @@ func (s *BackendScheduler) performRescan(ctx context.Context, batch *tempopb.Red
 			// property: an output merging an in-window input still overlaps, and the per-block scan bound
 			// is what actually limits deletion. An unknown block is treated as in scope.
 			if m, known := metaByID[blockID]; known {
-				if overlaps, _ := blockOverlapsWindow(m, rescanWindow.StartNano, rescanWindow.EndNano); !overlaps {
+				if overlaps, _ := rescanWindow.OverlapsBlock(m); !overlaps {
 					level.Debug(log.Logger).Log("msg", "redaction rescan: output block outside the window; not enqueued",
 						"tenant", tenantID, "batch_id", batchID, "block_id", blockID)
 					continue

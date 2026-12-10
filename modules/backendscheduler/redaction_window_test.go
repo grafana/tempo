@@ -22,83 +22,6 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 )
 
-func TestBlockOverlapsWindow(t *testing.T) {
-	ts := func(s string) int64 {
-		tm, err := time.Parse(time.RFC3339, s)
-		require.NoError(t, err)
-		return tm.UnixNano()
-	}
-	day := func(d int) time.Time { return time.Date(2026, 1, d, 0, 0, 0, 0, time.UTC) }
-	// Most cases use a block holding data spanning Jan 10-20.
-	blk := &backend.BlockMeta{StartTime: day(10), EndTime: day(20)}
-
-	cases := []struct {
-		name              string
-		meta              *backend.BlockMeta
-		start, end        int64
-		wantOverlap       bool
-		wantIndeterminate bool
-	}{
-		{name: "unbounded 0/0 matches everything", meta: blk, wantOverlap: true},
-		{name: "window entirely before block", meta: blk, start: ts("2026-01-01T00:00:00Z"), end: ts("2026-01-05T00:00:00Z")},
-		{name: "window entirely after block", meta: blk, start: ts("2026-01-25T00:00:00Z"), end: ts("2026-01-30T00:00:00Z")},
-		{name: "window overlaps block start", meta: blk, start: ts("2026-01-05T00:00:00Z"), end: ts("2026-01-15T00:00:00Z"), wantOverlap: true},
-		{name: "window inside block", meta: blk, start: ts("2026-01-12T00:00:00Z"), end: ts("2026-01-14T00:00:00Z"), wantOverlap: true},
-		{name: "unbounded start, ends inside block", meta: blk, end: ts("2026-01-15T00:00:00Z"), wantOverlap: true},
-		{name: "unbounded start, ends before block", meta: blk, end: ts("2026-01-05T00:00:00Z")},
-		{name: "starts inside block, unbounded end", meta: blk, start: ts("2026-01-15T00:00:00Z"), wantOverlap: true},
-		{name: "starts after block, unbounded end", meta: blk, start: ts("2026-01-25T00:00:00Z")},
-
-		// Block metadata is second-granularity: ObjectAdded builds the times from uint32 epoch
-		// SECONDS, so the recorded EndTime is the truncated second of the block's latest data and
-		// real spans can extend into the following second. A window opening inside that second
-		// must still select the block, or those traces are silently skipped.
-		{
-			name:        "window opens inside the block's final truncated second",
-			meta:        &backend.BlockMeta{StartTime: day(10), EndTime: time.Date(2026, 1, 20, 0, 0, 5, 0, time.UTC)},
-			start:       ts("2026-01-20T00:00:05.400Z"),
-			end:         ts("2026-01-21T00:00:00Z"),
-			wantOverlap: true,
-		},
-
-		// A block whose recorded range is unusable cannot be judged. Include it and say so: the
-		// per-block scan bound decides what is actually deleted, so an extra block costs I/O, while
-		// excluding one silently leaves data the operator asked to delete. Reachable in practice —
-		// ObjectAdded skips zero timestamps, so a block completed from a replayed WAL carries none.
-		{name: "zero start time is indeterminate", meta: &backend.BlockMeta{EndTime: day(20)}, start: ts("2026-01-12T00:00:00Z"), end: ts("2026-01-14T00:00:00Z"), wantOverlap: true, wantIndeterminate: true},
-		{name: "zero end time is indeterminate", meta: &backend.BlockMeta{StartTime: day(10)}, start: ts("2026-01-12T00:00:00Z"), end: ts("2026-01-14T00:00:00Z"), wantOverlap: true, wantIndeterminate: true},
-		{name: "both zero is indeterminate", meta: &backend.BlockMeta{}, start: ts("2026-01-12T00:00:00Z"), end: ts("2026-01-14T00:00:00Z"), wantOverlap: true, wantIndeterminate: true},
-		{name: "both zero with no window is not indeterminate", meta: &backend.BlockMeta{}, wantOverlap: true},
-
-		// An inverted recorded range describes no interval, so it is unusable for the same reason a zero
-		// one is. Falling through to the padded comparisons can EXCLUDE such a block (its padded start
-		// lands after the window end), which silently leaves behind data the operator asked to delete.
-		{
-			name:              "inverted recorded range is indeterminate, not excluded",
-			meta:              &backend.BlockMeta{StartTime: day(20), EndTime: day(10)},
-			start:             ts("2026-01-12T00:00:00Z"),
-			end:               ts("2026-01-14T00:00:00Z"),
-			wantOverlap:       true,
-			wantIndeterminate: true,
-		},
-		{
-			name:              "inverted range far from the window is still included",
-			meta:              &backend.BlockMeta{StartTime: day(28), EndTime: day(2)},
-			start:             ts("2026-01-12T00:00:00Z"),
-			end:               ts("2026-01-14T00:00:00Z"),
-			wantOverlap:       true,
-			wantIndeterminate: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			overlaps, indeterminate := blockOverlapsWindow(tc.meta, tc.start, tc.end)
-			require.Equal(t, tc.wantOverlap, overlaps)
-			require.Equal(t, tc.wantIndeterminate, indeterminate, "an unusable block range must be reported, not silently assumed")
-		})
-	}
-}
-
 // TestSubmitRedactionWindowValidation covers every window a caller can submit.
 //
 // The rejections are not stylistic. A one-sided window is refused because the storage layer only
@@ -191,7 +114,7 @@ func writeTenantBlocksWithRanges(ctx context.Context, t *testing.T, w backend.Wr
 // TestSubmitRedactionOnlySelectsBlocksInWindow verifies a windowed submission creates jobs only for
 // blocks whose data range overlaps the window.
 //
-// This asserts the filter is wired into SubmitRedaction, not just that blockOverlapsWindow computes
+// This asserts the filter is wired into SubmitRedaction, not just that RedactionWindow.OverlapsBlock computes
 // the right answer: with the filter removed, every block gets a job and a request to redact one day
 // silently becomes a whole-tenant redaction. On a path that rewrites blocks with no recovery, that is
 // the unrecoverable direction to be wrong in, and it is the entire purpose of the feature.
@@ -616,4 +539,151 @@ func TestSubmitRedactionDryRunArmsNoRescan(t *testing.T) {
 			require.Empty(t, batch.SkippedCompactionJobIds)
 		})
 	}
+}
+
+// gateFixture is a scheduler over a tenant with two blocks outside and two inside the window
+// [day(3), day(6)], with the providers not started so the test feeds jobs to Next by hand.
+type gateFixture struct {
+	s          *BackendScheduler
+	ctx        context.Context
+	tenant     string
+	out, in    []backend.UUID
+	start, end int64
+}
+
+func newGateFixture(t *testing.T) *gateFixture {
+	t.Helper()
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	// Next waits up to JobTimeout for another job after a drop; keep it short.
+	cfg.JobTimeout = 100 * time.Millisecond
+	tmpDir := t.TempDir()
+	cfg.LocalWorkPath = tmpDir
+
+	ctx, cancel := context.WithCancel(context.Background())
+	store, rr, ww := newStore(ctx, t, tmpDir)
+	t.Cleanup(func() {
+		cancel()
+		store.Shutdown()
+	})
+
+	f := &gateFixture{ctx: ctx, tenant: "t-gate"}
+	base := time.Now().Add(-10 * 24 * time.Hour)
+	day := func(n int) time.Time { return base.Add(time.Duration(n) * 24 * time.Hour) }
+	ids := writeTenantBlocksWithRanges(ctx, t, backend.NewWriter(ww), f.tenant, [][2]time.Time{
+		{day(0), day(1)}, {day(1), day(2)}, // outside the window
+		{day(4), day(5)}, {day(4), day(5)}, // inside the window
+	})
+	f.out, f.in = ids[:2], ids[2:]
+	f.start, f.end = day(3).UnixNano(), day(6).UnixNano()
+	require.Eventually(t, func() bool { return len(store.BlockMetas(f.tenant)) == 4 }, 5*time.Second, 50*time.Millisecond)
+
+	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+	f.s, err = New(cfg, store, limits, rr, ww)
+	require.NoError(t, err)
+	return f
+}
+
+func (f *gateFixture) submit(t *testing.T) {
+	t.Helper()
+	_, err := f.s.SubmitRedaction(user.InjectOrgID(f.ctx, f.tenant), &tempopb.SubmitRedactionRequest{
+		Selector:          &tempopb.SubmitRedactionRequest_Query{Query: &tempopb.TraceQLSelector{Query: `{resource.namespace = "checkout"}`}},
+		StartTimeUnixNano: f.start,
+		EndTimeUnixNano:   f.end,
+	})
+	require.NoError(t, err)
+}
+
+// compactionJob registers a compaction job over the blocks and queues it for Next, as the provider would.
+func (f *gateFixture) compactionJob(blocks ...backend.UUID) *work.Job {
+	var input []string
+	for _, b := range blocks {
+		input = append(input, b.String())
+	}
+	j := &work.Job{
+		ID:        uuid.New().String(),
+		Type:      tempopb.JobType_JOB_TYPE_COMPACTION,
+		JobDetail: tempopb.JobDetail{Tenant: f.tenant, Compaction: &tempopb.CompactionDetail{Input: input}},
+	}
+	f.s.work.RegisterJob(j)
+	jobs := make(chan *work.Job, 1)
+	f.s.publishJobChans([]<-chan *work.Job{jobs})
+	jobs <- j
+	return j
+}
+
+func (f *gateFixture) next(t *testing.T) (*tempopb.NextJobResponse, error) {
+	t.Helper()
+	return f.s.Next(f.ctx, &tempopb.NextJobRequest{WorkerId: "test-worker"})
+}
+
+// A compaction job queued before the batch, over an in-window block, is recorded as skipped at
+// submission: its blocks have no redaction job, so it must still run and let the rescan cover its output.
+func TestNextRunsCompactionJobTheBatchSkipped(t *testing.T) {
+	f := newGateFixture(t)
+	j := f.compactionJob(f.in[0], f.out[0])
+	f.submit(t)
+	require.True(t, f.s.work.BatchSkipsJob(f.tenant, j.ID), "precondition: submission skipped the registered job")
+
+	resp, err := f.next(t)
+	require.NoError(t, err)
+	require.Equal(t, j.ID, resp.JobId)
+}
+
+// A compaction job over an in-window block that the batch did not skip (it reached the scheduler after
+// submission) would consume blocks that have redaction jobs, so Next drops it.
+func TestNextDropsCompactionJobTouchingBatchWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	j := f.compactionJob(f.out[0], f.in[0])
+
+	resp, err := f.next(t)
+	require.Error(t, err)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.Empty(t, resp.JobId)
+	require.Nil(t, f.s.work.GetJob(j.ID), "the dropped job must not be promoted to active")
+	require.False(t, f.s.work.HasJobsForTenant(f.tenant, tempopb.JobType_JOB_TYPE_COMPACTION),
+		"the dropped job must not keep its blocks registered")
+}
+
+func TestNextDropsCompactionJobWithInputMissingFromBlocklist(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	j := f.compactionJob(f.out[0], backend.NewUUID())
+
+	_, err := f.next(t)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.Nil(t, f.s.work.GetJob(j.ID), "an input the scheduler cannot place must not be compacted during a batch")
+}
+
+func TestNextRunsCompactionJobOutsideBatchWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	j := f.compactionJob(f.out[0], f.out[1])
+
+	resp, err := f.next(t)
+	require.NoError(t, err)
+	require.Equal(t, j.ID, resp.JobId)
+}
+
+// The gate is built from the window frozen at submission, and a batch in quiescence still gates.
+func TestBlockGateFromSubmittedWindowThroughQuiescence(t *testing.T) {
+	f := newGateFixture(t)
+	f.submit(t)
+	metas := f.s.store.BlockMetas(f.tenant)
+	held := func() (n int) {
+		gate := f.s.work.BlockGate(f.tenant)
+		require.NotNil(t, gate)
+		for _, m := range metas {
+			if gate(m) {
+				n++
+			}
+		}
+		return n
+	}
+	require.Equal(t, len(f.in), held(), "only the in-window blocks are held back")
+
+	f.s.enterQuiescence(f.tenant)
+	require.Equal(t, len(f.in), held(), "a quiescing batch still gates the same blocks")
 }
