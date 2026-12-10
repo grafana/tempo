@@ -100,6 +100,8 @@ type SearchConfig struct {
 	ReadBufferSizeBytes int `yaml:"read_buffer_size_bytes"`
 	// TraceByIDReadBufferSizeBytes overrides read_buffer_size_bytes for trace-by-ID lookups.
 	TraceByIDReadBufferSizeBytes int `yaml:"trace_by_id_read_buffer_size_bytes"`
+	// DisableOptimisticRead stops vParquet5 from reading the last read_buffer_size_bytes of a block to open it.
+	DisableOptimisticRead bool `yaml:"disable_optimistic_read"`
 	// todo: consolidate caching config in one spot
 	CacheControl CacheControlConfig `yaml:"cache_control"`
 }
@@ -118,6 +120,7 @@ func (c SearchConfig) ApplyToOptions(o *common.SearchOptions) {
 	o.ReadBufferCount = c.ReadBufferCount
 	o.ReadBufferSize = c.ReadBufferSizeBytes
 	o.TraceByIDReadBufferSize = c.TraceByIDReadBufferSizeBytes
+	o.DisableOptimisticRead = c.DisableOptimisticRead
 
 	if o.ChunkSizeBytes == 0 {
 		o.ChunkSizeBytes = DefaultSearchChunkSizeBytes

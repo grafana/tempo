@@ -46,6 +46,10 @@ type SearchOptions struct {
 
 	// TraceByIDReadBufferSize overrides ReadBufferSize for trace-by-ID lookups. <= 0 keeps ReadBufferSize.
 	TraceByIDReadBufferSize int
+
+	// DisableOptimisticRead stops vParquet5 from reading the last ReadBufferSize bytes of a block when opening it.
+	// The footer is then read on its own, sized from the block meta when it records the footer size.
+	DisableOptimisticRead bool
 }
 
 // DefaultSearchOptions is used in a lot of places such as local ingester searches. It is important

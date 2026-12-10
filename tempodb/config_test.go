@@ -38,8 +38,10 @@ func TestApplyToOptions(t *testing.T) {
 	cfg.ReadBufferCount = 6
 	cfg.ReadBufferSizeBytes = 7
 	cfg.TraceByIDReadBufferSizeBytes = 8
+	cfg.DisableOptimisticRead = true
 	cfg.ApplyToOptions(&opts)
 	require.Equal(t, opts.TraceByIDReadBufferSize, 8)
+	require.True(t, opts.DisableOptimisticRead)
 	require.Equal(t, cfg.ChunkSizeBytes, uint32(4))
 	require.Equal(t, cfg.PrefetchTraceCount, 5)
 	require.Equal(t, cfg.ReadBufferCount, 6)

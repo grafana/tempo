@@ -2438,6 +2438,12 @@ multi:
 # buffer per column read, so memory per lookup scales with this value.
 [trace_by_id_read_buffer_size_bytes: <int> | default = 524288]
 
+# When opening a vParquet5 block, read the last read_buffer_size_bytes of the block in one request, hoping it holds the
+# footer. Set to true to read only the footer instead, which is sized from the block meta when it records the footer
+# size. Reading the whole buffer moves and caches up to read_buffer_size_bytes per block open, so disabling it
+# reduces the bytes read from the cache and the backend when footers are much smaller than the buffer.
+[disable_optimistic_read: <bool> | default = false]
+
 # Granular cache control settings for parquet metadata objects
 # Deprecated. See [Cache](#cache) section.
 cache_control:
