@@ -1296,16 +1296,16 @@ query_frontend:
         [max_queries_per_tenant: <int> | default = 100]
         [max_query_text_bytes: <int> | default = 4096]
 
-    # Estimates how many bytes each querier job reads when the job is created. The estimates are only reported
-    # in metrics, they don't limit or change how queries run.
+    # Estimates how many bytes each querier job reads when the job is created. The estimates are reported in
+    # metrics, and the per-tenant query_budget override charges them to the budget of the tenant.
     job_cost:
         # Calibrate the estimates for jobs that read blocks with the bytes the jobs actually read.
         calibration:
             # If disabled, the estimates use predefined constant values.
             [enabled: <bool> | default = true]
 
-            # Limits of the share of the bytes of a block that search, metadata and metrics jobs are estimated
-            # to read. Must satisfy 0 < min_factor <= max_factor <= 1. Raise max_factor for small blocks.
+            # Limits of the factors of search, metadata and metrics jobs: the bytes a job is estimated to read
+            # per byte of the block range it covers. Must satisfy 0 < min_factor <= max_factor <= 100.
             [min_factor: <float> | default = 0.001]
             [max_factor: <float> | default = 10]
 
