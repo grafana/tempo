@@ -60,9 +60,49 @@ func (k Kind) String() string {
 	}
 }
 
+// Source tells which factor the estimate of a KindBlock job was made with.
+type Source uint8
+
+const (
+	// SourceNone is the zero value, used for jobs that are not KindBlock.
+	SourceNone Source = iota
+	// SourceInitial is the initial factor, before calibration or with calibration disabled.
+	SourceInitial
+	// SourceShared is the factor calibrated with the jobs of all tenants.
+	SourceShared
+	// SourceSharedBounded is the factor calibrated with the jobs of all tenants, limited by its bounds.
+	SourceSharedBounded
+	// SourceTenant is the factor calibrated with the jobs of the tenant of the job.
+	SourceTenant
+	// SourceTenantBounded is the factor calibrated with the jobs of the tenant of the job, limited to a range
+	// around the shared factor or by its bounds.
+	SourceTenantBounded
+)
+
+// String returns the label of the source used on query-frontend metrics.
+func (s Source) String() string {
+	switch s {
+	case SourceInitial:
+		return "initial"
+	case SourceShared:
+		return "shared"
+	case SourceSharedBounded:
+		return "shared_bounded"
+	case SourceTenant:
+		return "tenant"
+	case SourceTenantBounded:
+		return "tenant_bounded"
+	default:
+		return "none"
+	}
+}
+
 // Cost is the estimated bytes a job reads.
 type Cost struct {
 	Kind Kind
+
+	// Source is the factor the estimate of a KindBlock job was made with.
+	Source Source
 
 	// Base is what the estimate of a KindBlock job is derived from: the bytes of the block the job covers,
 	// or for trace-by-ID the number of blocks it looks into. It is 0 for other kinds.

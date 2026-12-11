@@ -104,6 +104,8 @@ func metricsSLOPostHook(cfg SLOConfig) handlerPostHook {
 
 func sloHook(allByTenantCounter, withinSLOByTenantCounter *prometheus.CounterVec, throughputVec *prometheus.CounterVec, cfg SLOConfig) handlerPostHook {
 	return func(resp *http.Response, tenant string, bytesProcessed uint64, latency time.Duration, err error) {
+		frontendTenantSeries.seen(tenant)
+
 		// most errors are SLO violations but we have few exceptions.
 		if err != nil {
 			// However, gRPC resource exhausted error (429), invalid argument (400), not found (404) and

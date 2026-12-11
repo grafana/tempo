@@ -1,0 +1,11 @@
+change_type: enhancement
+
+component: query-frontend
+
+note: Calibrate job cost estimates per tenant, raise the initial factors and the default `max_factor` to 10, add per-tenant `tempo_query_frontend_job_cost_estimated_bytes_total` and `tempo_query_frontend_job_cost_inspected_bytes_total` for block jobs, and add the label `factor` to `tempo_query_frontend_job_cost_inspected_to_estimated_ratio`
+
+issues: []
+
+subtext: Estimates follow the bytes each tenant's queries actually read, using the shared factor until a tenant ran enough queries.
+
+user: stoewer
