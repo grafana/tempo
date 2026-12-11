@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: query-frontend
+note: Return 400 instead of 500 for trace-by-ID requests with an invalid trace ID.
+issues: []
+user: zhxiaogg

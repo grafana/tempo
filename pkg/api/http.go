@@ -24,6 +24,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/pkg/util"
+	"github.com/grafana/tempo/v3/pkg/validation"
 	"github.com/grafana/tempo/v3/tempodb"
 )
 
@@ -179,6 +180,11 @@ func ParseTraceID(r *http.Request) ([]byte, error) {
 	byteID, err := util.HexStringToTraceID(traceID)
 	if err != nil {
 		return nil, err
+	}
+
+	// an all-zero trace id is invalid; reject it here so it is a 400 instead of a 500 from the querier
+	if !validation.ValidTraceID(byteID) {
+		return nil, errors.New("invalid trace id: must be non-zero")
 	}
 
 	return byteID, nil
