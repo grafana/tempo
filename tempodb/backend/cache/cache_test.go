@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -462,4 +464,69 @@ func TestCacheRequestCounters(t *testing.T) {
 		assert.Equal(t, hitBytesBefore, hitBytes(roleStr))
 		assert.Equal(t, missBytesBefore, missBytes(roleStr))
 	})
+}
+
+// blockingRangeReader holds every ReadRange call until release is closed, so tests can keep calls in flight.
+type blockingRangeReader struct {
+	*backend.MockRawReader
+	release chan struct{}
+}
+
+func (b *blockingRangeReader) ReadRange(_ context.Context, _ string, _ backend.KeyPath, _ uint64, _ []byte, _ *backend.CacheInfo) error {
+	<-b.release
+	return nil
+}
+
+func TestOverlappingRequestsCounter(t *testing.T) {
+	role := cache.RoleParquetPage
+	roleStr := string(role)
+	overlapping := func() float64 {
+		return testutil.ToFloat64(cacheOverlappingRequests.WithLabelValues(roleStr))
+	}
+
+	next := &blockingRangeReader{MockRawReader: &backend.MockRawReader{}, release: make(chan struct{})}
+	r, _, err := NewCache(nil, next, &backend.MockRawWriter{}, test.NewMockProvider(), log.NewNopLogger())
+	require.NoError(t, err)
+	rw := r.(*readerWriter)
+
+	keypath := backend.KeyPathForBlock(uuid.New(), "test")
+	info := &backend.CacheInfo{Role: role}
+	read := func(offset uint64) {
+		_ = r.ReadRange(context.Background(), "data.parquet", keypath, offset, make([]byte, 16), info)
+	}
+
+	before := overlapping()
+
+	// Three concurrent reads of one key and one read of another key: two of them overlap an earlier call.
+	const same = 3
+	done := make(chan struct{}, same+1)
+	for range same {
+		go func() { read(0); done <- struct{}{} }()
+	}
+	go func() { read(16); done <- struct{}{} }()
+
+	require.Eventually(t, func() bool {
+		rw.inflightMtx.Lock()
+		defer rw.inflightMtx.Unlock()
+		return rw.inflightReads[keypathKey(keypath, 0)] == same && len(rw.inflightReads) == 2
+	}, 5*time.Second, time.Millisecond)
+
+	close(next.release)
+	for range same + 1 {
+		<-done
+	}
+
+	assert.Equal(t, before+float64(same-1), overlapping(), "only calls that start while the same key is in flight count")
+
+	rw.inflightMtx.Lock()
+	assert.Empty(t, rw.inflightReads, "in-flight tracking is cleaned up")
+	rw.inflightMtx.Unlock()
+
+	// A later call for the same key is not an overlap.
+	read(0)
+	assert.Equal(t, before+float64(same-1), overlapping())
+}
+
+func keypathKey(keypath backend.KeyPath, offset int) string {
+	return strings.Join(append(keypath, "data.parquet", strconv.Itoa(offset), "16"), ":")
 }
