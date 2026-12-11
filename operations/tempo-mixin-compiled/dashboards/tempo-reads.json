@@ -373,6 +373,293 @@
    "height": "250px",
    "panels": [
     {
+     "datasource": "$datasource",
+     "description": "### Charged units / sec (top 10 tenants)\nQuery budget units charged to each tenant, summed over all query-frontends. Units are about one estimated byte read.\n",
+     "fieldConfig": {
+      "defaults": {
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 1,
+        "lineWidth": 1,
+        "pointSize": 5,
+        "showPoints": "never",
+        "spanNulls": false,
+        "stacking": {
+         "group": "A",
+         "mode": "none"
+        }
+       },
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+
+        ]
+       },
+       "unit": "Bps"
+      },
+      "overrides": [
+
+      ]
+     },
+     "id": 5,
+     "links": [
+
+     ],
+     "options": {
+      "legend": {
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "single",
+       "sort": "none"
+      }
+     },
+     "span": 2,
+     "targets": [
+      {
+       "expr": "topk(10, sum by (tenant) (rate(tempo_query_frontend_query_budget_charged_total{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"}[$__rate_interval])))",
+       "format": "time_series",
+       "interval": "1m",
+       "legendFormat": "{{tenant}}",
+       "legendLink": null
+      }
+     ],
+     "title": "Charged units / sec (top 10 tenants)",
+     "type": "timeseries"
+    },
+    {
+     "datasource": "$datasource",
+     "description": "### Rejected queries / sec\nQueries rejected by the query budget, by mode. In dry_run the query is admitted and only counted as a would-reject. Only enabled rejections return HTTP 429.\n",
+     "fieldConfig": {
+      "defaults": {
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 1,
+        "lineWidth": 1,
+        "pointSize": 5,
+        "showPoints": "never",
+        "spanNulls": false,
+        "stacking": {
+         "group": "A",
+         "mode": "none"
+        }
+       },
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+
+        ]
+       },
+       "unit": "ops"
+      },
+      "overrides": [
+
+      ]
+     },
+     "id": 6,
+     "links": [
+
+     ],
+     "options": {
+      "legend": {
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "single",
+       "sort": "none"
+      }
+     },
+     "span": 2,
+     "targets": [
+      {
+       "expr": "sum by (mode) (rate(tempo_query_frontend_query_budget_rejected_queries_total{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"}[$__rate_interval]))",
+       "format": "time_series",
+       "interval": "1m",
+       "legendFormat": "{{mode}}",
+       "legendLink": null
+      }
+     ],
+     "title": "Rejected queries / sec",
+     "type": "timeseries"
+    },
+    {
+     "datasource": "$datasource",
+     "description": "### Budget balance (bottom 10 tenants)\nQuery budget units a tenant has left in a query-frontend. A negative balance is debt, and the tenant is throttled until the bucket refills.\n",
+     "fieldConfig": {
+      "defaults": {
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 1,
+        "lineWidth": 1,
+        "pointSize": 5,
+        "showPoints": "never",
+        "spanNulls": false,
+        "stacking": {
+         "group": "A",
+         "mode": "none"
+        }
+       },
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+
+        ]
+       },
+       "unit": "bytes"
+      },
+      "overrides": [
+
+      ]
+     },
+     "id": 7,
+     "links": [
+
+     ],
+     "options": {
+      "legend": {
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "single",
+       "sort": "none"
+      }
+     },
+     "span": 2,
+     "targets": [
+      {
+       "expr": "bottomk(10, min by (tenant) (tempo_query_frontend_query_budget_balance{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"}))",
+       "format": "time_series",
+       "interval": "1m",
+       "legendFormat": "{{tenant}}",
+       "legendLink": null
+      }
+     ],
+     "title": "Budget balance (bottom 10 tenants)",
+     "type": "timeseries"
+    },
+    {
+     "datasource": "$datasource",
+     "description": "### Budget rate limit (top 10 tenants)\nEffective query budget rate of each tenant, as a per query-frontend replica value. A cell budget is the rate times the number of query-frontend replicas. Burst is 60 seconds of rate.\n",
+     "fieldConfig": {
+      "defaults": {
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 1,
+        "lineWidth": 1,
+        "pointSize": 5,
+        "showPoints": "never",
+        "spanNulls": false,
+        "stacking": {
+         "group": "A",
+         "mode": "none"
+        }
+       },
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+
+        ]
+       },
+       "unit": "Bps"
+      },
+      "overrides": [
+
+      ]
+     },
+     "id": 8,
+     "links": [
+
+     ],
+     "options": {
+      "legend": {
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "single",
+       "sort": "none"
+      }
+     },
+     "span": 2,
+     "targets": [
+      {
+       "expr": "topk(10, max by (user) (tempo_limits_overrides{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\", limit_name=\"query_budget_rate\"}))",
+       "format": "time_series",
+       "interval": "1m",
+       "legendFormat": "{{user}}",
+       "legendLink": null
+      }
+     ],
+     "title": "Budget rate limit (top 10 tenants)",
+     "type": "timeseries"
+    },
+    {
+     "datasource": "$datasource",
+     "description": "### Actual / estimated bytes\nMean ratio of the bytes a job read to the bytes the query budget charged for it, by operation. Values below 1 mean the budget charges more than the tenant reads.\n",
+     "fieldConfig": {
+      "defaults": {
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 1,
+        "lineWidth": 1,
+        "pointSize": 5,
+        "showPoints": "never",
+        "spanNulls": false,
+        "stacking": {
+         "group": "A",
+         "mode": "none"
+        }
+       },
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+
+        ]
+       },
+       "unit": "percentunit"
+      },
+      "overrides": [
+
+      ]
+     },
+     "id": 9,
+     "links": [
+
+     ],
+     "options": {
+      "legend": {
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "single",
+       "sort": "none"
+      }
+     },
+     "span": 2,
+     "targets": [
+      {
+       "expr": "sum by (op) (rate(tempo_query_frontend_job_actual_to_estimated_bytes_ratio_sum{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"}[$__rate_interval])) / sum by (op) (rate(tempo_query_frontend_job_actual_to_estimated_bytes_ratio_count{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"}[$__rate_interval]))",
+       "format": "time_series",
+       "interval": "1m",
+       "legendFormat": "{{op}}",
+       "legendLink": null
+      }
+     ],
+     "title": "Actual / estimated bytes",
+     "type": "timeseries"
+    }
+   ],
+   "repeat": null,
+   "repeatIteration": null,
+   "repeatRowId": null,
+   "showTitle": true,
+   "title": "Query budget",
+   "titleSize": "h6"
+  },
+  {
+   "collapse": false,
+   "height": "250px",
+   "panels": [
+    {
      "aliasColors": {
       "1xx": "#EAB839",
       "2xx": "#7EB26D",
@@ -411,7 +698,7 @@
       ]
      },
      "fill": 10,
-     "id": 5,
+     "id": 10,
      "linewidth": 0,
      "links": [
 
@@ -467,7 +754,7 @@
 
       ]
      },
-     "id": 6,
+     "id": 11,
      "links": [
 
      ],
@@ -560,7 +847,7 @@
 
       ]
      },
-     "id": 7,
+     "id": 12,
      "links": [
 
      ],
@@ -676,7 +963,7 @@
       ]
      },
      "fill": 10,
-     "id": 8,
+     "id": 13,
      "linewidth": 0,
      "links": [
 
@@ -732,7 +1019,7 @@
 
       ]
      },
-     "id": 9,
+     "id": 14,
      "links": [
 
      ],
@@ -825,7 +1112,7 @@
 
       ]
      },
-     "id": 10,
+     "id": 15,
      "links": [
 
      ],
@@ -879,7 +1166,7 @@
 
       ]
      },
-     "id": 11,
+     "id": 16,
      "links": [
 
      ],
@@ -946,7 +1233,7 @@
       ]
      },
      "fill": 10,
-     "id": 12,
+     "id": 17,
      "linewidth": 0,
      "links": [
 
@@ -1003,7 +1290,7 @@
       ]
      },
      "fill": 10,
-     "id": 13,
+     "id": 18,
      "linewidth": 0,
      "links": [
 
@@ -1082,7 +1369,7 @@
       ]
      },
      "fill": 10,
-     "id": 14,
+     "id": 19,
      "linewidth": 0,
      "links": [
 
@@ -1138,7 +1425,7 @@
 
       ]
      },
-     "id": 15,
+     "id": 20,
      "links": [
 
      ],
@@ -1254,7 +1541,7 @@
       ]
      },
      "fill": 10,
-     "id": 16,
+     "id": 21,
      "linewidth": 0,
      "links": [
 
@@ -1310,7 +1597,7 @@
 
       ]
      },
-     "id": 17,
+     "id": 22,
      "links": [
 
      ],
@@ -1426,7 +1713,7 @@
       ]
      },
      "fill": 10,
-     "id": 18,
+     "id": 23,
      "linewidth": 0,
      "links": [
 
@@ -1482,7 +1769,7 @@
 
       ]
      },
-     "id": 19,
+     "id": 24,
      "links": [
 
      ],

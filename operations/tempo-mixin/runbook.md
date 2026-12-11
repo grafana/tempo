@@ -673,3 +673,25 @@ This alert fires when Tempo vulture detects a high error rate (above the configu
 - Metric/query: `sum(rate(tempo_vulture_trace_error_total[1m])) by (cluster, namespace, error)`
 - Metric/query: `sum(rate(tempo_vulture_trace_total[1m])) by (cluster, namespace)`
 - Log query: `{container=~"tempo-vulture|vulture"}`
+
+## TempoQueryBudgetRejectingQueries
+
+This alert fires when the per-tenant query budget rejects more than the configured fraction of query-frontend queries in a cell.
+
+The budget is a token bucket per tenant in each query-frontend replica. A tenant spends units when its jobs are sent to the queriers. Units are about one estimated byte read. While the bucket is in debt, the tenant's queries fail with HTTP 429 and a `Retry-After` header. The bucket refills at `query_budget_rate`, and the debt is capped at `query_budget_burst`.
+
+Find the tenants that are rejected:
+
+```
+topk(10, sum by (tenant) (rate(tempo_query_frontend_query_budget_rejected_queries_total{mode="enabled"}[5m])))
+```
+
+Find the tenants in debt:
+
+```
+bottomk(10, min by (tenant) (tempo_query_frontend_query_budget_balance))
+```
+
+Check whether the tenant is expected to be capped. A tenant that reads far more than its tier is the case the budget exists for, so no action is needed. For a tenant with a legitimate workload, raise `query_budget_rate` and `query_budget_burst` for its tier, or set a per-tenant override.
+
+Check the actual-to-estimated ratio on the Tempo / Reads dashboard. If it is far below 1, the budget charges more than the tenant reads, and the tier defaults need a new derivation.

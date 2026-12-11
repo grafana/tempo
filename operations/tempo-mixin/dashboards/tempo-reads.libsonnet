@@ -30,6 +30,69 @@ dashboard_utils {
         )
       )
       .addRow(
+        g.row('Query budget')
+        .addPanel(
+          $.panel('Charged units / sec (top 10 tenants)') +
+          $.panelDescription(
+            'Charged units / sec (top 10 tenants)',
+            'Query budget units charged to each tenant, summed over all query-frontends. Units are about one estimated byte read.',
+          ) +
+          $.queryPanel(
+            'topk(10, sum by (tenant) (rate(tempo_query_frontend_query_budget_charged_total{%s}[$__rate_interval])))' % $.jobMatcher($._config.jobs.query_frontend),
+            '{{tenant}}',
+          ) +
+          { fieldConfig+: { defaults+: { unit: 'Bps' } } }
+        )
+        .addPanel(
+          $.panel('Rejected queries / sec') +
+          $.panelDescription(
+            'Rejected queries / sec',
+            'Queries rejected by the query budget, by mode. In dry_run the query is admitted and only counted as a would-reject. Only enabled rejections return HTTP 429.',
+          ) +
+          $.queryPanel(
+            'sum by (mode) (rate(tempo_query_frontend_query_budget_rejected_queries_total{%s}[$__rate_interval]))' % $.jobMatcher($._config.jobs.query_frontend),
+            '{{mode}}',
+          ) +
+          { fieldConfig+: { defaults+: { unit: 'ops' } } }
+        )
+        .addPanel(
+          $.panel('Budget balance (bottom 10 tenants)') +
+          $.panelDescription(
+            'Budget balance (bottom 10 tenants)',
+            'Query budget units a tenant has left in a query-frontend. A negative balance is debt, and the tenant is throttled until the bucket refills.',
+          ) +
+          $.queryPanel(
+            'bottomk(10, min by (tenant) (tempo_query_frontend_query_budget_balance{%s}))' % $.jobMatcher($._config.jobs.query_frontend),
+            '{{tenant}}',
+          ) +
+          { fieldConfig+: { defaults+: { unit: 'bytes' } } }
+        )
+        .addPanel(
+          $.panel('Budget rate limit (top 10 tenants)') +
+          $.panelDescription(
+            'Budget rate limit (top 10 tenants)',
+            'Effective query budget rate of each tenant, as a per query-frontend replica value. A cell budget is the rate times the number of query-frontend replicas. Burst is 60 seconds of rate.',
+          ) +
+          $.queryPanel(
+            'topk(10, max by (user) (tempo_limits_overrides{%s, limit_name="query_budget_rate"}))' % $.jobMatcher($._config.jobs.query_frontend),
+            '{{user}}',
+          ) +
+          { fieldConfig+: { defaults+: { unit: 'Bps' } } }
+        )
+        .addPanel(
+          $.panel('Actual / estimated bytes') +
+          $.panelDescription(
+            'Actual / estimated bytes',
+            'Mean ratio of the bytes a job read to the bytes the query budget charged for it, by operation. Values below 1 mean the budget charges more than the tenant reads.',
+          ) +
+          $.queryPanel(
+            'sum by (op) (rate(tempo_query_frontend_job_actual_to_estimated_bytes_ratio_sum{%s}[$__rate_interval])) / sum by (op) (rate(tempo_query_frontend_job_actual_to_estimated_bytes_ratio_count{%s}[$__rate_interval]))' % [$.jobMatcher($._config.jobs.query_frontend), $.jobMatcher($._config.jobs.query_frontend)],
+            '{{op}}',
+          ) +
+          { fieldConfig+: { defaults+: { unit: 'percentunit' } } }
+        )
+      )
+      .addRow(
         g.row('Querier')
         .addPanel(
           $.panel('Requests / sec') +
