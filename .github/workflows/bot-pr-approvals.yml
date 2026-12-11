@@ -1,7 +1,14 @@
 name: Bot PR approvals
 
-# Intended to be enforced via a repository ruleset required workflow pinned to
-# refs/heads/main (targeting ~DEFAULT_BRANCH, main-*, release-*, and r*).
+# Enforced via a repository ruleset in grafana/tempo (Settings -> Rules ->
+# Rulesets) with:
+#   - Target branches: ~DEFAULT_BRANCH, refs/heads/main-*, refs/heads/release-*,
+#     and refs/heads/r*
+#   - Rule: "Require workflows to pass before merging" ->
+#     .github/workflows/bot-pr-approvals.yml at refs/heads/main
+#
+# Pinning the workflow to refs/heads/main ensures it runs on all existing and
+# future release/backport branches without backporting the workflow file.
 #
 # PRs authored by any bot except Renovate and Tempo CI require two distinct
 # human approvals (write access or higher) of the current head commit, so a
