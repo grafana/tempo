@@ -1,0 +1,23 @@
+# Changelog entry. Generate a copy with `make chlog-new`, then fill in the fields.
+
+# One of: breaking | change | feature | enhancement | bug_fix | security
+change_type: enhancement
+
+# Component or area of the change. Must be one of the components in .chloggen/config.yaml,
+# e.g. distributor, querier, query-frontend, storage, operations.
+component: metrics-generator
+
+# A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
+note: Improve service-graphs throughput for high-volume tenants by no longer serializing a tenant's spans on a single lock.
+
+# (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
+# .chloggen/README.md.
+issues: []
+
+# (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
+subtext: |
+  The service-graphs edge store is now split into 32 shards, each with its own lock.
+  `max_items` still caps pending edges across the whole store.
+
+# The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
+user: csmarchbanks
