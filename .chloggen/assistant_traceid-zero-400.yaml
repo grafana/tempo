@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: query-frontend
+note: Return 400 instead of 500 for trace by ID requests with an all-zero trace ID such as `0`.
+issues: []
+subtext:
+user: grafana-assistant
