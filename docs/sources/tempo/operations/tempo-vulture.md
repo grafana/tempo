@@ -25,6 +25,14 @@ Tempo Vulture can run in two modes:
 - Continuous mode (default): Runs indefinitely, continuously writing and reading traces while exposing Prometheus metrics
 - Validation mode: Executes a fixed number of write/read cycles and exits with a status code indicating success or failure
 
+In continuous mode, Vulture runs read, search, and metrics checks only for traces
+whose initial and delayed writes are recorded as completed successfully.
+Traces with no recorded write, pending batches, or failed batches are skipped.
+This prevents traces that were not fully written from producing false data integrity errors.
+Existing write-error reporting is preserved.
+Traces whose writes complete successfully continue to be checked for missing
+or incorrect data.
+
 ## Run Tempo Vulture
 
 Tempo Vulture is available as a Docker image:
@@ -91,6 +99,16 @@ docker run grafana/tempo-vulture:3.0.0 \
   --tempo-read-backoff-duration=30s \
   --tempo-search-backoff-duration=60s
 ```
+
+For example, a temporary ingestion outage can cause an initial or delayed
+batch to fail.
+Vulture reports the write failure
+and skips read, search, and metrics checks for that trace.
+This avoids additional integrity errors caused by the failed write.
+Traces whose writes complete successfully remain eligible for checks,
+so you can still detect missing or incorrect data.
+This behavior is automatic in continuous mode;
+you don't need an additional flag to enable it.
 
 ### Prometheus metrics
 
