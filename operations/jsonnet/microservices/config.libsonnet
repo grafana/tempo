@@ -3,7 +3,7 @@
     tempo: 'grafana/tempo:3.0.0',
     tempo_query: 'grafana/tempo-query:3.0.0',
     tempo_vulture: 'grafana/tempo-vulture:3.0.0',
-    memcached: 'memcached:1.6.45-alpine@sha256:bfc2ee42c4edb65f436dafc6a61cbc6938c30118e11ddea2f968e1a2c90bb12a',
+    memcached: 'memcached:1.6.46-alpine@sha256:9924dbe5afe16c70bec5e61ff080891a2d7717c4b8ff0326982d0c3639dfd673',
     memcachedExporter: 'prom/memcached-exporter:v0.18.0@sha256:1458b31d4cae1a6618e85c8d31ecc49c4ebdcee3c8530be8d80d93e8792c4a58',
 
     tempo_distributor: self.tempo,
