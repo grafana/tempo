@@ -62,6 +62,8 @@ func newJobReporter(op jobcost.Op, estimator *jobcost.Estimator, metrics *jobCos
 // estimates of the jobs are also added to the cell on ctx, which makes them available when the query is logged.
 func (r *jobReporter) option(ctx context.Context, tenant string) combiner.Option {
 	addEstimatedBytes := pipeline.EstimatedBytesAdder(ctx)
+	// once per query for the inspected bytes, a query doesn't run for tenantSeriesIdleTimeout
+	frontendTenantSeries.seen(tenant)
 
 	return combiner.WithOptions(
 		combiner.WithInspectedBytesReporter(func(b uint64) {
@@ -82,6 +84,7 @@ func (r *jobReporter) observeJob(tenant string, inspectedBytes uint64, cost jobc
 
 	switch cost.Kind {
 	case jobcost.KindBlock:
+		frontendTenantSeries.seen(tenant)
 		r.estimatedBytes.WithLabelValues(tenant).Add(float64(cost.Estimate))
 		r.inspectedBytes.WithLabelValues(tenant).Add(float64(inspectedBytes))
 	case jobcost.KindLiveStore:
@@ -116,7 +119,7 @@ func newJobCostMetrics(estimator *jobcost.Estimator, registerer prometheus.Regis
 		ConstLabels: prometheus.Labels{metricLabelOp: jobcost.OpTraceByID.String()},
 	}, func() float64 { return estimator.Factor(jobcost.OpTraceByID) })
 
-	return &jobCostMetrics{
+	metrics := &jobCostMetrics{
 		inspected:    queryInspectedBytes,
 		jobInspected: queryJobInspectedBytes,
 		estimatedBytes: factory.NewCounterVec(prometheus.CounterOpts{
@@ -139,6 +142,9 @@ func newJobCostMetrics(estimator *jobcost.Estimator, registerer prometheus.Regis
 			NativeHistogramMinResetDuration: 1 * time.Hour,
 		}, []string{metricLabelOp, metricLabelKind, metricLabelFactor}),
 	}
+	// inspected is a package global and registered with frontendTenantSeries already
+	frontendTenantSeries.register(metrics.estimatedBytes, metrics.inspectedBytes)
+	return metrics
 }
 
 // blockJobCost returns the cost of a job of tenant that reads pages of the block m, starting at startPage.

@@ -138,6 +138,10 @@ Refer to [Tune search performance](https://grafana.com/docs/tempo/<TEMPO_VERSION
 | `tempo_query_frontend_query_budget_refunded_total` | Query budget units given back to a tenant, per operation: the bytes block jobs read below their estimate and the estimates of jobs that failed before a querier took them |
 | `tempo_query_frontend_query_budget_balance` | Query budget units a tenant has left. A negative balance is debt, the queries of the tenant are rejected until it is paid back, or only counted as rejected with `mode="dry_run"` |
 
+The query-frontend removes the series of its per-tenant metrics for a tenant that sent no query for 6 hours.
+The query budget removes the series of a tenant after 15 minutes without queries once its budget is full again, and the queue removes the series of its per-tenant metrics, like `tempo_query_frontend_queue_length`, after 15 minutes without queries.
+A removed counter starts again at 0 with the next query of the tenant.
+
 The query-frontend estimates the bytes each querier job reads when it creates the job.
 The estimate of a job that reads blocks is the bytes of the block range it covers multiplied by a factor, or for trace by ID the number of blocks multiplied by the bytes per block.
 The factors are calibrated with the bytes that finished jobs read.
