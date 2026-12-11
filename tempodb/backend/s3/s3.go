@@ -12,6 +12,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -41,6 +42,7 @@ type readerWriter struct {
 	core       *minio.Core
 	hedgedCore *minio.Core
 	sse        encrypt.ServerSide
+	useListV2  atomic.Bool
 }
 
 var tracer = otel.Tracer("tempodb/backend/s3")
@@ -168,11 +170,16 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		return nil, fmt.Errorf("unexpected error creating hedgedCore: %w", err)
 	}
 
+	useListV2 := false
 	// try listing objects
 	if confirm {
 		_, err = core.ListObjects(cfg.Bucket, cfg.Prefix, "", "/", 1)
 		if isListV1Unsupported(err) {
 			_, err = core.ListObjectsV2(cfg.Bucket, cfg.Prefix, "", "", "/", 1)
+			if err != nil {
+				return nil, fmt.Errorf("unexpected error from ListObjectsV2 on %s: %w", cfg.Bucket, err)
+			}
+			useListV2 = true
 		}
 		if err != nil {
 			return nil, fmt.Errorf("unexpected error from ListObjects on %s: %w", cfg.Bucket, err)
@@ -192,6 +199,7 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		sse:        encryption,
 	}
 
+	rw.useListV2.Store(useListV2)
 	return rw, nil
 }
 
@@ -398,6 +406,10 @@ func (rw *readerWriter) List(_ context.Context, keypath backend.KeyPath) ([]stri
 		prefix += "/"
 	}
 
+	if rw.useListV2.Load() {
+		return rw.listCommonPrefixesV2(prefix)
+	}
+
 	nextMarker := ""
 	firstPage := true
 	isTruncated := true
@@ -407,7 +419,11 @@ func (rw *readerWriter) List(_ context.Context, keypath backend.KeyPath) ([]stri
 		// Fall back only before consuming any V1 page. V1 markers and V2
 		// continuation tokens are not interchangeable.
 		if firstPage && isListV1Unsupported(err) {
-			return rw.listCommonPrefixesV2(prefix)
+			result, err := rw.listCommonPrefixesV2(prefix)
+			if err == nil {
+				rw.useListV2.Store(true)
+			}
+			return result, err
 		}
 		firstPage = false
 		if err != nil {

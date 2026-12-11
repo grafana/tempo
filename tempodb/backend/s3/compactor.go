@@ -68,14 +68,54 @@ func (rw *readerWriter) ClearBlock(blockID uuid.UUID, tenantID string) error {
 	level.Debug(rw.logger).Log("msg", "deleting block", "block path", path)
 
 	// ListObjects(bucket, prefix, marker, delimiter string, maxKeys int)
-	res, err := rw.core.ListObjects(rw.cfg.Bucket, path, "", "/", 0)
-	if err != nil {
-		return fmt.Errorf("error listing objects in bucket %s: %w", rw.cfg.Bucket, err)
+	var objects []minio.ObjectInfo
+	useV2 := rw.useListV2.Load()
+
+	if !useV2 {
+		res, err := rw.core.ListObjects(rw.cfg.Bucket, path, "", "/", 0)
+		if isListV1Unsupported(err) {
+			useV2 = true
+		} else if err != nil {
+			return fmt.Errorf("error listing objects in bucket %s: %w", rw.cfg.Bucket, err)
+		} else {
+			objects = res.Contents
+		}
 	}
 
-	level.Debug(rw.logger).Log("msg", "listing objects", "found", len(res.Contents))
-	for _, obj := range res.Contents {
-		err = rw.core.RemoveObject(context.TODO(), rw.cfg.Bucket, obj.Key, minio.RemoveObjectOptions{})
+	if useV2 {
+		token := ""
+		seen := make(map[string]struct{})
+
+		for {
+			res, err := rw.core.ListObjectsV2(rw.cfg.Bucket, path, "", token, "/", 0)
+
+			if err != nil {
+				return fmt.Errorf("error listing objects with ListObjectsV2 in bucket %s: %w", rw.cfg.Bucket, err)
+			}
+
+			objects = append(objects, res.Contents...)
+
+			if !res.IsTruncated {
+				break
+			}
+
+			next := res.NextContinuationToken
+
+			if _, exists := seen[next]; next == "" || exists {
+				return fmt.Errorf("truncated ListObjectsV2 response without a new continuation token")
+			}
+
+			seen[next] = struct{}{}
+			token = next
+		}
+
+		rw.useListV2.Store(true)
+	}
+
+	level.Debug(rw.logger).Log("msg", "listing objects", "found", len(objects))
+
+	for _, obj := range objects {
+		err := rw.core.RemoveObject(context.TODO(), rw.cfg.Bucket, obj.Key, minio.RemoveObjectOptions{})
 		if err != nil {
 			return fmt.Errorf("error deleting obj from s3: %s: %w", obj.Key, err)
 		}
