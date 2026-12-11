@@ -17,7 +17,7 @@ const (
 
 // frontendTenantSeries deletes the series of the per-tenant metrics of the query-frontend for idle tenants. The
 // query budget and the v1 frontend delete their per-tenant series themselves.
-var frontendTenantSeries = newTenantSeries(time.Now, queriesPerTenant, sloQueriesPerTenant, queryThroughput, queryInspectedBytes, queryEngineBytes)
+var frontendTenantSeries = newTenantSeries(queriesPerTenant, sloQueriesPerTenant, queryThroughput, queryInspectedBytes, queryEngineBytes)
 
 // seriesDeleter is a metric vector with a tenant label, like *prometheus.CounterVec.
 type seriesDeleter interface {
@@ -27,8 +27,6 @@ type seriesDeleter interface {
 // tenantSeries deletes all series of a tenant once it wasn't seen for tenantSeriesIdleTimeout. Call seen with the
 // tenant label value before every write to a series of a registered vector. It is safe for concurrent use.
 type tenantSeries struct {
-	now func() time.Time
-
 	lastCleanup atomic.Int64 // unix nanos
 
 	// a seen tenant holds the read lock while it updates its timestamp, so the cleanup, which holds the write
@@ -38,9 +36,8 @@ type tenantSeries struct {
 	vecs     []seriesDeleter
 }
 
-func newTenantSeries(now func() time.Time, vecs ...seriesDeleter) *tenantSeries {
+func newTenantSeries(vecs ...seriesDeleter) *tenantSeries {
 	return &tenantSeries{
-		now:      now,
 		lastSeen: map[string]*atomic.Int64{},
 		vecs:     vecs,
 	}
@@ -56,7 +53,7 @@ func (s *tenantSeries) register(vecs ...seriesDeleter) {
 
 // seen marks tenant as active and deletes the series of idle tenants, at most once per tenantSeriesCleanupInterval.
 func (s *tenantSeries) seen(tenant string) {
-	now := s.now().UnixNano()
+	now := time.Now().UnixNano()
 	if last := s.lastCleanup.Load(); now-last >= int64(tenantSeriesCleanupInterval) && s.lastCleanup.CompareAndSwap(last, now) {
 		s.cleanup(now)
 	}

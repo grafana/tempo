@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -38,115 +38,114 @@ func TestTenantSeriesDeletesIdleTenants(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			now := time.Unix(1_000_000, 0)
-			tenantOp := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "tenant_op"}, []string{metricLabelTenant, metricLabelOp})
-			opTenant := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "op_tenant"}, []string{metricLabelOp, metricLabelTenant})
-			s := newTenantSeries(func() time.Time { return now }, tenantOp)
-			s.register(opTenant)
+			synctest.Test(t, func(t *testing.T) {
+				tenantOp := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "tenant_op"}, []string{metricLabelTenant, metricLabelOp})
+				opTenant := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "op_tenant"}, []string{metricLabelOp, metricLabelTenant})
+				s := newTenantSeries(tenantOp)
+				s.register(opTenant)
 
-			write := func(tenant string) {
-				s.seen(tenant)
-				tenantOp.WithLabelValues(tenant, "search").Inc()
-				tenantOp.WithLabelValues(tenant, "traces").Inc()
-				opTenant.WithLabelValues("search", tenant).Inc()
-			}
-			// a multi-tenant query writes its own label value, the jobs of its tenants write theirs
-			write("a")
-			write("a|b")
-
-			// writing b runs the cleanup, the label value "a|b" is not a series of b
-			now = now.Add(tc.idleFor)
-			write("b")
-
-			for _, tenant := range []string{"a", "a|b"} {
-				want := 3
-				if tc.deleted {
-					want = 0
+				write := func(tenant string) {
+					s.seen(tenant)
+					tenantOp.WithLabelValues(tenant, "search").Inc()
+					tenantOp.WithLabelValues(tenant, "traces").Inc()
+					opTenant.WithLabelValues("search", tenant).Inc()
 				}
-				require.Equal(t, want, seriesOfTenant(t, tenant, tenantOp, opTenant), tenant)
-			}
-			require.Equal(t, 3, seriesOfTenant(t, "b", tenantOp, opTenant))
+				// a multi-tenant query writes its own label value, the jobs of its tenants write theirs
+				write("a")
+				write("a|b")
+
+				// writing b runs the cleanup, the label value "a|b" is not a series of b
+				time.Sleep(tc.idleFor)
+				write("b")
+
+				for _, tenant := range []string{"a", "a|b"} {
+					want := 3
+					if tc.deleted {
+						want = 0
+					}
+					require.Equal(t, want, seriesOfTenant(t, tenant, tenantOp, opTenant), tenant)
+				}
+				require.Equal(t, 3, seriesOfTenant(t, "b", tenantOp, opTenant))
+			})
 		})
 	}
 }
 
 func TestTenantSeriesCleansUpOncePerInterval(t *testing.T) {
-	start := time.Unix(1_000_000, 0)
-	now := start
-	vec := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test"}, []string{metricLabelTenant})
-	s := newTenantSeries(func() time.Time { return now }, vec)
+	synctest.Test(t, func(t *testing.T) {
+		vec := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test"}, []string{metricLabelTenant})
+		s := newTenantSeries(vec)
 
-	s.seen("a")
-	vec.WithLabelValues("a").Inc()
+		s.seen("a")
+		vec.WithLabelValues("a").Inc()
 
-	steps := []struct {
-		at   time.Duration
-		kept bool
-	}{
-		{at: tenantSeriesIdleTimeout - 30*time.Second, kept: true}, // cleans up, a isn't idle yet
-		{at: tenantSeriesIdleTimeout + time.Second, kept: true},    // a is idle, but the last cleanup was 31s ago
-		{at: tenantSeriesIdleTimeout + 30*time.Second, kept: false},
-	}
-	for _, step := range steps {
-		now = start.Add(step.at)
-		s.seen("other")
-		require.Equal(t, step.kept, seriesOfTenant(t, "a", vec) == 1, "after %v", step.at)
-	}
+		steps := []struct {
+			sleep time.Duration
+			kept  bool
+		}{
+			{sleep: tenantSeriesIdleTimeout - 30*time.Second, kept: true}, // cleans up, a isn't idle yet
+			{sleep: 31 * time.Second, kept: true},                         // a is idle, but the last cleanup was 31s ago
+			{sleep: 29 * time.Second, kept: false},
+		}
+		for i, step := range steps {
+			time.Sleep(step.sleep)
+			s.seen("other")
+			require.Equal(t, step.kept, seriesOfTenant(t, "a", vec) == 1, "step %d", i)
+		}
 
-	// a tenant that is seen again is tracked again
-	seenAgain := now
-	s.seen("a")
-	vec.WithLabelValues("a").Inc()
-	for _, step := range []struct {
-		at   time.Duration
-		kept bool
-	}{
-		{at: tenantSeriesIdleTimeout, kept: true},
-		{at: tenantSeriesIdleTimeout + time.Minute, kept: false},
-	} {
-		now = seenAgain.Add(step.at)
-		s.seen("other")
-		require.Equal(t, step.kept, seriesOfTenant(t, "a", vec) == 1, "%v after it was seen again", step.at)
-	}
+		// a tenant that is seen again is tracked again
+		s.seen("a")
+		vec.WithLabelValues("a").Inc()
+		for i, step := range []struct {
+			sleep time.Duration
+			kept  bool
+		}{
+			{sleep: tenantSeriesIdleTimeout, kept: true},
+			{sleep: time.Minute, kept: false},
+		} {
+			time.Sleep(step.sleep)
+			s.seen("other")
+			require.Equal(t, step.kept, seriesOfTenant(t, "a", vec) == 1, "step %d after a was seen again", i)
+		}
+	})
 }
 
 func TestTenantSeriesConcurrentSeenAndCleanup(t *testing.T) {
-	start := time.Unix(1_000_000, 0)
-	var clock atomic.Int64
-	vec := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test"}, []string{metricLabelTenant})
-	s := newTenantSeries(func() time.Time { return time.Unix(0, clock.Load()) }, vec)
+	synctest.Test(t, func(t *testing.T) {
+		vec := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test"}, []string{metricLabelTenant})
+		s := newTenantSeries(vec)
 
-	// idle tenants become idle 100 minutes into the run, while the active tenants are seen
-	clock.Store(start.Add(100*time.Minute - tenantSeriesIdleTimeout).UnixNano())
-	for i := range 10 {
-		tenant := fmt.Sprintf("idle-%d", i)
-		s.seen(tenant)
-		vec.WithLabelValues(tenant).Inc()
-	}
-	clock.Store(start.UnixNano())
+		// idle tenants become idle 40 minutes into the run, while the active tenants are seen
+		for i := range 10 {
+			tenant := fmt.Sprintf("idle-%d", i)
+			s.seen(tenant)
+			vec.WithLabelValues(tenant).Inc()
+		}
+		time.Sleep(tenantSeriesIdleTimeout - 40*time.Minute)
 
-	// the active tenants advance the clock by 4 x 80 minutes in total, less than the idle timeout, so none of
-	// them can become idle and every write must keep its series
-	var wg sync.WaitGroup
-	for i := range 4 {
-		wg.Go(func() {
-			tenant := fmt.Sprintf("active-%d", i)
-			for range 80 {
-				clock.Add(int64(time.Minute))
-				s.seen(tenant)
-				vec.WithLabelValues(tenant).Inc()
-				assert.Equal(t, 1, seriesOfTenant(t, tenant, vec), tenant)
-			}
-		})
-	}
-	wg.Wait()
+		// the active tenants run for 80 minutes, less than the idle timeout, so none of them can become idle and
+		// every write must keep its series
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				tenant := fmt.Sprintf("active-%d", i)
+				for range 80 {
+					time.Sleep(time.Minute)
+					s.seen(tenant)
+					vec.WithLabelValues(tenant).Inc()
+					assert.Equal(t, 1, seriesOfTenant(t, tenant, vec), tenant)
+				}
+			})
+		}
+		wg.Wait()
 
-	for i := range 10 {
-		require.Zero(t, seriesOfTenant(t, fmt.Sprintf("idle-%d", i), vec))
-	}
-	for i := range 4 {
-		require.Equal(t, 1, seriesOfTenant(t, fmt.Sprintf("active-%d", i), vec))
-	}
+		for i := range 10 {
+			require.Zero(t, seriesOfTenant(t, fmt.Sprintf("idle-%d", i), vec))
+		}
+		for i := range 4 {
+			require.Equal(t, 1, seriesOfTenant(t, fmt.Sprintf("active-%d", i), vec))
+		}
+	})
 }
 
 // TestTenantSeriesWriteSites checks that every write to a per-tenant metric of the query-frontend marks the tenant
