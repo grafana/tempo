@@ -29,6 +29,10 @@ Newer versions of gRPC omit the first number and report only `larger than max <l
 
 ## Solutions
 
+Tempo components communicate via gRPC.
+If you encounter errors related to the maximum message size,
+you can adjust a few settings.
+
 ### Query frontend streaming responses
 
 For gRPC streaming search, tag, and TraceQL metrics responses, the query frontend can split streamed diffs and final responses into smaller packets.
