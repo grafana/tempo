@@ -12,6 +12,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -41,6 +42,7 @@ type readerWriter struct {
 	core       *minio.Core
 	hedgedCore *minio.Core
 	sse        encrypt.ServerSide
+	useListV2  atomic.Bool
 }
 
 var tracer = otel.Tracer("tempodb/backend/s3")
@@ -168,9 +170,17 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		return nil, fmt.Errorf("unexpected error creating hedgedCore: %w", err)
 	}
 
+	useListV2 := false
 	// try listing objects
 	if confirm {
 		_, err = core.ListObjects(cfg.Bucket, cfg.Prefix, "", "/", 1)
+		if isListV1Unsupported(err) {
+			_, err = core.ListObjectsV2(cfg.Bucket, cfg.Prefix, "", "", "/", 1)
+			if err != nil {
+				return nil, fmt.Errorf("unexpected error from ListObjectsV2 on %s: %w", cfg.Bucket, err)
+			}
+			useListV2 = true
+		}
 		if err != nil {
 			return nil, fmt.Errorf("unexpected error from ListObjects on %s: %w", cfg.Bucket, err)
 		}
@@ -189,6 +199,7 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		sse:        encryption,
 	}
 
+	rw.useListV2.Store(useListV2)
 	return rw, nil
 }
 
@@ -395,11 +406,26 @@ func (rw *readerWriter) List(_ context.Context, keypath backend.KeyPath) ([]stri
 		prefix += "/"
 	}
 
+	if rw.useListV2.Load() {
+		return rw.listCommonPrefixesV2(prefix)
+	}
+
 	nextMarker := ""
+	firstPage := true
 	isTruncated := true
 	for isTruncated {
 		// ListObjects(bucket, prefix, nextMarker, delimiter string, maxKeys int)
 		res, err := rw.core.ListObjects(rw.cfg.Bucket, prefix, nextMarker, "/", 0)
+		// Fall back only before consuming any V1 page. V1 markers and V2
+		// continuation tokens are not interchangeable.
+		if firstPage && isListV1Unsupported(err) {
+			result, err := rw.listCommonPrefixesV2(prefix)
+			if err == nil {
+				rw.useListV2.Store(true)
+			}
+			return result, err
+		}
+		firstPage = false
 		if err != nil {
 			return nil, fmt.Errorf("error listing blocks in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
 		}
@@ -415,6 +441,45 @@ func (rw *readerWriter) List(_ context.Context, keypath backend.KeyPath) ([]stri
 	}
 
 	return objects, nil
+}
+
+// isListV1Unsupported distinguishes an explicitly unsupported operation from
+// permission, authentication, transport and other listing failures.
+func isListV1Unsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch minio.ToErrorResponse(err).Code {
+	case "UnsupportedOperation", "NotImplemented":
+		return true
+	default:
+		return false
+	}
+}
+
+// listCommonPrefixesV2 is the delimiter-based equivalent of List's V1 path.
+func (rw *readerWriter) listCommonPrefixesV2(prefix string) ([]string, error) {
+	var objects []string
+	token := ""
+	seen := make(map[string]struct{})
+	for {
+		res, err := rw.core.ListObjectsV2(rw.cfg.Bucket, prefix, "", token, "/", 0)
+		if err != nil {
+			return nil, fmt.Errorf("error listing blocks in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
+		}
+		for _, cp := range res.CommonPrefixes {
+			objects = append(objects, strings.Split(strings.TrimPrefix(cp.Prefix, prefix), "/")[0])
+		}
+		if !res.IsTruncated {
+			return objects, nil
+		}
+		next := res.NextContinuationToken
+		if _, exists := seen[next]; next == "" || exists {
+			return nil, fmt.Errorf("error listing blocks in s3 bucket %s: truncated ListObjectsV2 response without a new continuation token", rw.cfg.Bucket)
+		}
+		seen[next] = struct{}{}
+		token = next
+	}
 }
 
 func (rw *readerWriter) ListBlocks(
