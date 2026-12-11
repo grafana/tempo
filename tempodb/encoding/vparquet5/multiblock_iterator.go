@@ -32,7 +32,11 @@ func newMultiblockIterator[T iteratable](bookmarks []*bookmark[T], combine combi
 }
 
 func (m *MultiBlockIterator[T]) Next(ctx context.Context) (common.ID, T, error) {
-	if m.done(ctx) {
+	done, err := m.done(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if done {
 		return nil, nil, io.EOF
 	}
 
@@ -96,13 +100,17 @@ func (m *MultiBlockIterator[T]) Close() {
 	}
 }
 
-func (m *MultiBlockIterator[T]) done(ctx context.Context) bool {
+func (m *MultiBlockIterator[T]) done(ctx context.Context) (bool, error) {
 	for _, b := range m.bookmarks {
-		if !b.done(ctx) {
-			return false
+		done, err := b.done(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !done {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 type bookmark[T iteratable] struct {
@@ -148,15 +156,27 @@ func (b *bookmark[T]) current(ctx context.Context) (common.ID, T, error) {
 	return b.currentID, b.currentObject, b.currentErr
 }
 
-func (b *bookmark[T]) done(ctx context.Context) bool {
+func (b *bookmark[T]) done(ctx context.Context) (bool, error) {
 	nextID, err := b.iter.peekNextID(ctx)
 	if !errors.Is(err, util.ErrUnsupported) {
-		return nextID == nil || err != nil
+		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return nextID == nil, nil
 	}
 
 	_, obj, err := b.current(ctx)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
 
-	return obj == nil || err != nil
+	return obj == nil, nil
 }
 
 func (b *bookmark[T]) clear() {
