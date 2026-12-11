@@ -1,0 +1,103 @@
+name: Refresh bot PR approvals
+
+# Ruleset-required workflows do not run on pull_request_review events.
+# Re-run the existing approval checks on the PR's head commit so they remain
+# responsible for counting approvals and enforcing policy.
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  refresh:
+    # Match all non-exempt bots (excluding renovate-sh-app[bot] 219655108 and
+    # tempo-ci-app[bot] 209701675). Fork PRs have read-only tokens; this helper
+    # handles same-repository bot PRs.
+    if: >-
+      github.repository == 'grafana/tempo' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type == 'Bot' &&
+      !contains(fromJSON('[219655108, 209701675]'), github.event.pull_request.user.id) &&
+      (github.event.action == 'dismissed' ||
+       contains(fromJSON('["approved", "changes_requested"]'), github.event.review.state))
+    concurrency:
+      group: refresh-bot-pr-approvals-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      # No checkout: neither PR code nor review text is executed.
+      - name: Re-run bot PR approval checks for this commit
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+            const eventHead = context.payload.pull_request.head.sha;
+            const targetPaths = [
+              '.github/workflows/bot-pr-approvals.yml',
+              '.github/workflows/org-required-assistant-approvals.yml',
+            ];
+
+            // A running attempt may have read reviews before this event. Wait
+            // for matching runs to finish, then re-run even if they passed
+            // (e.g. after a review dismissal).
+            const rerunDone = new Set();
+            for (let attempt = 0; attempt < 30; attempt++) {
+              const { data: pr } = await github.rest.pulls.get({
+                owner, repo, pull_number: number,
+              });
+              if (pr.state !== 'open' || pr.head.sha !== eventHead) {
+                core.info('PR closed or changed; ignoring this review event.');
+                return;
+              }
+
+              const runs = await github.paginate(
+                github.rest.actions.listWorkflowRunsForRepo,
+                { owner, repo, event: 'pull_request', head_sha: eventHead, per_page: 100 },
+              );
+
+              const latestByPath = new Map();
+              for (const path of targetPaths) {
+                const run = runs
+                  .filter(r =>
+                    r.path === path &&
+                    r.event === 'pull_request' &&
+                    r.head_sha === eventHead &&
+                    r.pull_requests?.some(p => p.number === number)
+                  )
+                  .sort((a, b) => b.id - a.id)[0];
+                if (run) {
+                  latestByPath.set(path, run);
+                }
+              }
+
+              let anyPending = false;
+              for (const [path, run] of latestByPath.entries()) {
+                if (rerunDone.has(path)) continue;
+                if (run.status === 'completed') {
+                  await github.rest.actions.reRunWorkflow({ owner, repo, run_id: run.id });
+                  core.info(`Rerunning ${path}: ${run.html_url}`);
+                  rerunDone.add(path);
+                } else {
+                  anyPending = true;
+                }
+              }
+
+              if (latestByPath.size > 0 && !anyPending) {
+                return;
+              }
+
+              await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+
+            if (rerunDone.size === 0) {
+              core.setFailed('Bot approval check was not ready to rerun within five minutes. Re-run it from the PR Checks tab.');
+            } else {
+              core.setFailed('Some bot approval checks were not ready to rerun within five minutes. Re-run them from the PR Checks tab.');
+            }

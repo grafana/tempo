@@ -1,0 +1,151 @@
+name: Bot PR approvals
+
+# Enforced via a repository ruleset in grafana/tempo (Settings -> Rules ->
+# Rulesets) with:
+#   - Target branches: ~DEFAULT_BRANCH, refs/heads/main-*, refs/heads/release-*,
+#     and refs/heads/r*
+#   - Rule: "Require workflows to pass before merging" ->
+#     .github/workflows/bot-pr-approvals.yml at refs/heads/main
+#
+# Pinning the workflow to refs/heads/main ensures it runs on all existing and
+# future release/backport branches without backporting the workflow file.
+#
+# PRs authored by any bot except Renovate and Tempo CI require two distinct
+# human approvals (write access or higher) of the current head commit, so a
+# single user cannot prompt a bot/agent to open a PR and approve/merge it alone.
+# Human PRs and excluded bots skip the job.
+#
+# Ruleset-required workflows only run on pull_request, pull_request_target, and
+# merge_group, not on pull_request_review. The companion workflow
+# .github/workflows/refresh-bot-pr-approvals.yml re-runs this check when
+# reviews are submitted or dismissed on same-repo PRs.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  approvals:
+    name: Bot PR requires two human approvals
+    # Only take a runner for non-exempt bot PRs. Excluded bot user IDs:
+    # - 219655108: renovate-sh-app[bot]
+    # - 209701675: tempo-ci-app[bot]
+    # merge_group payloads have no PR author, so the script decides there.
+    if: >-
+      github.event_name == 'merge_group' ||
+      (
+        github.event.pull_request.user.type == 'Bot' &&
+        !contains(fromJSON('[219655108, 209701675]'), github.event.pull_request.user.id)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # No checkout or execution of PR code is needed to inspect reviews.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          # A transient API error would fail the check and block merge queues.
+          retries: 3
+          script: |
+            const { owner, repo } = context.repo;
+            const exemptBotIds = new Set([
+              219655108, // renovate-sh-app[bot]
+              209701675, // tempo-ci-app[bot]
+            ]);
+
+            let pull_number;
+            if (context.eventName === 'merge_group') {
+              // e.g. refs/heads/gh-readonly-queue/main/pr-123-<sha>
+              const match = /\/pr-(\d+)-[0-9a-f]+$/.exec(context.payload.merge_group.head_ref);
+              if (!match) {
+                core.setFailed(`Cannot find the PR number in ${context.payload.merge_group.head_ref}.`);
+                return;
+              }
+              pull_number = Number(match[1]);
+            } else {
+              pull_number = context.payload.pull_request.number;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+
+            if (!pr.user || pr.user.type !== 'Bot' || exemptBotIds.has(pr.user.id)) {
+              core.info('This PR does not require the bot approval gate.');
+              return;
+            }
+
+            // Do not report a result for a newer head on an older event's check.
+            if (context.eventName === 'pull_request' && pr.head.sha !== context.payload.pull_request.head.sha) {
+              core.setFailed('The PR head changed. Use the check for the latest commit.');
+              return;
+            }
+
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner, repo, pull_number, per_page: 100,
+            });
+            const latest = new Map();
+            for (const review of reviews.sort((a, b) => a.id - b.id)) {
+              if (!review.user || review.user.type !== 'User') continue;
+              if (review.user.id === pr.user.id) continue;
+              // Ordinary comments and pending reviews do not revoke approvals.
+              if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) {
+                latest.set(review.user.id, review);
+              }
+            }
+
+            let approvals = 0;
+            const notes = [];
+            for (const review of latest.values()) {
+              const who = `@${review.user.login}`;
+              if (review.state === 'CHANGES_REQUESTED') {
+                notes.push(`${who} requested changes`);
+                continue;
+              }
+              if (review.state === 'DISMISSED') {
+                notes.push(`${who}'s review was dismissed`);
+                continue;
+              }
+              if (review.commit_id !== pr.head.sha) {
+                notes.push(`${who} approved an older commit`);
+                continue;
+              }
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner, repo, username: review.user.login,
+              });
+              // Legacy `permission` field: maintain maps to write.
+              if (['admin', 'write'].includes(data.permission)) {
+                approvals++;
+              } else {
+                notes.push(`${who} does not have write access`);
+              }
+            }
+
+            const needed = 2;
+            if (approvals < needed) {
+              const message = `Waiting on ${needed - approvals} more human approval${needed - approvals === 1 ? '' : 's'} (${approvals} of ${needed}) of the current commit.`;
+              // Fail first so a summary error cannot replace this message.
+              core.setFailed(message);
+              core.summary.addHeading('Bot PR approvals: waiting', 3);
+              core.summary.addRaw(
+                `${message} This is the expected state for a bot-authored PR (by \`${pr.user.login}\`) until it has two human approvals. It is not a CI problem.`,
+                true,
+              );
+              if (notes.length > 0) {
+                core.summary.addList(notes);
+              }
+              const hint = context.eventName === 'merge_group'
+                ? 'Approvals only count when the reviewer has write access and approved the latest commit. A failed check takes the PR out of the merge queue: get the missing approvals, then queue it again.'
+                : 'Approvals only count when the reviewer has write access and approved the latest commit. After the last approval lands, re-run this check from the PR Checks tab if it does not refresh on its own.';
+              core.summary.addRaw(hint, true);
+              try {
+                await core.summary.write();
+              } catch (error) {
+                core.warning(`Could not write the job summary: ${error.message}`);
+              }
+            } else {
+              core.info(`Two human approvals of the current commit (${approvals} of ${needed}).`);
+            }
