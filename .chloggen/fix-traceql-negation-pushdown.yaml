@@ -1,0 +1,28 @@
+# Changelog entry. Generate a copy with `make chlog-new`, then fill in the fields.
+
+# One of: breaking | change | feature | enhancement | bug_fix | security
+change_type: bug_fix
+
+# Component or area of the change. Must be one of the components in .chloggen/config.yaml,
+# e.g. distributor, querier, query-frontend, storage, operations.
+component: traceql
+
+# A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
+note: "Fix negated expressions such as `{ !(name = \"foo\") }` returning the wrong spans in search and metrics queries."
+
+# (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
+# .chloggen/README.md.
+issues: []
+
+# (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
+subtext: |
+  Previously, storage ignored `!` and filtered for the inner condition instead (e.g. `name = "foo"` for `{ !(name = "foo") }`),
+  so search returned no results and metrics queries counted the spans that should have been excluded.
+  Negations are now rewritten using De Morgan's laws so the inverted predicates are pushed down to storage,
+  and remaining negations are evaluated by the engine.
+  Like NULL in SQL, a comparison with a missing attribute or a mismatched type doesn't match, and neither does its negation.
+  `{ !(span.foo = "a") }` does not match spans without `span.foo`; use `{ span.foo = nil || span.foo != "a" }` to include them.
+  Results are identical without the rewrite, which can be disabled by adding `demorgan` to `query_frontend.skip_ast_transformations` or the `skip_ast_transformations` query hint.
+
+# The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
+user: mdisibio

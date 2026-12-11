@@ -2,6 +2,7 @@ package traceql
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,15 +73,14 @@ func TestSpansetFilter_extractConditions(t *testing.T) {
 			},
 			allConditions: true,
 		},
-		// TODO we need a smarter engine to handle this - we can either negate OpEqual or just fetch .fzz
-		// {
-		// 	query: `{ (.foo = "bar") = !(.fzz = "bzz") }`,
-		// 	conditions: []Condition{
-		// 		newCondition(NewAttribute("foo"), OpEqual, NewStaticString("bar")),
-		// 		newCondition(NewAttribute("fzz"), OpNotEqual, NewStaticString("bzz")),
-		// 	},
-		// 	allConditions: true,
-		// },
+		{
+			query: `{ (.foo = "bar") = !(.fzz = "bzz") }`,
+			conditions: []Condition{
+				newCondition(NewAttribute("foo"), OpEqual, NewStaticString("bar")),
+				newCondition(NewAttribute("fzz"), OpNotEqual, NewStaticString("bzz")),
+			},
+			allConditions: true,
+		},
 		{
 			query: `{ (.foo = "bar") = !.bar }`,
 			conditions: []Condition{
@@ -466,10 +466,100 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 			allConditions: true,
 		},
 		{
+			// The negation is pushed down to the comparison, which flips the operator.
+			query: `{ !(name = "hello") }`,
+			conditions: []Condition{
+				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
+			},
+			allConditions: true,
+		},
+		{
+			query: `{ !(name =~ "h.*") }`,
+			conditions: []Condition{
+				newCondition(IntrinsicNameAttribute, OpNotRegex, NewStaticString("h.*")),
+			},
+			allConditions: true,
+		},
+		{
+			// De Morgan: !(a || b) = !a && !b
+			query: `{ !(name = "hello" || duration > 1s) }`,
+			conditions: []Condition{
+				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
+				newCondition(IntrinsicDurationAttribute, OpLessEqual, NewStaticDuration(time.Second)),
+			},
+			allConditions: true,
+		},
+		{
+			// De Morgan: !(a && b) = !a || !b
+			query: `{ !(name = "hello" && duration > 1s) }`,
+			conditions: []Condition{
+				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
+				newCondition(IntrinsicDurationAttribute, OpLessEqual, NewStaticDuration(time.Second)),
+			},
+			allConditions: false,
+		},
+		{
+			// Attributes work like intrinsics: spans without the attribute don't match either side.
+			query: `{ !(name = "hello" || span.a = "a") }`,
+			conditions: []Condition{
+				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNotEqual, NewStaticString("a")),
+			},
+			allConditions: true,
+		},
+		{
 			query: `{ !(span.a = "a" || span.a = "c") }`,
 			conditions: []Condition{
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpEqual, NewStaticString("a")),
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpEqual, NewStaticString("c")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNotIn, NewStaticStringArray([]string{"a", "c"})),
+			},
+			allConditions: true,
+		},
+		{
+			// An ordering operator can't be flipped for attributes that may be arrays. The columns
+			// are fetched but nothing is filtered. The operand only limits the fetched types.
+			// The negation is only true for spans that have the attribute, so it stays required.
+			query: `{ !(span.n > 1) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(1)),
+			},
+			allConditions: true,
+		},
+		{
+			query: `{ !(name = "hello" || span.n > 1) }`,
+			conditions: []Condition{
+				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(1)),
+			},
+			allConditions: true,
+		},
+		{
+			// !(a && b) is true for a span with only one of the attributes, when the other comparison is
+			// false, so they can't all be required.
+			query: `{ !(span.m > 1 && span.n > 1) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "m"), OpNone, NewStaticInt(1)),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(1)),
+			},
+			allConditions: false,
+		},
+		{
+			// Spans can be returned for span.n without span.foo being fetched, so its values are
+			// fetched too. Coalescing merges OpNotExists + OpNone into OpNone plus a match-all
+			// intrinsic so spans without span.foo are still returned.
+			query: `{ span.foo = nil || span.n > 3 }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNone),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpGreater, NewStaticInt(3)),
+				newCondition(NewIntrinsic(IntrinsicSpanStartTime), OpNone),
+			},
+			allConditions: false,
+		},
+		{
+			query: `{ !(span.foo != nil) || !(span.n > 3) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "foo"), OpNone),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "n"), OpNone, NewStaticInt(3)),
+				newCondition(NewIntrinsic(IntrinsicSpanStartTime), OpNone),
 			},
 			allConditions: false,
 		},
@@ -493,6 +583,70 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 			assert.Equal(t, tt.conditions, req.Conditions)
 			assert.Nil(t, req.SecondPassConditions)
 			assert.Equal(t, tt.allConditions, req.AllConditions, "FetchSpansRequest.AllConditions")
+		})
+	}
+}
+
+// Without the demorgan rewrite a negation is evaluated by the engine. Existence checks flip
+// directly between OpExists and OpNotExists, and fetchNilCheckedValues adds OpNone when
+// AllConditions is false.
+func TestUnaryOperation_extractConditionsWithoutDeMorgan(t *testing.T) {
+	foo := NewScopedAttribute(AttributeScopeSpan, false, "foo")
+	bar := NewScopedAttribute(AttributeScopeSpan, false, "bar")
+
+	tests := []struct {
+		query         string
+		conditions    []Condition
+		allConditions bool
+	}{
+		{
+			query:         `{ !(span.foo != nil) }`,
+			conditions:    []Condition{newCondition(foo, OpNotExists)},
+			allConditions: true,
+		},
+		{
+			// only true when span.foo is present
+			query:         `{ !(span.foo = nil) }`,
+			conditions:    []Condition{newCondition(foo, OpExists)},
+			allConditions: true,
+		},
+		{
+			query:         `{ !(!(span.foo = nil)) }`,
+			conditions:    []Condition{newCondition(foo, OpNotExists)},
+			allConditions: true,
+		},
+		{
+			// negated AND needs AllConditions=false, so fetchNilCheckedValues + CoalesceConditions
+			// turn span.foo OpNotExists into OpNone plus a match-all intrinsic
+			query: `{ !(span.foo != nil && span.bar = "a") }`,
+			conditions: []Condition{
+				newCondition(foo, OpNone),
+				newCondition(bar, OpNone, NewStaticString("a")),
+				newCondition(NewIntrinsic(IntrinsicSpanStartTime), OpNone),
+			},
+			allConditions: false,
+		},
+		{
+			// double negation flips || back to ||, so a span with only one attribute can match
+			query: `{ !(!(span.a > 1 || span.b > 1)) }`,
+			conditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNone, NewStaticInt(1)),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpNone, NewStaticInt(1)),
+			},
+			allConditions: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			expr, err := Parse(tt.query, WithSkipOptimization(TransformationDeMorgan))
+			require.NoError(t, err)
+
+			subReq := expr.extractConditions(FetchSpansRequest{AllConditions: true})
+			require.Len(t, subReq, 1, "must have only one sub-query")
+			for _, req := range subReq {
+				assert.Equal(t, tt.conditions, req.Conditions)
+				assert.Equal(t, tt.allConditions, req.AllConditions, "FetchSpansRequest.AllConditions")
+			}
 		})
 	}
 }

@@ -52,10 +52,18 @@ func (r RootExpr) validate() error {
 }
 
 func (p Pipeline) validate() error {
-	for _, p := range p.Elements {
-		err := p.validate()
-		if err != nil {
+	seenSelect := false
+	for _, e := range p.Elements {
+		if err := e.validate(); err != nil {
 			return err
+		}
+		switch e.(type) {
+		case SelectOperation:
+			seenSelect = true
+		case *SpansetFilter:
+			if seenSelect {
+				return newUnsupportedError("spanset filter after select")
+			}
 		}
 	}
 	return nil
@@ -245,6 +253,24 @@ func (o *BinaryOperation) validate() error {
 		}
 	}
 
+	// Static on the LHS of ordering comparisons is not flipped during condition extraction
+	// (e.g. `{ 2s < duration }`, `{ 5 > span.num }`).
+	if _, lhsStatic := o.LHS.(Static); lhsStatic {
+		if _, rhsAttr := o.RHS.(Attribute); rhsAttr && o.Op.isOrdering() {
+			return newUnsupportedError("static on lhs of ordering comparison")
+		}
+	}
+
+	// Static boolean operands in || do not fetch all spans or clear AllConditions properly
+	// (e.g. `{ .a || true }`, `{ span.foo = "bar" || true }`).
+	if o.Op == OpOr && o.referencesSpan() {
+		_, lhsStatic := o.LHS.(Static)
+		_, rhsStatic := o.RHS.(Static)
+		if lhsStatic || rhsStatic {
+			return newUnsupportedError("static boolean in OR expression")
+		}
+	}
+
 	// this condition may not be possible to hit since it's not parseable.
 	// however, if we did somehow end up this situation, it would be good to return
 	// a reasonable error
@@ -271,32 +297,79 @@ func (o *BinaryOperation) validate() error {
 }
 
 func (o UnaryOperation) validate() error {
+	if o.Op == OpNot {
+		inner, negated := o.Expression, true
+		for u, ok := inner.(UnaryOperation); ok && u.Op == OpNot; u, ok = inner.(UnaryOperation) {
+			inner, negated = u.Expression, !negated
+		}
+
+		// Validate negated nil/exists checks using their effective operator so validity does not
+		// depend on whether demorgan ran.
+		if u, ok := inner.(UnaryOperation); ok && (u.Op == OpExists || u.Op == OpNotExists) {
+			if negated {
+				u.Op, _ = flipExistsOp(u.Op)
+			}
+			if err := u.validate(); err != nil {
+				return err
+			}
+			if containsEventOrLinkAttr(u.Expression) {
+				return newUnsupportedError("negation of event or link attribute")
+			}
+			return nil
+		}
+
+		if err := inner.validate(); err != nil {
+			return err
+		}
+		if t := inner.impliedType(); t != TypeAttribute && !OpNot.unaryTypesValid(t) {
+			return fmt.Errorf("illegal operation for the given type: %s", o.String())
+		}
+		if containsEventOrLinkAttr(inner) {
+			return newUnsupportedError("negation of event or link attribute")
+		}
+		return nil
+	}
+
 	if err := o.Expression.validate(); err != nil {
 		return err
 	}
 
-	// Disallow intrinsic=nil
-	if o.Op == OpNotExists {
-		if attr, ok := o.Expression.(Attribute); ok {
+	if o.Op == OpExists || o.Op == OpNotExists {
+		attr, ok := o.Expression.(Attribute)
+		if !ok {
+			return newUnsupportedError("nil check on non-attribute expression")
+		}
+		if o.Op == OpNotExists {
 			switch {
 			case attr.Intrinsic != IntrinsicNone:
 				return fmt.Errorf("%s=nil is not valid because intrinsics cannot be nil", attr.String())
 			case attr == NewScopedAttribute(AttributeScopeResource, false, "service.name"):
 				return fmt.Errorf("%s=nil is not valid because resource.service.name cannot be nil", attr.String())
+			case attr.Scope == AttributeScopeNone:
+				return newUnsupportedError("unscoped attribute nil check")
+			case attr.isEventOrLink():
+				return newUnsupportedError("event or link attribute nil check")
 			}
 		}
 	}
 
-	t := o.Expression.impliedType()
-	if t == TypeAttribute {
-		return nil
-	}
-
-	if !o.Op.unaryTypesValid(t) {
+	if t := o.Expression.impliedType(); t != TypeAttribute && !o.Op.unaryTypesValid(t) {
 		return fmt.Errorf("illegal operation for the given type: %s", o.String())
 	}
 
 	return nil
+}
+
+func containsEventOrLinkAttr(e FieldExpression) bool {
+	switch e := e.(type) {
+	case Attribute:
+		return e.isEventOrLink()
+	case *BinaryOperation:
+		return containsEventOrLinkAttr(e.LHS) || containsEventOrLinkAttr(e.RHS)
+	case UnaryOperation:
+		return containsEventOrLinkAttr(e.Expression)
+	}
+	return false
 }
 
 func (s Static) validate() error {

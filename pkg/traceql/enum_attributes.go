@@ -155,6 +155,52 @@ var (
 	IntrinsicSpanMultiplierAttribute         = NewIntrinsic(IntrinsicSpanMultiplier)
 )
 
+type intrinsicMeta struct {
+	scope AttributeScope
+	typ   StaticType
+}
+
+// intrinsicMetadata maps each intrinsic backed by storage column(s) to its scope and value type.
+// Virtual/unimplemented intrinsics (IntrinsicParent, IntrinsicServiceStats) are omitted.
+var intrinsicMetadata = map[Intrinsic]intrinsicMeta{
+	// Trace level
+	IntrinsicTraceRootService: {AttributeScopeTrace, TypeString},
+	IntrinsicTraceRootSpan:    {AttributeScopeTrace, TypeString},
+	IntrinsicTraceDuration:    {AttributeScopeTrace, TypeDuration},
+	IntrinsicTraceID:          {AttributeScopeTrace, TypeString},
+	IntrinsicTraceStartTime:   {AttributeScopeTrace, TypeDuration},
+
+	// Scope (instrumentation) level
+	IntrinsicInstrumentationName:    {AttributeScopeInstrumentation, TypeString},
+	IntrinsicInstrumentationVersion: {AttributeScopeInstrumentation, TypeString},
+
+	// Span level
+	IntrinsicName:                 {AttributeScopeSpan, TypeString},
+	IntrinsicStatus:               {AttributeScopeSpan, TypeStatus},
+	IntrinsicStatusMessage:        {AttributeScopeSpan, TypeString},
+	IntrinsicDuration:             {AttributeScopeSpan, TypeDuration},
+	IntrinsicKind:                 {AttributeScopeSpan, TypeKind},
+	IntrinsicSpanID:               {AttributeScopeSpan, TypeString},
+	IntrinsicParentID:             {AttributeScopeSpan, TypeString},
+	IntrinsicSpanStartTime:        {AttributeScopeSpan, TypeDuration},
+	IntrinsicNestedSetLeft:        {AttributeScopeSpan, TypeInt},
+	IntrinsicNestedSetRight:       {AttributeScopeSpan, TypeInt},
+	IntrinsicNestedSetParent:      {AttributeScopeSpan, TypeInt},
+	IntrinsicStructuralDescendant: {AttributeScopeSpan, TypeNil},
+	IntrinsicStructuralChild:      {AttributeScopeSpan, TypeNil},
+	IntrinsicStructuralSibling:    {AttributeScopeSpan, TypeNil},
+	IntrinsicChildCount:           {AttributeScopeSpan, TypeInt},
+	IntrinsicSpanMultiplier:       {AttributeScopeSpan, TypeFloat},
+
+	// Event level
+	IntrinsicEventName:           {AttributeScopeEvent, TypeString},
+	IntrinsicEventTimeSinceStart: {AttributeScopeEvent, TypeDuration},
+
+	// Link level
+	IntrinsicLinkTraceID: {AttributeScopeLink, TypeString},
+	IntrinsicLinkSpanID:  {AttributeScopeLink, TypeString},
+}
+
 func (i Intrinsic) String() string {
 	switch i {
 	case IntrinsicNone:

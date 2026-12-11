@@ -19,7 +19,6 @@ valid:
   - '{ .a }'
   - '{ !.a }'
   - '{ .a && false }'
-  - '{ .a || true }'
   - '{ .a = 2 }'
   - '{ .a != 2 }'
   - '{ .a > 2 }'
@@ -33,7 +32,6 @@ valid:
   - '{ .a != "test" }'
   - '{ resource.a != 3 }'
   - '{ span.a != 3 }'
-  - '{ !("test" != .c || ((true && .b) || 3 < .a)) }'
   - '{ status = ok }'
   - '{ status = unset }'
   - '{ status = error }'
@@ -309,6 +307,48 @@ valid:
   - '{ nil = nil }'
   - '{ .foo != nil }'
   - '{ name != nil }'
+  - '{ span.foo = nil }'
+  - '{ resource.foo = nil }'
+  - '{ span.foo = nil || span.foo = span.bar }'
+  - '{ span.foo = nil || duration * 2 > 3s }'
+  # negations - unambiguously fixed
+  - '{ !(duration > 1s) }'
+  - '{ !(name = "foo") }'
+  - '{ !(status = error) }'
+  - '{ !(kind = server) }'
+  - '{ !(trace:rootName = "root") }'
+  - '{ !(instrumentation:name = "grpc") }'
+  - '{ !(resource.service.name = "svc") }'
+  - '{ !(span.foo = "bar") }'
+  - '{ !(span.foo != "bar") }'
+  - '{ !(span.foo =~ "b.*") }'
+  - '{ !(span.foo !~ "b.*") }'
+  - '{ !(span.num > 15) }'
+  - '{ !(span.num <= 15) }'
+  - '{ !(span.foo = "bar" || span.foo = "baz") }'
+  - '{ !(span.foo = "bar" && span.num = 10) }'
+  - '{ !(span.foo =~ "b.*" || span.foo =~ "q.*") }'
+  - '{ !(span.foo != nil) }'
+  - '{ !(span.foo = nil) }'
+  - '{ !(!(span.foo = nil)) }'
+  - '{ !(!(span.a > 1 || span.b > 1)) }'
+  - '{ !(!(span.a = span.b || span.c = span.d)) }'
+  - '{ !(.foo = nil) }'
+  - '{ !(name = nil) }'
+  - '{ !span.flag }'
+  - '{ !span.flag || span.other = "yes" }'
+  # event and link != / !~ (per-event/link semantics)
+  - '{ event.exception.message != "boom" }'
+  - '{ event.exception.message !~ "boom.*" }'
+  - '{ event:name != "exception" }'
+  - '{ event:name !~ "exc.*" }'
+  - '{ link.rel != "child" }'
+  - '{ link.rel !~ "child.*" }'
+  - '{ link:traceID != "abc" }'
+  - '{ !(span.num * 2 > 25) }'
+  - '{ !(span.num + 5 = 15) }'
+  - '{ !(span.foo = span.other) }'
+  - '{ name = "root" } >> { !(span.foo = "baz") }'
 
 # parse_fails throw an error when parsing
 parse_fails:
@@ -448,8 +488,11 @@ validate_fails:
   - '{ "foo" = span:childCount }' # string comparison with int is invalid
   - '{ span:status = nil }' # Intrinsics cannot be nil
   - '{ nil = span:status }' # Intrinsics cannot be nil
+  - '{ !(name != nil) }' # Intrinsics cannot be nil
+  - '{ !(span:status != nil) }' # Intrinsics cannot be nil
   - '{ resource.service.name = nil }' # special attribute resource.service.name cannot be nil
   - '{ nil = resource.service.name }' # special attribute resource.service.name cannot be nil
+  - '{ !(resource.service.name != nil) }' # special attribute resource.service.name cannot be nil
   # invalid regexes
   - '{ span.foo =~ "[" }'
   - '{ span.foo !~ "[" }'
@@ -529,6 +572,42 @@ unsupported:
   - '({ true } | count()) * ({ true } | count()) < ({ true } | count()) / ({ true } | count())'
   - '({ .http.status = 200 } | count()) + ({ name = `foo` } | avg(duration)) = 2'
   - '({ .a } | count()) > ({ .b } | count())'
+  # unscoped nil checks - will be valid when supported
+  - '{ .foo = nil }'
+  - '{ nil = .foo }'
+  - '{ !(.foo != nil) }'
+  - '{ !(!(.foo = nil)) }'
+  # nil checks on non-attribute expressions - will be valid when supported
+  - '{ (span.a + 1) = nil }'
+  - '{ (span.a + 1) != nil }'
+  - '{ !((span.a + 1) != nil) }'
+  # static on lhs of ordering comparisons - will be valid when supported
+  - '{ 2s < duration }'
+  - '{ 2s <= duration }'
+  - '{ 5 > span.num }'
+  - '{ 5 >= span.num }'
+  - '{ !(2s < duration) }'
+  - '{ !("test" != .c || ((true && .b) || 3 < .a)) }'
+  # static boolean in OR expressions - will be valid when supported
+  - '{ .a || true }'
+  - '{ true || .a }'
+  - '{ false || .a }'
+  - '{ span.foo = "bar" || true }'
+  # spanset filter after select - will be valid when supported
+  - '{} | select(span.foo) | { span.foo = "bar" }'
+  - '{ name != "" } | select(span.foo) | { !(span.foo = "bar") }'
+  - '{ name != "" } | select(span.foo) | { span.foo = nil }'
+  # event and link negations (!) and nil checks - will be valid when supported
+  - '{ event.exception.message = nil }'
+  - '{ link.rel = nil }'
+  - '{ !(event.exception.message = "boom") }'
+  - '{ !(event:name = "exception") }'
+  - '{ !(event:name =~ "exc.*") }'
+  - '{ !(link.rel = "child") }'
+  - '{ !(event.exception.message != nil) }'
+  - '{ !(event.exception.message = nil) }'
+  - '{ !(link.rel != nil) }'
+  - '{ !(link.rel = nil) }'
 
 # parsed and the ast is dumped to stdout. this is a debugging tool
 dump:

@@ -12,6 +12,7 @@ import (
 	commonv1 "github.com/grafana/tempo/v3/pkg/tempopb/common/v1"
 	resourcev1 "github.com/grafana/tempo/v3/pkg/tempopb/resource/v1"
 	tracev1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
+	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/pkg/util"
 )
 
@@ -33,10 +34,11 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 	block := buildVp5Block(t, trace) // build once, reused across every case below
 
 	cases := []struct {
-		name       string
-		query      string
-		structural bool
-		diverges   bool
+		name        string
+		query       string
+		structural  bool
+		unsupported bool
+		diverges    bool
 		// divergent rows pin both sides explicitly (wantSearch = vp5, wantFilter = ours) so a failure shows
 		// which side changed. non-divergent rows leave these nil and just assert filter == vp5.
 		wantSearch []string
@@ -101,15 +103,15 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 		{name: "span exists", query: `{ span.abc = nil }`},
 		{name: "span not-exists", query: `{ span.abc != nil }`},
 		{name: "unscoped not-exists negation", query: `{ .abc != nil }`},
-		{name: "event exists nil", query: `{ event.exception.message = nil }`, diverges: true, wantSearch: hexIDs(ids, "root", "B", "C"), wantFilter: hexIDs(ids, "root", "B", "C", "D")},
+		{name: "event exists nil", query: `{ event.exception.message = nil }`, unsupported: true},
 		{name: "event not-exists nil", query: `{ event.exception.message != nil }`},
-		{name: "event dup key nil", query: `{ event.cache.key = nil }`, diverges: true, wantSearch: hexIDs(ids, "root", "B"), wantFilter: hexIDs(ids, "root", "B", "D")},
-		{name: "link exists nil", query: `{ link.rel = nil }`, diverges: true, wantSearch: nil, wantFilter: hexIDs(ids, "root", "C", "D")},
+		{name: "event dup key nil", query: `{ event.cache.key = nil }`, unsupported: true},
+		{name: "link exists nil", query: `{ link.rel = nil }`, unsupported: true},
 		{name: "link not-exists nil", query: `{ link.rel != nil }`},
 		{name: "instrumentation exists nil", query: `{ instrumentation.telemetry.sdk = nil }`},
 		{name: "instrumentation not-exists nil", query: `{ instrumentation.telemetry.sdk != nil }`},
 		// vp5 storage quirks no engine-evaluate path reproduces.
-		{name: "unscoped not-exists quirk", query: `{ .abc = nil }`, diverges: true, wantSearch: hexIDs(ids, "root", "B", "C", "D"), wantFilter: hexIDs(ids, "root", "D")},
+		{name: "unscoped not-exists quirk", query: `{ .abc = nil }`, unsupported: true},
 		{name: "array member negation string", query: `{ span.tags != "a" }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: nil},
 		{name: "array member negation int", query: `{ span.ports != 80 }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: nil},
 		{name: "array member negation regex", query: `{ span.tags !~ "a.*" }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: nil},
@@ -117,6 +119,14 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.unsupported {
+				_, _, _, _, err := traceql.Compile(tc.query)
+				require.Error(t, err, "traceql.Compile rejects unsupported query %q", tc.query)
+				_, err = Options{Query: tc.query}.Compile()
+				require.Error(t, err, "CompileSpansetFilter rejects unsupported query %q", tc.query)
+				return
+			}
+
 			// ground truth: a real vp5 search over an in-memory block (see vp5_search_test.go).
 			gt := searchVp5Block(t, block, tc.query)
 
@@ -202,9 +212,7 @@ func TestFilterNilExistsMatrix(t *testing.T) {
 func TestFilterUnscopedNilExistsMatrix(t *testing.T) {
 	trace, ids := makeParityTrace()
 	block := buildVp5Block(t, trace)
-	present := hexIDs(ids, "B", "C")   // spans that have abc
-	absent := hexIDs(ids, "root", "D") // spans that do not
-	all := hexIDs(ids, "root", "B", "C", "D")
+	present := hexIDs(ids, "B", "C") // spans that have abc
 
 	t.Run("!= nil matches vp5 (present in, absent out)", func(t *testing.T) {
 		gt := searchVp5Block(t, block, `{ .abc != nil }`)
@@ -216,14 +224,11 @@ func TestFilterUnscopedNilExistsMatrix(t *testing.T) {
 		require.Equal(t, present, matchedHexIDs(out), "the filter must match vp5 for unscoped != nil")
 	})
 
-	t.Run("= nil diverges: vp5 matches all, the filter matches only the absent", func(t *testing.T) {
-		gt := searchVp5Block(t, block, `{ .abc = nil }`)
-		require.Equal(t, all, gt, "vp5 unscoped not-exists quirk matches every span")
-		f, err := Options{Query: `{ .abc = nil }`}.Compile()
-		require.NoError(t, err)
-		out, err := f.Process(trace)
-		require.NoError(t, err)
-		require.Equal(t, absent, matchedHexIDs(out), "the filter returns only spans actually missing abc")
+	t.Run("= nil is rejected as unsupported until unscoped nil checks are fixed", func(t *testing.T) {
+		_, _, _, _, err := traceql.Compile(`{ .abc = nil }`)
+		require.Error(t, err)
+		_, err = Options{Query: `{ .abc = nil }`}.Compile()
+		require.Error(t, err)
 	})
 }
 
