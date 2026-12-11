@@ -78,11 +78,14 @@ const (
 	// default batch max. It is used as the default for producer_max_record_size_bytes; the actual
 	// upper bound is recomputed from the configured batch max in Validate().
 	maxProducerRecordDataBytesLimit = producerBatchMaxBytes - producerBatchOverheadBytes
-	minProducerRecordDataBytesLimit = 1024 * 1024
 
-	// minProducerBatchMaxBytes is the smallest batch max that still fits the record-size floor
-	// plus serialization overhead.
-	minProducerBatchMaxBytes = minProducerRecordDataBytesLimit + producerBatchOverheadBytes
+	// minProducerBatchMaxBytes is the smallest configurable batch max. It matches the franz-go
+	// default batch max, which fits under the Kafka broker default message.max.bytes (1048588).
+	minProducerBatchMaxBytes = 1_000_012
+
+	// minProducerRecordDataBytesLimit is the record-size floor that still fits in the smallest
+	// batch max after serialization overhead.
+	minProducerRecordDataBytesLimit = minProducerBatchMaxBytes - producerBatchOverheadBytes
 
 	// maxProducerBatchMaxBytes caps the configurable batch max at a 100 MiB ceiling.
 	maxProducerBatchMaxBytes = 100 * 1024 * 1024
@@ -96,7 +99,7 @@ var (
 	ErrMissingKafkaTopic                 = errors.New("the Kafka topic has not been configured")
 	ErrInconsistentConsumerLagAtStartup  = errors.New("the target and max consumer lag at startup must be either both set to 0 or to a value greater than 0")
 	ErrInvalidMaxConsumerLagAtStartup    = errors.New("the configured max consumer lag at startup must greater or equal than the configured target consumer lag")
-	ErrInvalidProducerMaxRecordSizeBytes = errors.New("the configured producer max record size bytes is out of the allowed range [1048576, 134217728]")
+	ErrInvalidProducerMaxRecordSizeBytes = errors.New("the configured producer max record size bytes is out of the allowed range")
 	ErrInvalidProducerBatchMaxBytes      = fmt.Errorf("the configured producer batch max bytes must be a value between %d and %d", minProducerBatchMaxBytes, maxProducerBatchMaxBytes)
 	ErrInconsistentSASLCredentials       = errors.New("the SASL username and password must be both configured to enable SASL authentication")
 	ErrInvalidProducerCompression        = errors.New("the configured producer compression must be one of: none, gzip, snappy, lz4, zstd")
