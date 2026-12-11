@@ -223,8 +223,29 @@ func (b *BlockBuilder) starting(ctx context.Context) (err error) {
 	return nil
 }
 
+// failedCycleBackoff spaces out consecutive failed cycles. A failed cycle returns no wait,
+// which would otherwise start the next one immediately: it would re-read the partition from
+// the last committed offset and rebuild and re-upload the block against a backend that is
+// already struggling.
+var failedCycleBackoff = backoff.Config{
+	MinBackoff: 5 * time.Second,
+	MaxBackoff: time.Minute,
+}
+
+// waitAfterCycle returns how long to wait before the next cycle. It keeps the wait the cycle
+// asked for, extended by a jittered backoff while cycles keep failing, and resets that
+// backoff once a cycle succeeds.
+func waitAfterCycle(waitTime time.Duration, err error, failures *backoff.Backoff) time.Duration {
+	if err == nil {
+		failures.Reset()
+		return waitTime
+	}
+	return max(waitTime, failures.NextDelay())
+}
+
 func (b *BlockBuilder) running(ctx context.Context) error {
 	defer close(b.consumeStopped)
+	failures := backoff.New(ctx, failedCycleBackoff)
 	for {
 		// Create a detached context for consume
 		// This is so that when the parent context is canceled and the block builder is stopping,
@@ -238,6 +259,7 @@ func (b *BlockBuilder) running(ctx context.Context) error {
 		if err != nil {
 			level.Error(b.logger).Log("msg", "consumeCycle failed", "err", err)
 		}
+		waitTime = waitAfterCycle(waitTime, err, failures)
 
 		// Always check for cancellation before going to next cycle.
 		// There are cases like when the queue is lagged, that waitTime could be zero.

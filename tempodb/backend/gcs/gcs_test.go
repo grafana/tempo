@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/googleapi"
 	raw "google.golang.org/api/storage/v1"
 
 	"github.com/grafana/tempo/v3/tempodb/backend"
@@ -103,6 +105,88 @@ func TestReadError(t *testing.T) {
 	wups := fmt.Errorf("wups")
 	errB = readError(wups)
 	assert.Equal(t, wups, errB)
+}
+
+// goAwayMsg is the error text observed from the storage front end when it sheds load.
+// The HTTP/2 error type in the standard library is unexported, so it can only be matched by text.
+const goAwayMsg = `http2: server sent GOAWAY and closed the connection; LastStreamID=465, ErrCode=ENHANCE_YOUR_CALM, debug="dos_requested_immediate_goaway"`
+
+func TestThrottleError(t *testing.T) {
+	tooMany := &googleapi.Error{Code: http.StatusTooManyRequests, Body: "<html>429 Too Many Requests</html>"}
+	goAway := &url.Error{Op: "Get", URL: "https://storage.googleapis.com/b/o", Err: errors.New(goAwayMsg)}
+
+	tcs := []struct {
+		name      string
+		in        error
+		throttled bool
+	}{
+		{"nil", nil, false},
+		{"429", tooMany, true},
+		{"wrapped 429", fmt.Errorf("failed to close: %w", tooMany), true},
+		{"goaway enhance your calm", goAway, true},
+		{"wrapped goaway", fmt.Errorf("failed to read tenant index proto: %w", goAway), true},
+		{"500 is not a throttle", &googleapi.Error{Code: http.StatusInternalServerError}, false},
+		{"404 is not a throttle", &googleapi.Error{Code: http.StatusNotFound}, false},
+		{"other goaway is not a throttle", errors.New("http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR"), false},
+		{"plain error", errors.New("wups"), false},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			out := throttleError(tc.in)
+			if tc.in == nil {
+				require.NoError(t, out)
+				return
+			}
+			assert.Equal(t, tc.throttled, errors.Is(out, backend.ErrThrottled))
+			// the original error is never lost, so logs and traces still show the real cause
+			assert.ErrorIs(t, out, tc.in)
+			if !tc.throttled {
+				assert.Equal(t, tc.in, out, "non-throttle errors must pass through unchanged")
+			}
+		})
+	}
+
+	// classification is idempotent
+	once := throttleError(tooMany)
+	assert.Equal(t, once, throttleError(once))
+}
+
+func TestReadError_Throttled(t *testing.T) {
+	out := readError(&googleapi.Error{Code: http.StatusTooManyRequests})
+	assert.ErrorIs(t, out, backend.ErrThrottled)
+	assert.NotErrorIs(t, out, backend.ErrDoesNotExist)
+
+	// not found stays not found and is never reported as a throttle
+	out = readError(storage.ErrObjectNotExist)
+	assert.ErrorIs(t, out, backend.ErrDoesNotExist)
+	assert.NotErrorIs(t, out, backend.ErrThrottled)
+}
+
+// TestWrite_Throttled covers the failure seen in production: the bucket rejects an upload
+// with a 429. The client does not retry an upload with no preconditions, so the error
+// must reach the caller classified as a throttle.
+func TestWrite_Throttled(t *testing.T) {
+	var calls int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`<html><body><h1>429 Too Many Requests</h1><p>This bucket has exceeded its individual request rate (QPS) limit.</p></body></html>`))
+	}))
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	// New confirms the bucket with a GET, which the client retries on 429 without bound,
+	// so skip that and throttle only the upload.
+	_, w, _, err := NewNoConfirm(&Config{BucketName: "blerg", Insecure: true, Endpoint: server.URL})
+	require.NoError(t, err)
+
+	err = w.Write(context.Background(), "index.pb.zst", backend.KeyPath{"tenant"}, strings.NewReader("data"), 4, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, backend.ErrThrottled)
+	var gerr *googleapi.Error
+	require.ErrorAs(t, err, &gerr, "the underlying error must stay reachable")
+	assert.Equal(t, http.StatusTooManyRequests, gerr.Code)
+	assert.GreaterOrEqual(t, atomic.LoadInt32(&calls), int32(1))
 }
 
 func TestObjectConfigAttributes(t *testing.T) {
