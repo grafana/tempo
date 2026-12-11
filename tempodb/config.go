@@ -34,6 +34,12 @@ const (
 	DefaultTolerateConsecutiveErrors      = 1
 	DefaultTolerateTenantFailures         = 1
 
+	// Throttle handling for blocklist polling: how a backend that answers 429 is retried.
+	DefaultBlocklistPollThrottleMaxRetries     = 3
+	DefaultBlocklistPollThrottleMinBackoff     = time.Second
+	DefaultBlocklistPollThrottleMaxBackoff     = 15 * time.Second
+	DefaultBlocklistPollThrottleAttemptTimeout = time.Minute
+
 	DefaultEmptyTenantDeletionAge = 12 * time.Hour
 
 	DefaultPrefetchTraceCount   = 1000
@@ -62,6 +68,11 @@ type Config struct {
 	BlocklistPollJitterMs                  int           `yaml:"blocklist_poll_jitter_ms"`
 	BlocklistPollTolerateConsecutiveErrors int           `yaml:"blocklist_poll_tolerate_consecutive_errors"`
 	BlocklistPollTolerateTenantFailures    int           `yaml:"blocklist_poll_tolerate_tenant_failures"`
+
+	BlocklistPollThrottleMaxRetries     int           `yaml:"blocklist_poll_throttle_max_retries"`
+	BlocklistPollThrottleMinBackoff     time.Duration `yaml:"blocklist_poll_throttle_min_backoff"`
+	BlocklistPollThrottleMaxBackoff     time.Duration `yaml:"blocklist_poll_throttle_max_backoff"`
+	BlocklistPollThrottleAttemptTimeout time.Duration `yaml:"blocklist_poll_throttle_attempt_timeout"`
 
 	EmptyTenantDeletionEnabled bool          `yaml:"empty_tenant_deletion_enabled"`
 	EmptyTenantDeletionAge     time.Duration `yaml:"empty_tenant_deletion_age"`

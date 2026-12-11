@@ -268,6 +268,9 @@ type MockWriter struct {
 	IndexMeta          map[string][]*BlockMeta
 	IndexCompactedMeta map[string][]*CompactedBlockMeta
 	IndexNoCompact     map[string][]UUID
+
+	// WriteTenantIndexFn, if set, runs first. A non-nil error is returned without recording the index.
+	WriteTenantIndexFn func(ctx context.Context, tenantID string) error
 }
 
 func (m *MockWriter) Write(context.Context, string, uuid.UUID, string, []byte, *CacheInfo) error {
@@ -302,7 +305,13 @@ func (m *MockWriter) DeleteNoCompactFlag(context.Context, uuid.UUID, string) err
 	return nil
 }
 
-func (m *MockWriter) WriteTenantIndex(_ context.Context, tenantID string, meta []*BlockMeta, compactedMeta []*CompactedBlockMeta, noCompact []UUID) error {
+func (m *MockWriter) WriteTenantIndex(ctx context.Context, tenantID string, meta []*BlockMeta, compactedMeta []*CompactedBlockMeta, noCompact []UUID) error {
+	if m.WriteTenantIndexFn != nil {
+		if err := m.WriteTenantIndexFn(ctx, tenantID); err != nil {
+			return err
+		}
+	}
+
 	m.Lock()
 	defer m.Unlock()
 

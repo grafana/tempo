@@ -22,7 +22,11 @@ const (
 )
 
 var (
-	ErrDoesNotExist  = fmt.Errorf("does not exist")
+	ErrDoesNotExist = fmt.Errorf("does not exist")
+	// ErrThrottled is returned, wrapping the vendor error, when the backend is shedding load
+	// (for example an HTTP 429, or the connection being closed to slow the client down).
+	// Callers can back off and retry instead of treating it as a hard failure.
+	ErrThrottled     = fmt.Errorf("throttled")
 	ErrEmptyTenantID = fmt.Errorf("empty tenant id")
 	ErrEmptyBlockID  = fmt.Errorf("empty block id")
 	ErrBadSeedFile   = fmt.Errorf("bad seed file")
