@@ -57,6 +57,7 @@ func recordQueryAdditionalMetrics(op string, tenant string, additionalMetrics ma
 	// Counter.Add panics on a negative value; guard since AdditionalMetrics is wire data
 	// (and may come from a cached response) that could be malformed or overflowed.
 	if engineBytes, ok := additionalMetrics[tempopb.AdditionalMetricEngineBytes]; ok && engineBytes >= 0 {
+		frontendTenantSeries.seen(tenant)
 		queryEngineBytes.WithLabelValues(op, tenant).Add(float64(engineBytes))
 	}
 }
