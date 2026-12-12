@@ -121,13 +121,42 @@ func directSpanID(id pcommon.SpanID) []byte {
 	return id[:]
 }
 
+// directKeyValue holds an attribute and its value. directAttributes allocates
+// them for a whole map at once, and the wrappers of its string values too.
+type directKeyValue struct {
+	kv  common.KeyValue
+	val common.AnyValue
+}
+
 func directAttributes(m pcommon.Map) []*common.KeyValue {
 	if m.Len() == 0 {
 		return nil
 	}
+	strCount := 0
+	m.Range(func(_ string, v pcommon.Value) bool {
+		if v.Type() == pcommon.ValueTypeStr {
+			strCount++
+		}
+		return true
+	})
+	var strs []common.AnyValue_StringValue
+	if strCount > 0 {
+		strs = make([]common.AnyValue_StringValue, strCount)
+	}
 	out := make([]*common.KeyValue, 0, m.Len())
+	kvs := make([]directKeyValue, m.Len())
 	m.Range(func(k string, v pcommon.Value) bool {
-		out = append(out, &common.KeyValue{Key: k, Value: directValue(v)})
+		e := &kvs[len(out)]
+		if v.Type() == pcommon.ValueTypeStr {
+			str := &strs[0]
+			strs = strs[1:]
+			str.StringValue = v.Str()
+			e.val.Value = str
+		} else {
+			setDirectValue(&e.val, v)
+		}
+		e.kv = common.KeyValue{Key: k, Value: &e.val}
+		out = append(out, &e.kv)
 		return true
 	})
 	return out
@@ -135,6 +164,11 @@ func directAttributes(m pcommon.Map) []*common.KeyValue {
 
 func directValue(v pcommon.Value) *common.AnyValue {
 	out := &common.AnyValue{}
+	setDirectValue(out, v)
+	return out
+}
+
+func setDirectValue(out *common.AnyValue, v pcommon.Value) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		out.Value = &common.AnyValue_StringValue{StringValue: v.Str()}
@@ -164,7 +198,6 @@ func directValue(v pcommon.Value) *common.AnyValue {
 		}
 		out.Value = &common.AnyValue_ArrayValue{ArrayValue: arr}
 	}
-	return out
 }
 
 func directEntityRefs(r pcommon.Resource) []*common.EntityRef {
