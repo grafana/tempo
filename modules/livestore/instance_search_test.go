@@ -333,6 +333,19 @@ func TestSearchTagValuesV2CacheKeyIncludesLimits(t *testing.T) {
 	require.NotEqual(t, base, withStale, "cache key must vary with StaleValueThreshold")
 }
 
+// TestSearchTagValuesV2CacheKeyEmptyAttributeName ensures a query on an empty
+// attribute name gets its own disk-cache key. The key is built from the query's
+// string form, which used to drop the empty name and then fail to parse, so the
+// query fell back to the unfiltered request's key and shared its cache entry.
+func TestSearchTagValuesV2CacheKeyEmptyAttributeName(t *testing.T) {
+	const limit = 500000
+	unfiltered := searchTagValuesV2CacheKey(&tempopb.SearchTagValuesRequest{TagName: "span.foo"}, limit, "p")
+	for _, q := range []string{`{ span."" = "z" }`, `{ resource."" = "z" }`, `{ ."" = "z" }`} {
+		filtered := searchTagValuesV2CacheKey(&tempopb.SearchTagValuesRequest{TagName: "span.foo", Query: q}, limit, "p")
+		require.NotEqual(t, unfiltered, filtered, "query %s must not share the unfiltered cache key", q)
+	}
+}
+
 // BenchmarkLocalBlockSearchTagValuesV2Limit measures the block scan cost saved
 // by the per-request count limit (MaxTagValues) and stale-value threshold on the
 // unfiltered tag-value path. The "unlimited" case reflects production behavior
