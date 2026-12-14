@@ -117,14 +117,8 @@ func TestOverridesAPI_POST(t *testing.T) {
 			require.NotEmpty(t, etag)
 			require.NoError(t, err)
 
-			// try to create config again with If-Match 0. The limits differ, on S3 a write with
-			// the stored content succeeds.
-			newLimits := &client.Limits{
-				CostAttribution: client.CostAttribution{
-					Dimensions: &map[string]string{"host.name": "host_name"},
-				},
-			}
-			etag2, err2 := apiClient.SetOverrides(newLimits, "0")
+			// try to create config again with If-Match 0
+			etag2, err2 := apiClient.SetOverrides(limits, "0")
 			require.Empty(t, etag2)
 			require.ErrorContains(t, err2, "failed with response: 412 body: version does not match")
 		})
@@ -142,14 +136,8 @@ func TestOverridesAPI_POST(t *testing.T) {
 			require.NotEmpty(t, etag)
 			require.NoError(t, err)
 
-			// Try to update with wrong version. The limits differ, on S3 a write with the stored
-			// content succeeds.
-			newLimits := &client.Limits{
-				MetricsGenerator: client.LimitsMetricsGenerator{
-					DisableCollection: boolPtr(true),
-				},
-			}
-			etag2, err2 := apiClient.SetOverrides(newLimits, "made-up-etag-value")
+			// Try to update with wrong version
+			etag2, err2 := apiClient.SetOverrides(limits, "made-up-etag-value")
 			require.Empty(t, etag2)
 			require.ErrorContains(t, err2, "failed with response: 412 body: version does not match")
 		})

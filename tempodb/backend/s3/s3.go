@@ -661,7 +661,8 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 		return "", fmt.Errorf("error reading object content: %w", err)
 	}
 
-	info, err := rw.putObject(derivedCtx, name, keypath, bytes.NewReader(body), int64(len(body)), options)
+	putCtx, attempts := withAttemptCounter(derivedCtx)
+	info, err := rw.putObject(putCtx, name, keypath, bytes.NewReader(body), int64(len(body)), options)
 	if err == nil {
 		return backend.Version(info.ETag), nil
 	}
@@ -669,8 +670,11 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 	err = conditionalWriteError(err, version)
 	switch {
 	case errors.Is(err, backend.ErrVersionDoesNotMatch):
-		if current, ok := rw.confirmWrite(derivedCtx, name, keypath, body); ok {
-			return current, nil
+		// a retry fails its preconditions if an earlier attempt was applied
+		if attempts.Load() > 1 {
+			if current, ok := rw.confirmWrite(derivedCtx, name, keypath, body); ok {
+				return current, nil
+			}
 		}
 	case errors.Is(err, errConditionalWritesUnsupported):
 		// The backend supported preconditions when it was probed but doesn't anymore. This

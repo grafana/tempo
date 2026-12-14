@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-kit/log/level"
@@ -127,6 +129,14 @@ func (rw *readerWriter) sendProbe(ctx context.Context, keypath backend.KeyPath) 
 	default:
 		return conditionalWritesUnknown, "could not determine if the s3 backend supports conditional writes, versioned writes are best-effort", err
 	}
+}
+
+// withAttemptCounter counts the requests sent with ctx, which minio retries.
+func withAttemptCounter(ctx context.Context) (context.Context, *atomic.Int32) {
+	var attempts atomic.Int32
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { attempts.Add(1) },
+	}), &attempts
 }
 
 // confirmWrite returns the version of the object if it has the content of body. When a write is

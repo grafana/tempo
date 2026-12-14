@@ -227,9 +227,10 @@ If the backend doesn't honor them, for example on some S3-compatible servers,
 Tempo logs a warning and checks the version before the write instead.
 In that case, concurrent requests that modify the same overrides at the same time can overwrite each other.
 Tempo checks the backend again at most every 30 minutes, in case the result was caused by a transient error.
-When a conditional write fails because of the version, but the stored overrides already have the content of the request,
-the request succeeds.
-This covers writes that S3 applied but whose response was lost.
+If S3 applies a write but its response is lost, the client retries it,
+and the retry fails because of the version.
+In that case, Tempo compares the stored overrides with the request,
+and the request succeeds if they match.
 Azure Blob Storage and deleting overrides on S3 also check the version before the change, without an atomic guarantee.
 
 ### Conflicting runtime overrides check

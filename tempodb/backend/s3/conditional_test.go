@@ -512,18 +512,30 @@ func TestWriteVersionedContentAlreadyStored(t *testing.T) {
 
 	v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.NoError(t, err)
-	v2, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
 	require.NoError(t, err)
 
-	// the object already has the content, so the write is reported as applied
-	got, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
-	require.NoError(t, err)
-	assert.Equal(t, v2, got)
-
-	// the object can't be read back to compare it
-	f.setFailGets(true)
+	// the object already has the content, but the write wasn't retried, so the version mismatch
+	// is returned without reading the object
+	f.reset()
 	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
 	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, backend.VersionNew)
+	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	assert.Empty(t, f.recorded(http.MethodGet))
+}
+
+func TestWriteVersionedLostResponseReadFails(t *testing.T) {
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	rw := newProbedReaderWriter(t, f, cfg)
+
+	// the retry of the write fails its preconditions, and the object can't be read back to compare it
+	f.setMode(modeLoseResponse)
+	f.setFailGets(true)
+	_, err := rw.WriteVersioned(context.Background(), "overrides.json", backend.KeyPath{"overrides", "tenant"}, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	assert.Len(t, f.recorded(http.MethodPut), 2, "minio didn't retry the write")
+	assert.NotEmpty(t, f.recorded(http.MethodGet), "the object wasn't read back")
 }
 
 func TestWriteVersionedFallsBackWhenProbeFails(t *testing.T) {
