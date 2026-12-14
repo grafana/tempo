@@ -62,18 +62,11 @@ func (c *attributeIndexTopologyCache) load(ctx context.Context, reader *attribut
 			return entry.data, nil
 		}
 	}
-	if int(rgIdx) >= len(reader.directory.RowGroupMetas) {
-		return nil, fmt.Errorf("attribute index row group %d out of bounds", rgIdx)
-	}
-	rgMeta := &reader.directory.RowGroupMetas[rgIdx]
-	compressed, err := reader.readRange(ctx, rgMeta.TopologyOffset, rgMeta.TopologyLength)
+	compressed, rawLen, err := reader.loadCompressedTopology(ctx, rgIdx)
 	if err != nil {
-		return nil, fmt.Errorf("reading topology for row group %d: %w", rgIdx, err)
+		return nil, err
 	}
-	if attributeIndexChecksum(compressed) != rgMeta.TopologyChecksum {
-		return nil, fmt.Errorf("topology checksum mismatch for row group %d", rgIdx)
-	}
-	topo, err := decodeAttributeIndexTopologyForScope(compressed, rgMeta.TopologyRawLength, scope)
+	topo, err := decodeAttributeIndexTopologyForScope(compressed, rawLen, scope)
 	if err != nil {
 		return nil, err
 	}

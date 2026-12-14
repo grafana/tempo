@@ -1500,18 +1500,27 @@ func TestAttributeIndexTopologyScopeDecodeAndQueryCache(t *testing.T) {
 	require.Same(t, spanTopo, resTopo)
 	require.Equal(t, int64(1), counting.indexGets.Load())
 
-	// Higher scope upgrades the query cache entry.
+	// Higher scope upgrades the query cache entry using cached compressed topology (zero extra backend I/O).
 	evTopo, err := cache.load(ctx, reader, 0, attributeIndexScopeEvent)
 	require.NoError(t, err)
 	require.NotEmpty(t, evTopo.spanFirstEvent)
 	require.Nil(t, evTopo.spanFirstLink, "event-scoped decode should omit spanFirstLink")
-	require.Equal(t, int64(2), counting.indexGets.Load())
+	require.Equal(t, int64(1), counting.indexGets.Load())
 
 	linkTopo, err := cache.load(ctx, reader, 0, attributeIndexScopeLink)
 	require.NoError(t, err)
 	require.NotEmpty(t, linkTopo.spanFirstEvent)
 	require.NotEmpty(t, linkTopo.spanFirstLink)
-	require.Equal(t, int64(3), counting.indexGets.Load())
+	require.Equal(t, int64(1), counting.indexGets.Load())
+
+	// A separate query reuses the reader's compressed topology cache with zero backend I/O
+	// while decoding into its own query-scoped instance (no decoded slice retention on reader).
+	cache2 := newAttributeIndexTopologyCache()
+	spanTopo2, err := cache2.load(ctx, reader, 0, attributeIndexScopeSpan)
+	require.NoError(t, err)
+	require.NotSame(t, spanTopo, spanTopo2)
+	require.Nil(t, spanTopo2.spanFirstEvent)
+	require.Equal(t, int64(1), counting.indexGets.Load())
 }
 
 func TestRequestMayUseAttributeIndex(t *testing.T) {

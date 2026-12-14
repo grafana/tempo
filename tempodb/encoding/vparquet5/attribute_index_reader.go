@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -23,6 +24,12 @@ type attributeIndexReader struct {
 	directorySize uint64
 	bytesRead     atomic.Uint64
 
+	// Compressed per-row-group topology cache (~14 MB for a 3.75 GB block vs ~620 MB decoded).
+	// Avoids repeated backend range reads across queries while keeping decoded []uint32 slices
+	// strictly query-scoped on attributeIndexTopologyCache.
+	compressedTopoMu    sync.RWMutex
+	compressedTopoCache map[uint32][]byte
+
 	// Iterator planner telemetry counters.
 	iteratorsChosen          atomic.Uint64
 	iteratorsPrunedEmpty     atomic.Uint64
@@ -30,6 +37,40 @@ type attributeIndexReader struct {
 	dedicatedPrunedClean     atomic.Uint64
 	runsDictPruned           atomic.Uint64
 	unscopedNarrowed         atomic.Uint64
+}
+
+func (i *attributeIndexReader) loadCompressedTopology(ctx context.Context, rgIdx uint32) ([]byte, uint64, error) {
+	if int(rgIdx) >= len(i.directory.RowGroupMetas) {
+		return nil, 0, fmt.Errorf("attribute index row group %d out of bounds", rgIdx)
+	}
+	rgMeta := &i.directory.RowGroupMetas[rgIdx]
+
+	i.compressedTopoMu.RLock()
+	if compressed, ok := i.compressedTopoCache[rgIdx]; ok {
+		i.compressedTopoMu.RUnlock()
+		return compressed, rgMeta.TopologyRawLength, nil
+	}
+	i.compressedTopoMu.RUnlock()
+
+	compressed, err := i.readRange(ctx, rgMeta.TopologyOffset, rgMeta.TopologyLength)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading topology for row group %d: %w", rgIdx, err)
+	}
+	if attributeIndexChecksum(compressed) != rgMeta.TopologyChecksum {
+		return nil, 0, fmt.Errorf("topology checksum mismatch for row group %d", rgIdx)
+	}
+
+	i.compressedTopoMu.Lock()
+	if i.compressedTopoCache == nil {
+		i.compressedTopoCache = make(map[uint32][]byte, len(i.directory.RowGroupMetas))
+	}
+	if existing, ok := i.compressedTopoCache[rgIdx]; ok {
+		i.compressedTopoMu.Unlock()
+		return existing, rgMeta.TopologyRawLength, nil
+	}
+	i.compressedTopoCache[rgIdx] = compressed
+	i.compressedTopoMu.Unlock()
+	return compressed, rgMeta.TopologyRawLength, nil
 }
 
 func (i *attributeIndexReader) hasIterators() bool {
