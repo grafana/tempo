@@ -869,9 +869,9 @@ func createCore(cfg *Config, hedge bool, wrap TransportWrapper) (*minio.Core, er
 		customTransport.TLSClientConfig = tlsConfig
 	}
 
-	var base http.RoundTripper = customTransport
+	var base http.RoundTripper = attemptCountingTransport{next: customTransport}
 	if wrap != nil {
-		base = wrap(customTransport, creds)
+		base = wrap(base, creds)
 	}
 
 	// add instrumentation

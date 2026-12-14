@@ -187,6 +187,62 @@ func TestVersionedConditionalWrites(t *testing.T) {
 	assert.Equal(t, 1, bucket.conditionalPuts())
 }
 
+// TestVersionedConflictWithNewSession tests that a session created during a conditional write
+// isn't mistaken for a retry of the write, which would make a conflict succeed when the object
+// has the content of the request.
+func TestVersionedConflictWithNewSession(t *testing.T) {
+	bucket, server := newFakeBucket(t)
+	bucket.update(func(b *fakeBucket) {
+		b.conditional = true
+		// shorter than the leeway of the transport, so every request creates a session
+		b.sessionLifetime = 30 * time.Second
+	})
+
+	ctx := context.Background()
+	rw, err := NewVersionedReaderWriter(fakeConfig(server))
+	require.NoError(t, err)
+
+	const name = "overrides.json"
+	keypath := backend.KeyPath{"overrides", "tenant"}
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.NoError(t, err)
+
+	sessions := bucket.createdSessions()
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, "made-up")
+	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	assert.Greater(t, bucket.createdSessions(), sessions, "the writes didn't create sessions")
+}
+
+// TestVersionedLostResponse tests that a conditional write that was applied, but whose retry
+// failed its preconditions because the response was lost, succeeds.
+func TestVersionedLostResponse(t *testing.T) {
+	bucket, server := newFakeBucket(t)
+	bucket.update(func(b *fakeBucket) { b.conditional = true })
+
+	ctx := context.Background()
+	rw, err := NewVersionedReaderWriter(fakeConfig(server))
+	require.NoError(t, err)
+
+	const name = "overrides.json"
+	keypath := backend.KeyPath{"overrides", "tenant"}
+
+	// the retry of the write fails because the object exists. Updates aren't tested, objects of
+	// the fake bucket all have the same ETag.
+	bucket.update(func(b *fakeBucket) { b.loseResponses = 1 })
+	version, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, backend.VersionNew)
+	require.NoError(t, err)
+	assert.Equal(t, backend.Version("etag"), version)
+
+	rc, _, err := rw.ReadVersioned(ctx, name, keypath)
+	require.NoError(t, err)
+	content, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, `{"a":1}`, string(content))
+}
+
 func TestNewConfirmsBucket(t *testing.T) {
 	tests := []struct {
 		name           string

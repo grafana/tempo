@@ -131,12 +131,32 @@ func (rw *readerWriter) sendProbe(ctx context.Context, keypath backend.KeyPath) 
 	}
 }
 
-// withAttemptCounter counts the requests sent with ctx, which minio retries.
+type putAttemptsKey struct{}
+
+// withAttemptCounter counts the PutObject requests sent with ctx, which minio retries. Only
+// requests that reached the backend count, see attemptCountingTransport.
 func withAttemptCounter(ctx context.Context) (context.Context, *atomic.Int32) {
-	var attempts atomic.Int32
-	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	attempts := &atomic.Int32{}
+	return context.WithValue(ctx, putAttemptsKey{}, attempts), attempts
+}
+
+// attemptCountingTransport counts the PutObject requests of contexts from withAttemptCounter. It
+// wraps the transport that sends requests to the network, so it doesn't count requests that
+// transports above it send with the same context, like S3 Express sessions.
+type attemptCountingTransport struct {
+	next http.RoundTripper
+}
+
+func (t attemptCountingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	attempts, ok := req.Context().Value(putAttemptsKey{}).(*atomic.Int32)
+	if !ok || req.Method != http.MethodPut {
+		return t.next.RoundTrip(req)
+	}
+
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
 		WroteHeaders: func() { attempts.Add(1) },
-	}), &attempts
+	})
+	return t.next.RoundTrip(req.WithContext(ctx))
 }
 
 // confirmWrite returns the version of the object if it has the content of body. When a write is

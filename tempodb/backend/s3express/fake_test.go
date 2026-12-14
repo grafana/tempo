@@ -60,6 +60,9 @@ type fakeBucket struct {
 	fail func(r *http.Request) *fakeError
 	// conditional makes the bucket honour the If-Match and If-None-Match headers of PutObject
 	conditional bool
+	// loseResponses is the number of PutObject requests to apply but answer with an error, as if
+	// their response was lost
+	loseResponses int
 
 	objects      map[string][]byte
 	uploads      map[string]map[int][]byte
@@ -240,6 +243,11 @@ func (b *fakeBucket) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.objects[key] = body
+		if b.loseResponses > 0 {
+			b.loseResponses--
+			writeS3Error(w, http.StatusInternalServerError, "InternalError", "the response was lost")
+			return
+		}
 		w.Header().Set("ETag", `"etag"`)
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:
 		b.getObject(w, r, key)
