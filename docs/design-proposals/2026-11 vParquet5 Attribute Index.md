@@ -1,7 +1,7 @@
 ---
 Author: Mario Rodríguez (@mapno)
 Created: November 2026
-Last updated: 2026-12-01
+Last updated: 2026-12-14
 ---
 
 # vParquet5 Attribute Index
@@ -61,6 +61,13 @@ The file is built from a few simple pieces.
   A run is usually dictionary-encoded:
   a small list of the distinct values (`GET`, `POST`, `PUT`)
   followed by compact codes recording where each value appears.
+  When a flush spans multiple row groups,
+  each dictionary entry also carries a compact per-value row-group bitset
+  so sharded lookups know which values appear in a job's row groups
+  without scanning the full value stream.
+  Dedicated-column runs (`run.Column && run.Dictionary`) are stored dictionary-only,
+  omitting value codes and postings completely
+  because dedicated-column iterators stay on Parquet.
   A key's runs within a flush are contiguous,
   so one read covers all its value types
   without touching any other key.
@@ -150,9 +157,11 @@ and time filters and trace assembly stay in the Parquet iterators.
   listed straight from the directory when the job covers whole flushes,
   or by checking each run's row-group coverage when the job is sharded.
 - **Unfiltered tag values (`SearchTagValues`):**
-  streamed from run dictionaries (or sliced run values when sharded)
-  through the existing callback,
+  streamed from run dictionaries through the existing callback,
   so Tempo still renders, deduplicates, and applies limits.
+  When a job is sharded across a subset of a flush's row groups,
+  per-value row-group bitsets filter the dictionary in memory
+  so both dedicated and generic tag-value lookups avoid scanning `valuesData`.
   A skipped run falls back to `data.parquet`.
 
 ### TraceQL pruning from the directory alone
@@ -174,21 +183,33 @@ These use only the directory and read no runs.
 
 ### Search, TraceQL Metrics, and filtered autocomplete (Milestone 3)
 
+- **Pure-intrinsic fast path:**
+  queries with zero conditions or only intrinsic / `resource.service.name` conditions
+  (such as `{} | rate()`, `rate() by (resource.service.name)`, and drilldown queries)
+  bypass the planner completely without locking or opening `attribute.index`.
 - **Index-backed iterators:**
   an index-backed `parquetquery.Iterator` replaces the Parquet attribute iterator,
   using the same predicates, join modes, and `RowNumber`s.
   Everything above it runs unchanged,
   and one query tree can mix index and Parquet iterators.
   Each iterator reads the run dictionary first
+  (filtering entries against the job's row-group bitset mask when sharded)
   and skips the rest of the run when no dictionary entry matches.
-- **Cost-based choice:**
-  for each iterator, the planner uses the index only when the matching runs (plus topology)
+- **Cost-based choice with dictionary pre-check:**
+  for each iterator,
+  the planner uses the index when the matching runs plus topology
   are smaller than the corresponding Parquet column chunks across the overlapping row groups.
+  When runs plus topology are larger than Parquet,
+  but the query is a selective inner join whose dictionary sections alone are smaller than Parquet,
+  the planner pre-evaluates the dictionaries first:
+  if zero entries match, it returns an empty iterator immediately;
+  otherwise it compares only the surviving run bodies plus matched-row-group topology against Parquet
+  and falls back to Parquet if they are not smaller (reusing the pre-decoded dictionary when chosen).
   It falls back to Parquet immediately if any overlapping run is `Skipped`.
 
 `OpNotExists`, intrinsics, the second pass, and `keyNameIterator` stay on Parquet.
 
-## Row numbers and postings (Milestone 3)
+## Owner-major postings and topology (Milestone 3)
 
 Tag names and values only need to know *which values exist*.
 Search and metrics also need to know *where each value is*:
@@ -196,21 +217,28 @@ the exact span, resource, or scope it belongs to,
 expressed as a `parquetquery.RowNumber`
 (one position per nesting level, each counted within its parent).
 
-Milestone 3 adds this as two new sections,
-gated behind a format feature bit so earlier milestones stay lean:
+Milestone 3 adds this using an **owner-major** layout
+gated behind format feature bits so earlier milestones stay lean:
 
-- **Postings:**
-  each non-skipped run gains lists of the owners that hold each value
-  (owner deltas, attribute indices, and element indices),
-  each compressed independently.
+- **Owner-major postings:**
+  within each non-skipped generic run,
+  entries stay ordered by ascending block-wide owner ordinal
+  (the same stored order as `valuesData`).
+  Each run adds three independently compressed parallel streams:
+  owner deltas (`owners`), attribute indices (`attrIdx`), and array element indices (`elemIdx`).
   They are read only after the dictionary confirms at least one matching value.
+  Because `valuesData` and postings advance in lockstep in ascending owner order,
+  a run streams ascending `RowNumber`s with zero sorting,
+  multiple runs merge via a small k-way merge,
+  and `SeekTo` skips whole row groups using `run.RowGroups`.
 - **Topology:**
   owners are numbered block-wide, in stored order, per scope.
   Small per-row-group offset arrays map each parent to its first child,
   so any owner number converts to an exact `RowNumber` without decoding `data.parquet`.
-
-Because owner numbers and row numbers follow the same stored order,
-entries read in ascending order produce ascending `RowNumber`s with no sorting.
+  Decoded topologies are **query-scoped** (never retained across queries on the reader)
+  and **scope-aware**:
+  resource, instrumentation, and span queries stop decoding after `scopeFirstSpan`,
+  skipping `spanFirstEvent` and `spanFirstLink` to cut per-query topology memory by over half.
 
 ```
 Stored hierarchy in row group 0:
@@ -232,6 +260,27 @@ Worked example — resolving span ordinal 4:
   3. resourceOffsets: 0 <= 1 < 2  ──► trace = 0,    local resource = 1 - 0 = 1
   Result: RowNumber = [trace 0, resource 1, scope 1, span 1]
 ```
+
+## Why owner-major? (Alternatives evaluated)
+
+Before committing to the Milestone 3 layout,
+we prototyped and benchmarked three index architectures side by side
+on a 3.75 GB real-world vParquet5 block
+(311 benchmark cases, 20 shards × 3 repeats, 10 ms / 200 MiB/s simulated object store, 0 equivalence diffs):
+
+| Variant | Layout | Overall wall (p50 sum, 309 non-`traceByID` cases) | Backend bytes | Trade-off |
+| --- | --- | ---: | ---: | --- |
+| Parquet (baseline) | Row-major `data.parquet` | 108.7 s | 6,085 MB | Full generic column scans on attribute queries |
+| **Owner-major** | Values + postings in ascending owner order + topology | **66.2 s (−39%)** | **3,409 MB (−44%)** | Largest end-to-end speedup; zero-sort streaming for equality, regex, `exists`, `select`, `by`, and range predicates |
+| Inverted postings | Value-major dictionary → per-value owner posting lists | 72.6 s (−33%) | 3,578 MB (−41%) | Fast on selective `=` / `IN`, but high-fanout regex, `exists`, `select`, and `by` require merging many posting lists |
+| Row-group bitsets | Dictionary + per-value RG bitsets only (prunes Parquet RGs) | 87.9 s (−19%) | 4,618 MB (−24%) | Smallest index and great for sharded `tagvalues`, but matching RGs still pay full Parquet generic-column scans |
+
+Owner-major won on wall time, CPU (−49%), backend bytes (−44%), and reads (−32%)
+because TraceQL workloads combine selective equality filters with `exists`, `select`, `by`, and regex queries.
+We then folded the two strongest ideas from the other prototypes into owner-major:
+**per-value row-group bitsets** (eliminating `valuesData` scans on sharded `SearchTagValues`
+and allowing dictionary-only dedicated column runs)
+and **high-cardinality run skipping**.
 
 ## Writing and publishing (Milestone 4)
 
@@ -282,9 +331,10 @@ without carrying forward-looking dead code.
 1. **Milestone 1 — Metadata index, CLI, and benchmarks:**
    unfiltered `SearchTags` / `SearchTagValues`,
    skipping high-cardinality runs,
-   offline generation (`tempo-cli gen-key-major-attrindex`),
-   inspection (`view-attribute-index`),
-   a side-by-side `data.parquet` / `attribute.index` heatmap (`view-heatmap --attribute-index`),
+   per-value row-group bitsets and dictionary-only dedicated runs,
+   offline generation (`tempo-cli gen key-major-attr-index`),
+   inspection (`view attribute-index`),
+   a side-by-side `data.parquet` / `attribute.index` heatmap (`view heatmap --attribute-index`),
    and `pkg/benchmark` integration.
 2. **Milestone 2 — TraceQL pruning from the directory:**
    scope narrowing for unscoped filters,
