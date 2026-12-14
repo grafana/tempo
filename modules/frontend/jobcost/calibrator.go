@@ -35,7 +35,7 @@ type calibratorCfg struct {
 	// queryDecay is applied to the samples seen so far with every query.
 	queryDecay float64
 
-	// The ratio is used after minJobs jobs, or after minQueries queries with at least minQueryJobs jobs.
+	// The ratio is used after minJobs jobs, or after minQueries queries and minQueryJobs jobs in total.
 	minJobs, minQueries, minQueryJobs uint64
 }
 

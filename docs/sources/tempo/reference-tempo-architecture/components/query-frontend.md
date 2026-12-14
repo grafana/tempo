@@ -145,8 +145,9 @@ The query-frontend estimates the bytes each querier job reads when it creates th
 The estimate of a job that reads blocks is the bytes of the block range it covers multiplied by a factor, or for trace by ID the number of blocks multiplied by the bytes per block.
 The factors are calibrated with the bytes that finished jobs read.
 A shared factor per operation follows the last 1,000 or so queries of all tenants.
-Each tenant also gets its own factor per operation once it ran 5 queries with at least 10 block jobs, or 100 block jobs.
-A tenant factor follows the last 20 or so queries of the tenant, is limited to between a tenth and 20 times the shared factor and then to `min_factor` and `max_factor`, and replaces the shared factor for the jobs of the tenant.
+Each tenant also gets its own factor per operation once it ran 5 queries and 10 block jobs in total, or 100 block jobs.
+A tenant factor follows the last 20 or so queries of the tenant and replaces the shared factor for the jobs of the tenant.
+It is limited to between a tenth and 20 times the shared factor, and then to `min_factor` and `max_factor`, or for trace by ID to between a tenth and 10 times its initial 128 KiB per block.
 
 To compare the bytes the block jobs of each tenant read with their estimates, divide the two counters. A result above 1 means the jobs read more than estimated:
 
