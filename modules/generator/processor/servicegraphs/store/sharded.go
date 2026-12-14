@@ -1,9 +1,7 @@
 package store
 
 import (
-	"encoding/binary"
 	"hash/maphash"
-	"math/bits"
 	"sync/atomic"
 	"time"
 
@@ -22,9 +20,7 @@ const defaultShards = 32
 // edges, and separately the dropped span sides, across all shards together.
 type Sharded struct {
 	shards []*Store
-	// shift keeps the top log2(len(shards)) bits of an ID hash.
-	shift uint
-	seed  maphash.Seed
+	seed   maphash.Seed
 
 	items        atomic.Int64
 	droppedSides atomic.Int64
@@ -33,21 +29,8 @@ type Sharded struct {
 // NewSharded creates a Sharded store. The arguments mean the same as for
 // NewStore.
 func NewSharded(ttl time.Duration, maxItems int, onComplete, onExpire Callback, droppedSpanSideOverflowCounter prometheus.Counter) *Sharded {
-	return newSharded(defaultShards, ttl, maxItems, onComplete, onExpire, droppedSpanSideOverflowCounter)
-}
-
-// newSharded creates a Sharded store with at least the given number of
-// shards, rounded up to a power of two.
-func newSharded(shards int, ttl time.Duration, maxItems int, onComplete, onExpire Callback, droppedSpanSideOverflowCounter prometheus.Counter) *Sharded {
-	n, shift := 1, uint(64)
-	for n < shards {
-		n <<= 1
-		shift--
-	}
-
 	s := &Sharded{
-		shards: make([]*Store, n),
-		shift:  shift,
+		shards: make([]*Store, defaultShards),
 		seed:   maphash.MakeSeed(),
 	}
 	for i := range s.shards {
@@ -57,22 +40,11 @@ func newSharded(shards int, ttl time.Duration, maxItems int, onComplete, onExpir
 }
 
 // shardFor returns the Store that owns key. Equal keys always pick the same
-// Store, so both halves of an edge, and its dropped sides, meet there.
+// Store, so both halves of an edge, and its dropped sides, meet there. The
+// span ID is part of the key, so the edges of one large trace spread across
+// shards.
 func (s *Sharded) shardFor(key *edgeKey) *Store {
-	var h uint64
-	if key.fallback != "" {
-		h = maphash.String(s.seed, key.fallback)
-	} else {
-		// The rotations keep IDs whose 8-byte words repeat, or are zero, from
-		// cancelling out. Span IDs differ between the edges of one trace, so
-		// they are mixed in too.
-		h = binary.LittleEndian.Uint64(key.traceID[:8])
-		h ^= bits.RotateLeft64(binary.LittleEndian.Uint64(key.traceID[8:]), 21)
-		h ^= bits.RotateLeft64(binary.LittleEndian.Uint64(key.spanID[:]), 42)
-	}
-	// Fibonacci hashing: the multiply carries every bit of h into the top
-	// bits, which pick the shard. A shift of 64 picks shard 0.
-	return s.shards[(h*0x9e3779b97f4a7c15)>>s.shift]
+	return s.shards[maphash.Comparable(s.seed, *key)%uint64(len(s.shards))]
 }
 
 // UpsertEdgeFromBytes is Store.UpsertEdgeFromBytes on the edge's shard.
