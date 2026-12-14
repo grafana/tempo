@@ -1168,3 +1168,518 @@ func BenchmarkAttributeIndexUnknown2(b *testing.B) {
 		})
 	}
 }
+
+func TestAttributeIndexDictRGBitsetsShardedTagValues(t *testing.T) {
+	ctx := context.Background()
+	dcs := backend.DedicatedColumns{
+		{Scope: backend.DedicatedColumnScopeResource, Type: backend.DedicatedColumnTypeString, Name: "env"},
+		{Scope: backend.DedicatedColumnScopeSpan, Type: backend.DedicatedColumnTypeString, Name: "subject"},
+	}
+
+	// Build 4 row groups (2 traces per RG) with RG-distinct values for both dedicated and generic attrs.
+	traces := make([]*Trace, 8)
+	for i := range traces {
+		rg := i / 2
+		traces[i] = &Trace{
+			TraceID: makeTraceID(i),
+			ResourceSpans: []ResourceSpans{{
+				Resource: Resource{
+					ServiceName:         fmt.Sprintf("svc-%d", rg),
+					DedicatedAttributes: DedicatedAttributes{String01: []string{fmt.Sprintf("env-rg-%d", rg)}},
+					Attrs: []Attribute{
+						{Key: "cluster", Value: []string{fmt.Sprintf("cluster-rg-%d", rg)}},
+					},
+				},
+				ScopeSpans: []ScopeSpans{{
+					Spans: []Span{{
+						SpanID:              makeSpanID(i, 0),
+						Name:                "op",
+						DedicatedAttributes: DedicatedAttributes{String01: []string{fmt.Sprintf("subj-rg-%d", rg)}},
+						Attrs: []Attribute{
+							{Key: "region", Value: []string{fmt.Sprintf("region-rg-%d", rg)}},
+						},
+					}},
+				}},
+			}},
+		}
+	}
+
+	pqBlock, idxBlock, counting, idxOpts, _ := buildMultiRGTestBlock(t, traces, 2, dcs, attributeIndexWriterOptions{
+		FlushBudgetBytes:        64 * 1024 * 1024,
+		IncludeIterators:        true,
+		IncludeDictRGBitsets:    true,
+		SkipHighCardinalityRuns: true,
+	})
+
+	reader, err := idxBlock.getAttributeIndex(ctx, idxOpts)
+	require.NoError(t, err)
+	require.True(t, reader.hasDictRGBitsets())
+
+	// Dedicated dictionary runs should be dictionary-only (no values/owners sections).
+	var dedicatedRuns int
+	for _, run := range reader.directory.Runs {
+		if run.Column && run.Dictionary {
+			dedicatedRuns++
+			require.Zero(t, run.ValuesLength, "dedicated run %q should omit valuesData", run.key)
+			require.Zero(t, run.OwnersLength, "dedicated run %q should omit owners", run.key)
+		}
+	}
+	require.Positive(t, dedicatedRuns)
+
+	collectValues := func(blk *backendBlock, tag traceql.Attribute, opts common.SearchOptions) []string {
+		seen := make(map[string]struct{})
+		err := blk.SearchTagValuesV2(ctx, tag, func(v traceql.Static) bool {
+			seen[v.EncodeToString(false)] = struct{}{}
+			return false
+		}, func(uint64) {}, opts)
+		require.NoError(t, err)
+		vals := make([]string, 0, len(seen))
+		for v := range seen {
+			vals = append(vals, v)
+		}
+		slices.Sort(vals)
+		return vals
+	}
+
+	for _, id := range []string{"resource.env", "resource.cluster", "span.subject", "span.region"} {
+		tag := traceql.MustParseIdentifier(id)
+		for rg := range 4 {
+			t.Run(fmt.Sprintf("%s/rg-%d", id, rg), func(t *testing.T) {
+				pqOpts := common.DefaultSearchOptions()
+				pqOpts.StartPage, pqOpts.TotalPages = rg, 1
+				sIdxOpts := idxOpts
+				sIdxOpts.StartPage, sIdxOpts.TotalPages = rg, 1
+
+				counting.reset()
+				want := collectValues(pqBlock, tag, pqOpts)
+				got := collectValues(idxBlock, tag, sIdxOpts)
+				require.Equal(t, want, got)
+				require.Len(t, got, 1)
+				require.Zero(t, counting.parquetGets.Load(), "sharded tagvalues should not fall back to Parquet")
+				require.Equal(t, int64(1), counting.indexGets.Load(), "sharded tagvalues should read dictionary in a single range read")
+			})
+		}
+	}
+}
+
+func TestAttributeIndexSkipHighCardinalityRunsFallback(t *testing.T) {
+	ctx := context.Background()
+	dcs := backend.DedicatedColumns{
+		{Scope: backend.DedicatedColumnScopeSpan, Type: backend.DedicatedColumnTypeString, Name: "ded_unique"},
+	}
+
+	// 80 traces across 4 row groups: unique_id & ded_unique have 80/80 distinct values (>=95%, >=64),
+	// low_card has only 3 distinct values.
+	traces := make([]*Trace, 80)
+	for i := range traces {
+		traces[i] = &Trace{
+			TraceID: makeTraceID(i),
+			ResourceSpans: []ResourceSpans{{
+				Resource: Resource{ServiceName: "svc"},
+				ScopeSpans: []ScopeSpans{{
+					Spans: []Span{{
+						SpanID:              makeSpanID(i, 0),
+						Name:                "op",
+						DedicatedAttributes: DedicatedAttributes{String01: []string{fmt.Sprintf("duid-%03d", i)}},
+						Attrs: []Attribute{
+							{Key: "unique_id", Value: []string{fmt.Sprintf("uid-%03d", i)}},
+							{Key: "low_card", Value: []string{fmt.Sprintf("v-%d", i%3)}},
+						},
+					}},
+				}},
+			}},
+		}
+	}
+
+	pqBlock, idxBlock, _, idxOpts, _ := buildMultiRGTestBlock(t, traces, 20, dcs, attributeIndexWriterOptions{
+		FlushBudgetBytes:        64 * 1024 * 1024,
+		IncludeIterators:        true,
+		IncludeDictRGBitsets:    true,
+		SkipHighCardinalityRuns: true,
+	})
+
+	reader, err := idxBlock.getAttributeIndex(ctx, idxOpts)
+	require.NoError(t, err)
+
+	skippedKeys := make(map[string]bool)
+	for _, run := range reader.directory.Runs {
+		if run.Skipped {
+			skippedKeys[run.key] = true
+			require.Zero(t, run.Length)
+		}
+	}
+	require.True(t, skippedKeys["unique_id"], "generic high-cardinality run should be skipped")
+	require.True(t, skippedKeys["ded_unique"], "dedicated high-cardinality run should be skipped")
+	require.False(t, skippedKeys["low_card"], "low-cardinality run should not be skipped")
+
+	// SearchTagValuesV2 must fall back cleanly to Parquet for skipped runs (both full and sharded).
+	for _, id := range []string{"span.unique_id", "span.ded_unique", "span.low_card"} {
+		tag := traceql.MustParseIdentifier(id)
+		collect := func(blk *backendBlock, opts common.SearchOptions) []string {
+			seen := make(map[string]struct{})
+			require.NoError(t, blk.SearchTagValuesV2(ctx, tag, func(v traceql.Static) bool {
+				seen[v.EncodeToString(false)] = struct{}{}
+				return false
+			}, func(uint64) {}, opts))
+			out := make([]string, 0, len(seen))
+			for v := range seen {
+				out = append(out, v)
+			}
+			slices.Sort(out)
+			return out
+		}
+		require.Equal(t, collect(pqBlock, common.DefaultSearchOptions()), collect(idxBlock, idxOpts), "full %s", id)
+
+		pqShard := common.DefaultSearchOptions()
+		pqShard.StartPage, pqShard.TotalPages = 1, 1
+		idxShard := idxOpts
+		idxShard.StartPage, idxShard.TotalPages = 1, 1
+		require.Equal(t, collect(pqBlock, pqShard), collect(idxBlock, idxShard), "sharded %s", id)
+	}
+
+	// TraceQL Fetch on skipped generic run must fall back to Parquet and return exact matches.
+	countFetchSpans := func(blk *backendBlock, query string, opts common.SearchOptions) int {
+		req := parseTestFetchRequest(query)
+		resp, err := blk.FetchSpans(ctx, req, opts)
+		require.NoError(t, err)
+		defer resp.Results.Close()
+		n := 0
+		for {
+			sp, err := resp.Results.Next(ctx)
+			require.NoError(t, err)
+			if sp == nil {
+				return n
+			}
+			n++
+		}
+	}
+
+	fbBefore := reader.iteratorsFallbackParquet.Load()
+	wantUnique := countFetchSpans(pqBlock, `{ span.unique_id = "uid-042" }`, common.DefaultSearchOptions())
+	gotUnique := countFetchSpans(idxBlock, `{ span.unique_id = "uid-042" }`, idxOpts)
+	require.Equal(t, 1, wantUnique)
+	require.Equal(t, wantUnique, gotUnique)
+	require.Greater(t, reader.iteratorsFallbackParquet.Load(), fbBefore, "skipped generic run must fall back to Parquet")
+
+	wantLow := countFetchSpans(pqBlock, `{ span.low_card = "v-1" }`, common.DefaultSearchOptions())
+	gotLow := countFetchSpans(idxBlock, `{ span.low_card = "v-1" }`, idxOpts)
+	require.Equal(t, wantLow, gotLow)
+}
+
+func TestAttributeIndexCostModelPrecheckDenseRun(t *testing.T) {
+	ctx := context.Background()
+	// Create a block where topology is much larger than resource.attrs (many spans with varied event/link counts)
+	// while resource.env="prod" is the ONLY generic resource attribute on every trace.
+	// That guarantees totalRunBytes + topoBytes >= parquetBytes while dictOnlyBytes < parquetBytes.
+	traces := make([]*Trace, 20)
+	for i := range traces {
+		spans := make([]Span, 400)
+		for j := range spans {
+			spans[j] = Span{
+				SpanID: makeSpanID(i, j),
+				Name:   "op",
+			}
+			// Pseudo-random event/link counts defeat Snappy repetition so topology > resource.attrs Parquet size.
+			h := (i*131 + j*37 + (j * j)) % 7
+			if h == 0 {
+				spans[j].Events = []Event{{Name: "e1"}}
+			} else if h == 1 {
+				spans[j].Events = []Event{{Name: "e1"}, {Name: "e2"}, {Name: "e3"}}
+			}
+			if (i*17+j*29)%5 == 0 {
+				spans[j].Links = []Link{{TraceID: makeTraceID(0), SpanID: makeSpanID(0, 0)}}
+			}
+		}
+		traces[i] = &Trace{
+			TraceID: makeTraceID(i),
+			ResourceSpans: []ResourceSpans{{
+				Resource: Resource{
+					ServiceName: "svc",
+					Attrs: []Attribute{
+						{Key: "env", Value: []string{"prod"}},
+					},
+				},
+				ScopeSpans: []ScopeSpans{{Spans: spans}},
+			}},
+		}
+	}
+
+	pqBlock, idxBlock, counting, idxOpts, _ := buildMultiRGTestBlock(t, traces, 5, backend.DedicatedColumns{}, attributeIndexWriterOptions{
+		FlushBudgetBytes:        64 * 1024 * 1024,
+		IncludeIterators:        true,
+		IncludeDictRGBitsets:    true,
+		SkipHighCardinalityRuns: true,
+	})
+
+	reader, err := idxBlock.getAttributeIndex(ctx, idxOpts)
+	require.NoError(t, err)
+
+	// Confirm test setup satisfies the cost-model pre-check precondition: totalRun + topo >= parquetBytes > dictOnly.
+	pf, _, err := idxBlock.openForSearch(ctx, common.DefaultSearchOptions())
+	require.NoError(t, err)
+	parquetBytes := estimateParquetAttributeBytes(pf, commonSearchRowRange{firstRG: 0, endRG: uint32(len(pf.RowGroups()))}, FieldResourceAttrKey, []string{FieldResourceAttrVal})
+	var topoBytes uint64
+	for _, rg := range reader.directory.RowGroupMetas {
+		topoBytes += rg.TopologyLength
+	}
+	require.GreaterOrEqual(t, topoBytes, parquetBytes, "test setup requires topoBytes >= parquetBytes")
+
+	countFetchSpans := func(blk *backendBlock, query string, opts common.SearchOptions) int {
+		req := parseTestFetchRequest(query)
+		req.AllConditions = true
+		resp, err := blk.FetchSpans(ctx, req, opts)
+		require.NoError(t, err)
+		defer resp.Results.Close()
+		n := 0
+		for {
+			sp, err := resp.Results.Next(ctx)
+			require.NoError(t, err)
+			if sp == nil {
+				return n
+			}
+			n++
+		}
+	}
+
+	// Non-matching value: dictionary pre-check prunes to empty without scanning Parquet or topology!
+	counting.reset()
+	emptyBefore := reader.iteratorsPrunedEmpty.Load()
+	gotAbsent := countFetchSpans(idxBlock, `{ resource.env = "staging" }`, idxOpts)
+	require.Zero(t, gotAbsent)
+	require.Greater(t, reader.iteratorsPrunedEmpty.Load(), emptyBefore, "absent dict value should prune to empty iterator")
+
+	// Matching dense value: must return exact match and fall back to Parquet when surviving body+topo >= parquetBytes.
+	fbBefore := reader.iteratorsFallbackParquet.Load()
+	wantPresent := countFetchSpans(pqBlock, `{ resource.env = "prod" }`, common.DefaultSearchOptions())
+	gotPresent := countFetchSpans(idxBlock, `{ resource.env = "prod" }`, idxOpts)
+	require.Equal(t, 20, wantPresent)
+	require.Equal(t, wantPresent, gotPresent)
+	require.Greater(t, reader.iteratorsFallbackParquet.Load(), fbBefore, "dense matching run with surviving cost >= parquetBytes should fall back to Parquet")
+}
+
+func TestAttributeIndexTopologyScopeDecodeAndQueryCache(t *testing.T) {
+	ctx := context.Background()
+	traces := []*Trace{{
+		TraceID: makeTraceID(0),
+		ResourceSpans: []ResourceSpans{{
+			Resource: Resource{ServiceName: "svc"},
+			ScopeSpans: []ScopeSpans{{
+				Spans: []Span{{
+					SpanID: makeSpanID(0, 0),
+					Name:   "op",
+					Events: []Event{{Name: "ev", Attrs: []Attribute{{Key: "ek", Value: []string{"ev1"}}}}},
+					Links:  []Link{{TraceID: makeTraceID(1), SpanID: makeSpanID(1, 0), Attrs: []Attribute{{Key: "lk", Value: []string{"lv1"}}}}},
+				}},
+			}},
+		}},
+	}}
+
+	_, idxBlock, counting, idxOpts, _ := buildMultiRGTestBlock(t, traces, 1, backend.DedicatedColumns{}, attributeIndexWriterOptions{
+		IncludeIterators:        true,
+		IncludeDictRGBitsets:    true,
+		SkipHighCardinalityRuns: true,
+	})
+	reader, err := idxBlock.getAttributeIndex(ctx, idxOpts)
+	require.NoError(t, err)
+
+	// Scope-aware decoding: span scope omits event/link arrays; event scope decodes events only; link scope decodes all.
+	cache := newAttributeIndexTopologyCache()
+	counting.reset()
+
+	spanTopo, err := cache.load(ctx, reader, 0, attributeIndexScopeSpan)
+	require.NoError(t, err)
+	require.NotEmpty(t, spanTopo.traceFirstResource)
+	require.NotEmpty(t, spanTopo.scopeFirstSpan)
+	require.Nil(t, spanTopo.spanFirstEvent, "span-scoped decode should omit spanFirstEvent")
+	require.Nil(t, spanTopo.spanFirstLink, "span-scoped decode should omit spanFirstLink")
+	require.Equal(t, int64(1), counting.indexGets.Load())
+
+	// Same-or-lower scope reuses query cache with zero additional I/O.
+	resTopo, err := cache.load(ctx, reader, 0, attributeIndexScopeResource)
+	require.NoError(t, err)
+	require.Same(t, spanTopo, resTopo)
+	require.Equal(t, int64(1), counting.indexGets.Load())
+
+	// Higher scope upgrades the query cache entry.
+	evTopo, err := cache.load(ctx, reader, 0, attributeIndexScopeEvent)
+	require.NoError(t, err)
+	require.NotEmpty(t, evTopo.spanFirstEvent)
+	require.Nil(t, evTopo.spanFirstLink, "event-scoped decode should omit spanFirstLink")
+	require.Equal(t, int64(2), counting.indexGets.Load())
+
+	linkTopo, err := cache.load(ctx, reader, 0, attributeIndexScopeLink)
+	require.NoError(t, err)
+	require.NotEmpty(t, linkTopo.spanFirstEvent)
+	require.NotEmpty(t, linkTopo.spanFirstLink)
+	require.Equal(t, int64(3), counting.indexGets.Load())
+}
+
+func TestRequestMayUseAttributeIndex(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		extra []traceql.Condition
+		want  bool
+	}{
+		{name: "empty query", query: `{}`, want: false},
+		{name: "intrinsic status", query: `{ status = error }`, want: false},
+		{name: "intrinsic duration and name", query: `{ duration > 10ms && name = "GET" }`, want: false},
+		{name: "resource service.name filter", query: `{ resource.service.name = "api" }`, want: false},
+		{
+			name:  "rate by resource.service.name",
+			query: `{}`,
+			extra: []traceql.Condition{{Attribute: traceql.MustParseIdentifier("resource.service.name"), Op: traceql.OpNone}},
+			want:  false,
+		},
+		{name: "unscoped service.name", query: `{ .service.name = "api" }`, want: true},
+		{name: "span attribute", query: `{ span.http.method = "GET" }`, want: true},
+		{name: "resource attribute", query: `{ resource.env = "prod" }`, want: true},
+		{
+			name:  "second pass attribute",
+			query: `{ status = error }`,
+			extra: []traceql.Condition{{Attribute: traceql.MustParseIdentifier("span.foo"), Op: traceql.OpNone}},
+			want:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := parseTestFetchRequest(tt.query)
+			if tt.name == "second pass attribute" {
+				req.SecondPassConditions = append(req.SecondPassConditions, tt.extra...)
+			} else {
+				req.Conditions = append(req.Conditions, tt.extra...)
+			}
+			require.Equal(t, tt.want, requestMayUseAttributeIndex(req))
+		})
+	}
+
+	// Verify Fetch and FetchSpans perform zero reads on attribute.index for pure-intrinsic queries.
+	ctx := context.Background()
+	traces := []*Trace{{
+		TraceID: makeTraceID(0),
+		ResourceSpans: []ResourceSpans{{
+			Resource: Resource{ServiceName: "api"},
+			ScopeSpans: []ScopeSpans{{
+				Spans: []Span{{
+					SpanID:     makeSpanID(0, 0),
+					Name:       "GET",
+					StatusCode: 2,
+				}},
+			}},
+		}},
+	}}
+	_, idxBlock, counting, idxOpts, _ := buildMultiRGTestBlock(t, traces, 1, backend.DedicatedColumns{}, attributeIndexWriterOptions{
+		IncludeIterators:        true,
+		IncludeDictRGBitsets:    true,
+		SkipHighCardinalityRuns: true,
+	})
+	counting.reset()
+
+	for _, q := range []string{`{}`, `{ status = error }`, `{ resource.service.name = "api" }`} {
+		req := parseTestFetchRequest(q)
+		resp, err := idxBlock.FetchSpans(ctx, req, idxOpts)
+		require.NoError(t, err)
+		for {
+			sp, err := resp.Results.Next(ctx)
+			require.NoError(t, err)
+			if sp == nil {
+				break
+			}
+		}
+		resp.Results.Close()
+
+		fResp, err := idxBlock.Fetch(ctx, req, idxOpts)
+		require.NoError(t, err)
+		for {
+			tr, err := fResp.Results.Next(ctx)
+			require.NoError(t, err)
+			if tr == nil {
+				break
+			}
+		}
+		fResp.Results.Close()
+	}
+	require.Zero(t, counting.indexGets.Load(), "pure-intrinsic queries must never open or read attribute.index")
+}
+
+func TestAttributeIndexCustomFileName(t *testing.T) {
+	ctx := context.Background()
+	traces := []*Trace{{
+		TraceID: makeTraceID(0),
+		ResourceSpans: []ResourceSpans{{
+			Resource: Resource{ServiceName: "api"},
+			ScopeSpans: []ScopeSpans{{
+				Spans: []Span{{
+					SpanID: makeSpanID(0, 0),
+					Name:   "op",
+					Attrs:  []Attribute{{Key: "custom_key", Value: []string{"custom_val"}}},
+				}},
+			}},
+		}},
+	}}
+
+	var parquetBuf bytes.Buffer
+	schema, _, _ := SchemaWithDynamicChanges(TraceSchemaConfig{})
+	pw := parquet.NewGenericWriter[*Trace](&parquetBuf, schema, parquet.Compression(&parquet.Zstd))
+	_, err := pw.Write(traces)
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+	parquetBytes := parquetBuf.Bytes()
+
+	pf, err := parquet.OpenFile(bytes.NewReader(parquetBytes), int64(len(parquetBytes)))
+	require.NoError(t, err)
+
+	meta := backend.NewBlockMeta("single", uuid.New(), VersionString)
+	meta.Size_ = uint64(len(parquetBytes))
+
+	var indexBuf bytes.Buffer
+	_, err = BuildAttributeIndex(pf, meta, &indexBuf, AttributeIndexBuildOptions{
+		IncludeIterators:        true,
+		IncludeDictRGBitsets:    true,
+		SkipHighCardinalityRuns: true,
+	})
+	require.NoError(t, err)
+
+	const customName = "attribute.owner-major-v2.index"
+	var customReads atomic.Int64
+	reader := &customNameReader{
+		Reader:     &bytesBackendReader{data: parquetBytes},
+		customName: customName,
+		object:     indexBuf.Bytes(),
+		reads:      &customReads,
+	}
+	blk := newBackendBlock(meta, reader)
+
+	opts := common.DefaultSearchOptions()
+	opts.AttributeIndexSize = uint64(indexBuf.Len())
+	opts.AttributeIndexFile = customName
+
+	var got []string
+	err = blk.SearchTagValuesV2(ctx, traceql.MustParseIdentifier("span.custom_key"), func(v traceql.Static) bool {
+		got = append(got, v.EncodeToString(false))
+		return false
+	}, func(uint64) {}, opts)
+	require.NoError(t, err)
+	require.Equal(t, []string{"custom_val"}, got)
+	require.Positive(t, customReads.Load(), "should read from custom attribute index filename")
+}
+
+type customNameReader struct {
+	backend.Reader
+	customName string
+	object     []byte
+	reads      *atomic.Int64
+}
+
+func (r *customNameReader) ReadRange(ctx context.Context, name string, blockID uuid.UUID, tenantID string, offset uint64, buffer []byte, cacheInfo *backend.CacheInfo) error {
+	if name == r.customName {
+		r.reads.Add(1)
+		if offset > uint64(len(r.object)) || len(buffer) > len(r.object)-int(offset) {
+			return io.ErrUnexpectedEOF
+		}
+		copy(buffer, r.object[offset:])
+		return nil
+	}
+	return r.Reader.ReadRange(ctx, name, blockID, tenantID, offset, buffer, cacheInfo)
+}

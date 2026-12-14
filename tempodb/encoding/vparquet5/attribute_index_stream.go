@@ -7,6 +7,10 @@ import (
 
 // streamAttributeIndexRun emits values in [start, end) without allocating an entry slice.
 func streamAttributeIndexRun(payload attributeIndexRunPayload, valueType attributeIndexValueType, dictionary bool, entryCount, start, end uint64, callback func(attributeIndexEntry) bool) (bool, error) {
+	return streamAttributeIndexRunWithBitsets(payload, valueType, dictionary, 0, entryCount, start, end, callback)
+}
+
+func streamAttributeIndexRunWithBitsets(payload attributeIndexRunPayload, valueType attributeIndexValueType, dictionary bool, bitsetBytes int, entryCount, start, end uint64, callback func(attributeIndexEntry) bool) (bool, error) {
 	if entryCount == 0 || entryCount > attributeIndexMaxEntries || start > end || end > entryCount {
 		return false, errors.New("invalid attribute index value range")
 	}
@@ -20,7 +24,7 @@ func streamAttributeIndexRun(payload attributeIndexRunPayload, valueType attribu
 		if err != nil {
 			return false, fmt.Errorf("decoding attribute index dictionary: %w", err)
 		}
-		dictionaryValues, err = decodeAttributeIndexTypedDictionary(data, valueType, entryCount)
+		dictionaryValues, err = decodeAttributeIndexTypedDictionaryWithBitsets(data, valueType, entryCount, bitsetBytes)
 		if err != nil {
 			return false, err
 		}
@@ -65,6 +69,12 @@ func streamAttributeIndexRun(payload attributeIndexRunPayload, valueType attribu
 
 // streamAttributeIndexDictionary emits a dictionary without reading or allocating value codes.
 func streamAttributeIndexDictionary(payload attributeIndexRunPayload, valueType attributeIndexValueType, callback func(attributeIndexEntry) bool) (bool, error) {
+	return streamAttributeIndexDictionaryWithBitsets(payload, valueType, 0, nil, callback)
+}
+
+// streamAttributeIndexDictionaryWithBitsets emits dictionary values, optionally filtering
+// entries to those whose per-value row-group bitset intersects jobMask.
+func streamAttributeIndexDictionaryWithBitsets(payload attributeIndexRunPayload, valueType attributeIndexValueType, bitsetBytes int, jobMask []byte, callback func(attributeIndexEntry) bool) (bool, error) {
 	data, err := decodeAttributeIndexSection(payload.dictionaryData, payload.dictionaryRawLength)
 	if err != nil {
 		return false, fmt.Errorf("decoding attribute index dictionary: %w", err)
@@ -77,10 +87,25 @@ func streamAttributeIndexDictionary(payload attributeIndexRunPayload, valueType 
 	if count == 0 || count > attributeIndexMaxEntries || count > uint64(dictionary.remaining()+1) {
 		return false, errors.New("invalid attribute index dictionary count")
 	}
-	for range count {
+	var bitsets []byte
+	if bitsetBytes > 0 {
+		totalBitsetBytes := int(count) * bitsetBytes
+		if totalBitsetBytes < 0 || totalBitsetBytes > dictionary.remaining() {
+			return false, errors.New("attribute index dictionary bitsets exceed section size")
+		}
+		bitsets = data[len(data)-totalBitsetBytes:]
+		dictionary.data = data[:len(data)-totalBitsetBytes]
+	}
+	for idx := range int(count) {
 		var entry attributeIndexEntry
 		if err := decodeAttributeIndexStreamValue(&dictionary, &entry, valueType); err != nil {
 			return false, err
+		}
+		if len(jobMask) > 0 && len(bitsets) > 0 {
+			entryBits := bitsets[idx*bitsetBytes : (idx+1)*bitsetBytes]
+			if !byteBitsetIntersects(entryBits, jobMask) {
+				continue
+			}
 		}
 		if callback(entry) {
 			return true, nil
@@ -113,6 +138,10 @@ type attributeIndexTypedDictionary struct {
 }
 
 func decodeAttributeIndexTypedDictionary(data []byte, valueType attributeIndexValueType, maxEntries uint64) (*attributeIndexTypedDictionary, error) {
+	return decodeAttributeIndexTypedDictionaryWithBitsets(data, valueType, maxEntries, 0)
+}
+
+func decodeAttributeIndexTypedDictionaryWithBitsets(data []byte, valueType attributeIndexValueType, maxEntries uint64, bitsetBytes int) (*attributeIndexTypedDictionary, error) {
 	decoder := attributeIndexDecoder{data: data}
 	count, err := decoder.uvarint()
 	if err != nil {
@@ -120,6 +149,13 @@ func decodeAttributeIndexTypedDictionary(data []byte, valueType attributeIndexVa
 	}
 	if count == 0 || count > maxEntries || count > attributeIndexMaxEntries || count > uint64(decoder.remaining()+1) {
 		return nil, errors.New("invalid attribute index dictionary count")
+	}
+	if bitsetBytes > 0 {
+		totalBitsetBytes := int(count) * bitsetBytes
+		if totalBitsetBytes < 0 || totalBitsetBytes > decoder.remaining() {
+			return nil, errors.New("attribute index dictionary bitsets exceed section size")
+		}
+		decoder.data = data[:len(data)-totalBitsetBytes]
 	}
 
 	dictionary := &attributeIndexTypedDictionary{}

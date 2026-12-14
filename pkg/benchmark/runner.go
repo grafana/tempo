@@ -31,8 +31,14 @@ func Run(ctx context.Context, blockPath string, prof *profile.BlockProfile, opts
 	if err := checkProfileMatchesBlock(prof, meta); err != nil {
 		return nil, err
 	}
-	if opts.AttributeIndex {
-		stat, err := os.Stat(filepath.Join(blockPath, vparquet5.AttributeIndexFileName))
+	var attributeIndexFile string
+	if opts.AttributeIndex || opts.AttributeIndexFile != "" {
+		opts.AttributeIndex = true
+		attributeIndexFile = opts.AttributeIndexFile
+		if attributeIndexFile == "" {
+			attributeIndexFile = vparquet5.AttributeIndexFileName
+		}
+		stat, err := os.Stat(filepath.Join(blockPath, attributeIndexFile))
 		if err != nil {
 			return nil, fmt.Errorf("attribute index was explicitly enabled: %w", err)
 		}
@@ -41,7 +47,7 @@ func Run(ctx context.Context, blockPath string, prof *profile.BlockProfile, opts
 	if prof.TraceIDs.Mode == profile.TraceIDModeAll {
 		return nil, errors.New(`profile was built with --trace-ids=all, which embeds no IDs; rebuild it with a count`)
 	}
-	if err := warmBlock(ctx, raw, meta, opts.AttributeIndex); err != nil {
+	if err := warmBlock(ctx, raw, meta, attributeIndexFile); err != nil {
 		return nil, err
 	}
 

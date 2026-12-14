@@ -258,10 +258,13 @@ func (b *backendBlock) SearchTagValuesV2(ctx context.Context, tag traceql.Attrib
 			_, err = index.searchTagValues(derivedCtx, tag, cb, opts)
 		}
 		mcb(b.attributeIndexBytesRead() - before)
-		if err != nil {
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errAttributeIndexRunSkipped) {
 			return fmt.Errorf("searching tag values with attribute index: %w", err)
 		}
-		return nil
+		// Fall back to Parquet for high-cardinality keys whose run payload was skipped.
 	}
 
 	pf, rr, err := b.openForSearch(derivedCtx, opts)

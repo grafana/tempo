@@ -21,6 +21,14 @@ type AttributeIndexBuildOptions struct {
 	FlushBudgetBytes int
 	// FooterHash is the SHA-256 hash of data.parquet's serialized footer.
 	FooterHash [32]byte
+	// IncludeIterators writes owner-major iterator sections (owners, attrIdx, elemIdx, topology).
+	IncludeIterators bool
+	// IncludeDictRGBitsets appends per-value row-group bitsets to multi-RG dictionaries
+	// and stores dedicated columns as dictionary-only runs.
+	IncludeDictRGBitsets bool
+	// SkipHighCardinalityRuns omits values/owners sections for high-cardinality runs
+	// so queries fall back to Parquet instead of bloating the index.
+	SkipHighCardinalityRuns bool
 }
 
 // AttributeIndexBuildStats describes one generated index.
@@ -31,10 +39,19 @@ type AttributeIndexBuildStats struct {
 	Runs           uint64
 	Flushes        uint64
 	RowGroups      uint64
+	SkippedRuns    uint64
 }
 
 // BuildAttributeIndex reads stored vParquet5 rows and writes an experimental attribute index.
 func BuildAttributeIndex(pf *parquet.File, meta *backend.BlockMeta, output io.Writer, options AttributeIndexBuildOptions) (AttributeIndexBuildStats, error) {
+	if options.IncludeIterators || options.IncludeDictRGBitsets || options.SkipHighCardinalityRuns {
+		return BuildAttributeIndexWithOptions(pf, meta, output, options.FooterHash, attributeIndexWriterOptions{
+			FlushBudgetBytes:        options.FlushBudgetBytes,
+			IncludeIterators:        options.IncludeIterators,
+			IncludeDictRGBitsets:    options.IncludeDictRGBitsets,
+			SkipHighCardinalityRuns: options.SkipHighCardinalityRuns,
+		})
+	}
 	var stats AttributeIndexBuildStats
 	if pf == nil {
 		return stats, errors.New("attribute index input parquet file is nil")

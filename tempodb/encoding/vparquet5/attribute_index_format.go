@@ -22,7 +22,9 @@ const (
 	attributeIndexMaxEntries       = 1 << 30
 	attributeIndexMaxStringSize    = 1 << 30
 
-	attributeIndexFeatureIterators uint16 = 1
+	attributeIndexFeatureIterators     uint16 = 1
+	attributeIndexFeatureDictRGBitsets uint16 = 2
+	attributeIndexKnownFeatureFlags           = attributeIndexFeatureIterators | attributeIndexFeatureDictRGBitsets
 )
 
 var (
@@ -72,6 +74,7 @@ type attributeIndexRun struct {
 	Length              uint64
 	Dictionary          bool
 	Column              bool
+	Skipped             bool
 	DictionaryLength    uint64
 	DictionaryRawLength uint64
 	DictionaryChecksum  uint32
@@ -176,7 +179,7 @@ func parseAttributeIndexTrailer(data []byte) (attributeIndexTrailer, error) {
 		return trailer, errors.New("unsupported attribute index version")
 	}
 	featureFlags := binary.LittleEndian.Uint16(data[22:])
-	if featureFlags&^attributeIndexFeatureIterators != 0 {
+	if featureFlags&^attributeIndexKnownFeatureFlags != 0 {
 		return trailer, errors.New("unsupported attribute index feature flags")
 	}
 	trailer.FeatureFlags = featureFlags
@@ -405,6 +408,9 @@ func marshalAttributeIndexDirectory(directory *attributeIndexDirectory) []byte {
 		if run.Column {
 			flags |= 2
 		}
+		if run.Skipped {
+			flags |= 4
+		}
 		e.uint8(flags)
 		e.uvarint(run.EntryCount)
 		e.uint64(run.Offset)
@@ -454,7 +460,7 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 	if err != nil {
 		return directory, err
 	}
-	if flags&^attributeIndexFeatureIterators != 0 {
+	if flags&^attributeIndexKnownFeatureFlags != 0 {
 		return directory, errors.New("unsupported attribute index directory flags")
 	}
 	directory.FeatureFlags = flags
@@ -646,11 +652,12 @@ func unmarshalAttributeIndexDirectory(data []byte) (attributeIndexDirectory, err
 		if err != nil {
 			return directory, err
 		}
-		if flags&^3 != 0 {
+		if flags&^7 != 0 {
 			return directory, errors.New("unsupported attribute index run flags")
 		}
 		run.Dictionary = flags&1 != 0
 		run.Column = flags&2 != 0
+		run.Skipped = flags&4 != 0
 		if run.EntryCount, err = d.uvarint(); err != nil {
 			return directory, err
 		}
@@ -1044,4 +1051,45 @@ func copyAttributeIndexValue(destination *attributeIndexEntry, source attributeI
 
 func attributeIndexChecksum(data []byte) uint32 {
 	return crc32.ChecksumIEEE(data)
+}
+
+// attributeIndexRunBitsetBytes returns the number of bytes per dictionary entry for
+// per-value row-group bitsets covering [firstRG, lastRG]. Single-RG runs need 0 bytes.
+func attributeIndexRunBitsetBytes(rowGroups []attributeIndexRunRowGroup) int {
+	if len(rowGroups) <= 1 {
+		return 0
+	}
+	firstRG := rowGroups[0].rowGroup
+	lastRG := rowGroups[len(rowGroups)-1].rowGroup
+	if lastRG <= firstRG {
+		return 0
+	}
+	return int((lastRG-firstRG)/8) + 1
+}
+
+// attributeIndexJobRGMask builds a byte bitmask aligned to run.RowGroups[0].rowGroup
+// for the row groups in job. Returns nil when bitsetBytes == 0.
+func attributeIndexJobRGMask(run *attributeIndexRun, job attributeIndexJob, bitsetBytes int) []byte {
+	if bitsetBytes == 0 || len(run.RowGroups) == 0 {
+		return nil
+	}
+	firstRG := run.RowGroups[0].rowGroup
+	lastRG := run.RowGroups[len(run.RowGroups)-1].rowGroup
+	lo := max(firstRG, job.firstRowGroup)
+	hi := min(lastRG+1, job.endRowGroup)
+	mask := make([]byte, bitsetBytes)
+	for rg := lo; rg < hi; rg++ {
+		rel := rg - firstRG
+		mask[rel/8] |= 1 << (rel % 8)
+	}
+	return mask
+}
+
+func byteBitsetIntersects(a, b []byte) bool {
+	for i := range min(len(a), len(b)) {
+		if a[i]&b[i] != 0 {
+			return true
+		}
+	}
+	return false
 }

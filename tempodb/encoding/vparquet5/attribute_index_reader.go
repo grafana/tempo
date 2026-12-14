@@ -1,13 +1,10 @@
 package vparquet5
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -17,6 +14,7 @@ import (
 
 type attributeIndexReader struct {
 	reader        backend.Reader
+	fileName      string
 	blockID       uuid.UUID
 	tenantID      string
 	objectSize    uint64
@@ -24,9 +22,6 @@ type attributeIndexReader struct {
 	directory     attributeIndexDirectory
 	directorySize uint64
 	bytesRead     atomic.Uint64
-
-	topologyMu    sync.Mutex
-	topologyCache map[uint32]*attributeIndexRowGroupTopologyData
 
 	// Iterator planner telemetry counters.
 	iteratorsChosen          atomic.Uint64
@@ -39,6 +34,10 @@ type attributeIndexReader struct {
 
 func (i *attributeIndexReader) hasIterators() bool {
 	return i != nil && i.directory.FeatureFlags&attributeIndexFeatureIterators != 0
+}
+
+func (i *attributeIndexReader) hasDictRGBitsets() bool {
+	return i != nil && i.directory.FeatureFlags&attributeIndexFeatureDictRGBitsets != 0
 }
 
 func (i *attributeIndexReader) hasGenericKey(scope attributeIndexScope, keyName string) bool {
@@ -56,62 +55,62 @@ func (i *attributeIndexReader) hasAnyKey(scope attributeIndexScope, keyName stri
 }
 
 func openAttributeIndex(ctx context.Context, r backend.Reader, meta *backend.BlockMeta, objectSize uint64) (*attributeIndexReader, error) {
+	return openAttributeIndexNamed(ctx, r, AttributeIndexFileName, meta, objectSize)
+}
+
+func openAttributeIndexNamed(ctx context.Context, r backend.Reader, fileName string, meta *backend.BlockMeta, objectSize uint64) (*attributeIndexReader, error) {
 	if meta == nil {
 		return nil, errors.New("attribute index block metadata is nil")
 	}
 	if objectSize < attributeIndexHeaderSize+attributeIndexTrailerSize {
 		return nil, errors.New("attribute index object is too small")
 	}
+	if fileName == "" {
+		fileName = AttributeIndexFileName
+	}
 	index := &attributeIndexReader{
 		reader:     r,
+		fileName:   fileName,
 		blockID:    uuid.UUID(meta.BlockID),
 		tenantID:   meta.TenantID,
 		objectSize: objectSize,
 	}
 
-	header, err := index.readRange(ctx, 0, attributeIndexHeaderSize)
-	if err != nil {
-		return nil, fmt.Errorf("reading attribute index header: %w", err)
-	}
-	headerFlags := binary.LittleEndian.Uint16(header[14:])
-	if !bytes.Equal(header[:8], attributeIndexMagic[:]) ||
-		binary.LittleEndian.Uint16(header[8:]) != attributeIndexFormatVersion ||
-		binary.LittleEndian.Uint16(header[10:]) != attributeIndexDirectoryVersion ||
-		binary.LittleEndian.Uint16(header[12:]) != attributeIndexRunVersion ||
-		headerFlags&^attributeIndexFeatureIterators != 0 {
-		return nil, errors.New("unsupported attribute index header")
-	}
-
-	trailerData, err := index.readRange(ctx, objectSize-attributeIndexTrailerSize, attributeIndexTrailerSize)
+	const openSuffixReadBytes = 64 * 1024
+	tailLen := min(objectSize, uint64(openSuffixReadBytes))
+	tailOffset := objectSize - tailLen
+	tail, err := index.readRange(ctx, tailOffset, tailLen)
 	if err != nil {
 		return nil, fmt.Errorf("reading attribute index trailer: %w", err)
 	}
-	trailer, err := parseAttributeIndexTrailer(trailerData)
+	trailer, err := parseAttributeIndexTrailer(tail[len(tail)-attributeIndexTrailerSize:])
 	if err != nil {
 		return nil, err
-	}
-	if trailer.FeatureFlags != headerFlags {
-		return nil, errors.New("attribute index header and trailer feature flags mismatch")
 	}
 	if trailer.DirectoryOffset < attributeIndexHeaderSize || trailer.DirectoryOffset > objectSize ||
 		trailer.DirectoryLength != objectSize-attributeIndexTrailerSize-trailer.DirectoryOffset {
 		return nil, errors.New("attribute index directory is outside object bounds")
 	}
-	directoryData, err := index.readRange(ctx, trailer.DirectoryOffset, trailer.DirectoryLength)
-	if err != nil {
-		return nil, fmt.Errorf("reading attribute index directory: %w", err)
+	var directoryData []byte
+	if trailer.DirectoryOffset >= tailOffset {
+		start := trailer.DirectoryOffset - tailOffset
+		directoryData = tail[start : start+trailer.DirectoryLength]
+	} else {
+		directoryData, err = index.readRange(ctx, trailer.DirectoryOffset, trailer.DirectoryLength)
+		if err != nil {
+			return nil, fmt.Errorf("reading attribute index directory: %w", err)
+		}
 	}
 	directory, err := unmarshalAttributeIndexDirectory(directoryData)
 	if err != nil {
 		return nil, fmt.Errorf("decoding attribute index directory: %w", err)
 	}
-	if directory.FeatureFlags != headerFlags {
+	if directory.FeatureFlags != trailer.FeatureFlags {
 		return nil, errors.New("attribute index directory feature flags mismatch")
 	}
 	index.directory = directory
 	index.directorySize = trailer.DirectoryLength
 	index.dataEnd = trailer.DirectoryOffset
-	index.topologyCache = make(map[uint32]*attributeIndexRowGroupTopologyData)
 	if err := index.validate(meta); err != nil {
 		return nil, fmt.Errorf("validating attribute index: %w", err)
 	}
@@ -130,7 +129,7 @@ func (i *attributeIndexReader) readRange(ctx context.Context, offset, length uin
 		return nil, nil
 	}
 	data := make([]byte, int(length))
-	err := i.reader.ReadRange(ctx, AttributeIndexFileName, i.blockID, i.tenantID, offset, data, nil)
+	err := i.reader.ReadRange(ctx, i.fileName, i.blockID, i.tenantID, offset, data, nil)
 	i.bytesRead.Add(length)
 	if err != nil {
 		return nil, err
@@ -235,25 +234,32 @@ func (i *attributeIndexReader) validate(meta *backend.BlockMeta) error {
 		if remainingLength != 0 {
 			return errors.New("attribute index run sections do not cover its body")
 		}
-		if hasIterators && (run.OwnersLength == 0 || run.OwnersRawLength == 0) {
-			return errors.New("attribute index iterator run has no owners")
-		}
-		if hasIterators && !run.Column && (run.AttrIndexLength == 0 || run.AttrIndexRawLength == 0) {
-			return errors.New("attribute index generic iterator run has no attribute indexes")
-		}
-		if run.ValueType == attributeIndexPresence {
-			if run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {
-				return errors.New("attribute index presence run has a value payload")
+		if run.Skipped {
+			if run.Length != 0 {
+				return errors.New("skipped attribute index run has non-empty payload")
 			}
 		} else {
-			if run.ValuesLength == 0 || run.ValuesRawLength == 0 {
-				return errors.New("attribute index typed run has no values")
+			dictOnlyColumn := run.Column && run.Dictionary && i.hasDictRGBitsets()
+			if hasIterators && !dictOnlyColumn && (run.OwnersLength == 0 || run.OwnersRawLength == 0) {
+				return errors.New("attribute index iterator run has no owners")
 			}
-			if run.Dictionary && (run.DictionaryLength == 0 || run.DictionaryRawLength == 0) {
-				return errors.New("attribute index dictionary run has no dictionary")
+			if hasIterators && !run.Column && (run.AttrIndexLength == 0 || run.AttrIndexRawLength == 0) {
+				return errors.New("attribute index generic iterator run has no attribute indexes")
 			}
-			if !run.Dictionary && (run.DictionaryLength != 0 || run.DictionaryRawLength != 0) {
-				return errors.New("attribute index raw run has a dictionary")
+			if run.ValueType == attributeIndexPresence {
+				if run.DictionaryLength != 0 || run.ValuesLength != 0 || run.DictionaryRawLength != 0 || run.ValuesRawLength != 0 {
+					return errors.New("attribute index presence run has a value payload")
+				}
+			} else {
+				if !dictOnlyColumn && (run.ValuesLength == 0 || run.ValuesRawLength == 0) {
+					return errors.New("attribute index typed run has no values")
+				}
+				if run.Dictionary && (run.DictionaryLength == 0 || run.DictionaryRawLength == 0) {
+					return errors.New("attribute index dictionary run has no dictionary")
+				}
+				if !run.Dictionary && (run.DictionaryLength != 0 || run.DictionaryRawLength != 0) {
+					return errors.New("attribute index raw run has a dictionary")
+				}
 			}
 		}
 		summary := i.directory.Keys[run.KeyID].GenericTypes[run.Scope]
@@ -347,7 +353,11 @@ func (i *attributeIndexReader) streamRun(ctx context.Context, run *attributeInde
 	if err != nil {
 		return false, err
 	}
-	return streamAttributeIndexRun(payload, run.ValueType, run.Dictionary, run.EntryCount, start, end, callback)
+	bitsetBytes := 0
+	if i.hasDictRGBitsets() && run.Dictionary {
+		bitsetBytes = attributeIndexRunBitsetBytes(run.RowGroups)
+	}
+	return streamAttributeIndexRunWithBitsets(payload, run.ValueType, run.Dictionary, bitsetBytes, run.EntryCount, start, end, callback)
 }
 
 func (i *attributeIndexReader) streamRunDictionary(ctx context.Context, run *attributeIndexRun, callback func(attributeIndexEntry) bool) (bool, error) {
@@ -358,7 +368,28 @@ func (i *attributeIndexReader) streamRunDictionary(ctx context.Context, run *att
 	if err != nil {
 		return false, err
 	}
-	return streamAttributeIndexDictionary(payload, run.ValueType, callback)
+	bitsetBytes := 0
+	if i.hasDictRGBitsets() {
+		bitsetBytes = attributeIndexRunBitsetBytes(run.RowGroups)
+	}
+	return streamAttributeIndexDictionaryWithBitsets(payload, run.ValueType, bitsetBytes, nil, callback)
+}
+
+func (i *attributeIndexReader) streamRunDictionaryFiltered(ctx context.Context, run *attributeIndexRun, job attributeIndexJob, callback func(attributeIndexEntry) bool) (bool, error) {
+	if !run.Dictionary || run.ValueType == attributeIndexPresence {
+		return false, errors.New("attribute index run has no value dictionary")
+	}
+	payload, err := i.readRunPayload(ctx, run, true, false)
+	if err != nil {
+		return false, err
+	}
+	bitsetBytes := 0
+	var jobMask []byte
+	if i.hasDictRGBitsets() {
+		bitsetBytes = attributeIndexRunBitsetBytes(run.RowGroups)
+		jobMask = attributeIndexJobRGMask(run, job, bitsetBytes)
+	}
+	return streamAttributeIndexDictionaryWithBitsets(payload, run.ValueType, bitsetBytes, jobMask, callback)
 }
 
 func (i *attributeIndexReader) readRunPayload(ctx context.Context, run *attributeIndexRun, includeDictionary, includeValues bool) (attributeIndexRunPayload, error) {

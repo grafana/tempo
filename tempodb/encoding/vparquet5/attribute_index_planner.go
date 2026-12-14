@@ -12,12 +12,35 @@ import (
 
 // attributeIndexPlanner decides per iterator whether to prune via the directory,
 // stream from attribute.index, or fall back to Parquet based on compressed byte cost.
+// It also holds a query-scoped topology cache so decoded row-group topologies are
+// reused within a single query and released as soon as the query completes.
 type attributeIndexPlanner struct {
 	ctx        context.Context
 	reader     *attributeIndexReader
 	job        attributeIndexJob
 	pf         *parquet.File
+	topoCache  *attributeIndexTopologyCache
 	forceIndex bool
+}
+
+// requestMayUseAttributeIndex reports whether a FetchSpansRequest contains any
+// non-intrinsic attribute condition that could benefit from attribute.index.
+// Queries with zero conditions or only intrinsic/service.name conditions skip
+// opening or locking the attribute index entirely.
+func requestMayUseAttributeIndex(req traceql.FetchSpansRequest) bool {
+	hasAttrCond := func(conds []traceql.Condition) bool {
+		for _, c := range conds {
+			if c.Attribute.Intrinsic != traceql.IntrinsicNone || c.Attribute.Name == "" {
+				continue
+			}
+			if c.Attribute.Scope == traceql.AttributeScopeResource && c.Attribute.Name == LabelServiceName {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	return hasAttrCond(req.Conditions) || hasAttrCond(req.SecondPassConditions)
 }
 
 func (b *backendBlock) openAttributeIndexPlanner(ctx context.Context, pf *parquet.File, opts common.SearchOptions) (*attributeIndexPlanner, error) {
@@ -36,10 +59,11 @@ func (b *backendBlock) openAttributeIndexPlanner(ctx context.Context, pf *parque
 		return nil, err
 	}
 	return &attributeIndexPlanner{
-		ctx:    ctx,
-		reader: index,
-		job:    job,
-		pf:     pf,
+		ctx:       ctx,
+		reader:    index,
+		job:       job,
+		pf:        pf,
+		topoCache: newAttributeIndexTopologyCache(),
 	}, nil
 }
 
@@ -208,7 +232,7 @@ func (p *attributeIndexPlanner) planAttributeIterator(
 		valPaths = append(valPaths, boolPath)
 	}
 
-	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, valPaths, p.forceIndex)
+	iter, err := p.reader.newAttributeIndexIteratorWithTopoCache(p.ctx, spec, p.job, p.pf, keyPath, valPaths, p.forceIndex, p.topoCache)
 	if err != nil {
 		return nil, false, err
 	}
@@ -245,7 +269,7 @@ func (p *attributeIndexPlanner) planDistinctCondition(
 	spec.preds[vt] = pred
 	spec.selectVal[vt] = selectVal
 
-	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, []string{valPath}, p.forceIndex)
+	iter, err := p.reader.newAttributeIndexIteratorWithTopoCache(p.ctx, spec, p.job, p.pf, keyPath, []string{valPath}, p.forceIndex, p.topoCache)
 	if err != nil {
 		return nil, false, err
 	}
@@ -269,7 +293,7 @@ func (p *attributeIndexPlanner) planGenericKeyExists(keyName string, definitionL
 		keys:            []string{keyName},
 		innerJoin:       false,
 	}
-	iter, err := p.reader.newAttributeIndexIterator(p.ctx, spec, p.job, p.pf, keyPath, nil, p.forceIndex)
+	iter, err := p.reader.newAttributeIndexIteratorWithTopoCache(p.ctx, spec, p.job, p.pf, keyPath, nil, p.forceIndex, p.topoCache)
 	if err != nil {
 		return nil, false, err
 	}

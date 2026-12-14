@@ -14,10 +14,13 @@ import (
 
 // keyMajorAttrIndexCmd generates the experimental vParquet5 key-major attribute index.
 type keyMajorAttrIndexCmd struct {
-	In          string `arg:"" help:"The input vParquet5 block directory or data.parquet file."`
-	Out         string `short:"o" help:"Output index path. Defaults to attribute.index in the block directory."`
-	FlushBudget string `help:"Approximate buffered bytes per scope before flushing at a row-group boundary." default:"256MiB"`
-	Force       bool   `help:"Overwrite an existing output index."`
+	In                  string `arg:"" help:"The input vParquet5 block directory or data.parquet file."`
+	Out                 string `short:"o" help:"Output index path. Defaults to attribute.index in the block directory."`
+	FlushBudget         string `help:"Approximate buffered bytes per scope before flushing at a row-group boundary." default:"256MiB"`
+	Iterators           bool   `help:"Write owner-major iterator sections (owners, attrIdx, elemIdx, topology)." default:"true"`
+	DictRGBitsets       bool   `help:"Write per-value row-group bitsets in multi-RG dictionaries and store dedicated columns as dictionary-only runs." default:"true"`
+	SkipHighCardinality bool   `help:"Skip values/owners sections for high-cardinality runs so queries fall back to Parquet." default:"true"`
+	Force               bool   `help:"Overwrite an existing output index."`
 }
 
 func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
@@ -73,8 +76,11 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 
 	fmt.Printf("Generating key-major attribute index from %s\n", filepath.Join(cmd.In, vparquet5.DataFileName))
 	stats, err := vparquet5.BuildAttributeIndex(pf, meta, output, vparquet5.AttributeIndexBuildOptions{
-		FlushBudgetBytes: int(flushBudget),
-		FooterHash:       footerHash,
+		FlushBudgetBytes:        int(flushBudget),
+		FooterHash:              footerHash,
+		IncludeIterators:        cmd.Iterators,
+		IncludeDictRGBitsets:    cmd.DictRGBitsets,
+		SkipHighCardinalityRuns: cmd.SkipHighCardinality,
 	})
 	if err != nil {
 		return fmt.Errorf("building attribute index: %w", err)
@@ -90,8 +96,8 @@ func (cmd *keyMajorAttrIndexCmd) Run(_ *globalOptions) error {
 	}
 
 	fmt.Printf("Successfully generated %s\n", outputPath)
-	fmt.Printf("Index size: %s; directory: %s; entries: %d; runs: %d; flushes: %d; row groups: %d\n",
-		humanize.Bytes(stats.SizeBytes), humanize.Bytes(stats.DirectoryBytes), stats.Entries, stats.Runs, stats.Flushes, stats.RowGroups)
+	fmt.Printf("Index size: %s; directory: %s; entries: %d; runs: %d (skipped: %d); flushes: %d; row groups: %d\n",
+		humanize.Bytes(stats.SizeBytes), humanize.Bytes(stats.DirectoryBytes), stats.Entries, stats.Runs, stats.SkippedRuns, stats.Flushes, stats.RowGroups)
 	return nil
 }
 

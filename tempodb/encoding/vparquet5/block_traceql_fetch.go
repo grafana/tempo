@@ -32,10 +32,16 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 	if err != nil {
 		return traceql.FetchSpansOnlyResponse{}, err
 	}
-	beforeIndexBytes := b.attributeIndexBytesRead()
-	planner, err := b.openAttributeIndexPlanner(ctx, pf, opts)
-	if err != nil {
-		return traceql.FetchSpansOnlyResponse{}, fmt.Errorf("opening attribute index: %w", err)
+	var (
+		beforeIndexBytes uint64
+		planner          *attributeIndexPlanner
+	)
+	if opts.AttributeIndexSize > 0 && requestMayUseAttributeIndex(req) {
+		beforeIndexBytes = b.attributeIndexBytesRead()
+		planner, err = b.openAttributeIndexPlanner(ctx, pf, opts)
+		if err != nil {
+			return traceql.FetchSpansOnlyResponse{}, fmt.Errorf("opening attribute index: %w", err)
+		}
 	}
 
 	iter, err := fetchSpansWithPlanner(ctx, req, pf, rowGroupsFromFile(pf, opts), b.meta.DedicatedColumns, planner)
@@ -44,6 +50,9 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 	}
 
 	totalBytes := func() uint64 {
+		if planner == nil {
+			return rr.BytesRead()
+		}
 		return rr.BytesRead() + (b.attributeIndexBytesRead() - beforeIndexBytes)
 	}
 

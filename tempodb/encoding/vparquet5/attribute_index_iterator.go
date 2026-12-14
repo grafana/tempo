@@ -41,37 +41,48 @@ type attributeIndexIteratorSpec struct {
 	collector parquetquery.Collector
 }
 
-func (i *attributeIndexReader) loadTopology(ctx context.Context, rgIdx uint32) (*attributeIndexRowGroupTopologyData, error) {
-	i.topologyMu.Lock()
-	if cached, ok := i.topologyCache[rgIdx]; ok {
-		i.topologyMu.Unlock()
-		return cached, nil
-	}
-	i.topologyMu.Unlock()
+// attributeIndexTopologyCache caches decoded per-row-group topologies for the duration
+// of a single query so nothing is retained across queries on attributeIndexReader.
+type attributeIndexTopologyCache struct {
+	entries map[uint32]cachedTopology
+}
 
-	if int(rgIdx) >= len(i.directory.RowGroupMetas) {
+type cachedTopology struct {
+	data     *attributeIndexRowGroupTopologyData
+	maxScope attributeIndexScope
+}
+
+func newAttributeIndexTopologyCache() *attributeIndexTopologyCache {
+	return &attributeIndexTopologyCache{}
+}
+
+func (c *attributeIndexTopologyCache) load(ctx context.Context, reader *attributeIndexReader, rgIdx uint32, scope attributeIndexScope) (*attributeIndexRowGroupTopologyData, error) {
+	if c != nil {
+		if entry, ok := c.entries[rgIdx]; ok && entry.maxScope >= scope {
+			return entry.data, nil
+		}
+	}
+	if int(rgIdx) >= len(reader.directory.RowGroupMetas) {
 		return nil, fmt.Errorf("attribute index row group %d out of bounds", rgIdx)
 	}
-	rgMeta := &i.directory.RowGroupMetas[rgIdx]
-	compressed, err := i.readRange(ctx, rgMeta.TopologyOffset, rgMeta.TopologyLength)
+	rgMeta := &reader.directory.RowGroupMetas[rgIdx]
+	compressed, err := reader.readRange(ctx, rgMeta.TopologyOffset, rgMeta.TopologyLength)
 	if err != nil {
 		return nil, fmt.Errorf("reading topology for row group %d: %w", rgIdx, err)
 	}
 	if attributeIndexChecksum(compressed) != rgMeta.TopologyChecksum {
 		return nil, fmt.Errorf("topology checksum mismatch for row group %d", rgIdx)
 	}
-	topo, err := decodeAttributeIndexTopology(compressed, rgMeta.TopologyRawLength)
+	topo, err := decodeAttributeIndexTopologyForScope(compressed, rgMeta.TopologyRawLength, scope)
 	if err != nil {
 		return nil, err
 	}
-
-	i.topologyMu.Lock()
-	if existing, ok := i.topologyCache[rgIdx]; ok {
-		i.topologyMu.Unlock()
-		return existing, nil
+	if c != nil {
+		if c.entries == nil {
+			c.entries = make(map[uint32]cachedTopology, 4)
+		}
+		c.entries[rgIdx] = cachedTopology{data: topo, maxScope: scope}
 	}
-	i.topologyCache[rgIdx] = topo
-	i.topologyMu.Unlock()
 	return topo, nil
 }
 
@@ -81,11 +92,17 @@ type attributeIndexFlushPlan struct {
 	runs  []*attributeIndexRun
 }
 
+type preloadedRunDict struct {
+	dictVals []parquet.Value
+	passMask []bool
+	passAll  bool
+}
+
 // planIterator finds all matching generic runs for spec across the job's row groups
 // and estimates their compressed byte cost without performing any I/O.
-func (i *attributeIndexReader) planIterator(spec attributeIndexIteratorSpec, job attributeIndexJob) (plans []attributeIndexFlushPlan, totalRunBytes uint64, hasAnyRun bool) {
+func (i *attributeIndexReader) planIterator(spec attributeIndexIteratorSpec, job attributeIndexJob) (plans []attributeIndexFlushPlan, totalRunBytes uint64, hasAnyRun bool, hasSkippedRun bool) {
 	if !i.hasIterators() || len(spec.keys) == 0 {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 
 	// Build desired type mask for this scope.
@@ -110,7 +127,7 @@ func (i *attributeIndexReader) planIterator(spec attributeIndexIteratorSpec, job
 		keyIDSet[keyID] = struct{}{}
 	}
 	if len(keyIDSet) == 0 {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 
 	for pos := range i.directory.Flushes {
@@ -134,6 +151,9 @@ func (i *attributeIndexReader) planIterator(spec attributeIndexIteratorSpec, job
 			if !inside && !job.runHasEntries(run) {
 				continue
 			}
+			if run.Skipped {
+				return nil, 0, true, true
+			}
 			matched = append(matched, run)
 			totalRunBytes += run.Length
 		}
@@ -142,7 +162,7 @@ func (i *attributeIndexReader) planIterator(spec attributeIndexIteratorSpec, job
 			hasAnyRun = true
 		}
 	}
-	return plans, totalRunBytes, hasAnyRun
+	return plans, totalRunBytes, hasAnyRun, false
 }
 
 // estimateParquetAttributeBytes computes the exact compressed byte size of the Parquet
@@ -226,28 +246,46 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 	valPaths []string,
 	forceIndex bool,
 ) (parquetquery.Iterator, error) {
+	return i.newAttributeIndexIteratorWithTopoCache(ctx, spec, job, pf, keyPath, valPaths, forceIndex, nil)
+}
+
+func (i *attributeIndexReader) newAttributeIndexIteratorWithTopoCache(
+	ctx context.Context,
+	spec attributeIndexIteratorSpec,
+	job attributeIndexJob,
+	pf *parquet.File,
+	keyPath string,
+	valPaths []string,
+	forceIndex bool,
+	topoCache *attributeIndexTopologyCache,
+) (parquetquery.Iterator, error) {
 	if !i.hasIterators() {
 		return nil, nil
 	}
-	plans, totalRunBytes, hasAnyRun := i.planIterator(spec, job)
+	plans, totalRunBytes, hasAnyRun, hasSkippedRun := i.planIterator(spec, job)
+	if hasSkippedRun {
+		i.iteratorsFallbackParquet.Add(1)
+		return nil, nil
+	}
 	if !hasAnyRun {
 		i.iteratorsPrunedEmpty.Add(1)
 		return &attributeIndexEmptyIterator{}, nil
 	}
 
+	var preloadedDicts map[*attributeIndexRun]*preloadedRunDict
+
 	if !forceIndex && pf != nil {
-		// Include topology bytes in estimated index cost.
+		// Include topology bytes only for row groups covered by candidate runs.
 		var topoBytes uint64
 		for rg := job.firstRowGroup; rg < job.endRowGroup && int(rg) < len(i.directory.RowGroupMetas); rg++ {
 			topoBytes += i.directory.RowGroupMetas[rg].TopologyLength
 		}
 		parquetBytes := estimateParquetAttributeBytes(pf, commonSearchRowRange{firstRG: job.firstRowGroup, endRG: job.endRowGroup}, keyPath, valPaths)
 
-		// For inner joins with dictionary-prunable predicates, the dictionary check alone can skip
-		// entire runs, so compare dictionary bytes when totalRunBytes is close to parquetBytes.
 		estimatedIndexBytes := totalRunBytes + topoBytes
 		if estimatedIndexBytes >= parquetBytes {
-			// Check if innerJoin with a selective dictionary predicate could still win via dictionary pruning.
+			// Check if innerJoin with selective dictionary predicates can prune runs to 0 matches
+			// (or to a small subset cheaper than Parquet) using only the tiny dictionary sections.
 			var dictOnlyBytes uint64
 			allDictPrunable := spec.innerJoin
 			for _, fp := range plans {
@@ -263,7 +301,129 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 				i.iteratorsFallbackParquet.Add(1)
 				return nil, nil
 			}
+
+			// Pre-evaluate dictionaries BEFORE committing to the index so a matching dense run
+			// (e.g., resource.deployment.environment.name) falls back to Parquet instead of
+			// reading run body + topology > parquetBytes.
+			var survivingPlans []attributeIndexFlushPlan
+			var survivingBodyBytes uint64
+			matchedRGs := make(map[uint32]struct{})
+			preloadedDicts = make(map[*attributeIndexRun]*preloadedRunDict)
+
+			for _, fp := range plans {
+				inside := job.contains(fp.flush)
+				var survivingRuns []*attributeIndexRun
+				for _, run := range fp.runs {
+					dictCompressed, err := i.readRange(ctx, run.Offset, run.DictionaryLength)
+					if err != nil {
+						return nil, fmt.Errorf("reading dictionary for %q: %w", run.key, err)
+					}
+					if attributeIndexChecksum(dictCompressed) != run.DictionaryChecksum {
+						return nil, errors.New("attribute index dictionary checksum mismatch")
+					}
+					dictRaw, err := decodeAttributeIndexSection(dictCompressed, run.DictionaryRawLength)
+					if err != nil {
+						return nil, fmt.Errorf("decoding dictionary for %q: %w", run.key, err)
+					}
+					bitsetBytes := 0
+					var jobMask []byte
+					if i.hasDictRGBitsets() {
+						bitsetBytes = attributeIndexRunBitsetBytes(run.RowGroups)
+						if !inside {
+							jobMask = attributeIndexJobRGMask(run, job, bitsetBytes)
+						}
+					}
+					dictVals, bitsets, err := decodeAttributeIndexParquetDictionaryWithBitsets(dictRaw, run.ValueType, run.EntryCount, bitsetBytes)
+					if err != nil {
+						return nil, err
+					}
+					pred := spec.preds[run.ValueType]
+					passMask := make([]bool, len(dictVals))
+					passing := 0
+					var firstRG uint32
+					if len(run.RowGroups) > 0 {
+						firstRG = run.RowGroups[0].rowGroup
+					}
+					for idx, v := range dictVals {
+						if !pred.KeepValue(v) {
+							continue
+						}
+						if len(jobMask) > 0 && len(bitsets) > 0 {
+							entryBits := bitsets[idx*bitsetBytes : (idx+1)*bitsetBytes]
+							if !byteBitsetIntersects(entryBits, jobMask) {
+								continue
+							}
+						}
+						passMask[idx] = true
+						passing++
+						if len(bitsets) > 0 {
+							entryBits := bitsets[idx*bitsetBytes : (idx+1)*bitsetBytes]
+							for bIdx, bVal := range entryBits {
+								if len(jobMask) > 0 {
+									bVal &= jobMask[bIdx]
+								}
+								for bVal != 0 {
+									bit := bVal & -bVal
+									tz := 0
+									for tmp := bit; tmp > 1; tmp >>= 1 {
+										tz++
+									}
+									rg := firstRG + uint32(bIdx*8+tz)
+									if rg >= job.firstRowGroup && rg < job.endRowGroup {
+										matchedRGs[rg] = struct{}{}
+									}
+									bVal &^= bit
+								}
+							}
+						} else {
+							for _, rrg := range run.RowGroups {
+								if rrg.rowGroup >= job.firstRowGroup && rrg.rowGroup < job.endRowGroup {
+									matchedRGs[rrg.rowGroup] = struct{}{}
+								}
+							}
+						}
+					}
+					if passing == 0 {
+						i.runsDictPruned.Add(1)
+						continue
+					}
+					passAll := passing == len(dictVals)
+					if passAll {
+						passMask = nil
+					}
+					preloadedDicts[run] = &preloadedRunDict{
+						dictVals: dictVals,
+						passMask: passMask,
+						passAll:  passAll,
+					}
+					survivingRuns = append(survivingRuns, run)
+					survivingBodyBytes += run.ValuesLength + run.OwnersLength + run.AttrIndexLength + run.ElemIndexLength
+				}
+				if len(survivingRuns) > 0 {
+					survivingPlans = append(survivingPlans, attributeIndexFlushPlan{flush: fp.flush, runs: survivingRuns})
+				}
+			}
+
+			if len(survivingPlans) == 0 {
+				i.iteratorsPrunedEmpty.Add(1)
+				return &attributeIndexEmptyIterator{}, nil
+			}
+			var survivingTopoBytes uint64
+			for rg := range matchedRGs {
+				if int(rg) < len(i.directory.RowGroupMetas) {
+					survivingTopoBytes += i.directory.RowGroupMetas[rg].TopologyLength
+				}
+			}
+			if survivingBodyBytes+survivingTopoBytes >= parquetBytes {
+				i.iteratorsFallbackParquet.Add(1)
+				return nil, nil
+			}
+			plans = survivingPlans
 		}
+	}
+
+	if topoCache == nil {
+		topoCache = newAttributeIndexTopologyCache()
 	}
 
 	i.iteratorsChosen.Add(1)
@@ -272,26 +432,30 @@ func (i *attributeIndexReader) newAttributeIndexIterator(
 		jobFirstTrace = i.directory.RowGroupMetas[job.firstRowGroup].FirstTrace
 	}
 	return &attributeIndexIterator{
-		ctx:           ctx,
-		reader:        i,
-		spec:          spec,
-		job:           job,
-		jobFirstTrace: jobFirstTrace,
-		plans:         plans,
-		res:           &parquetquery.IteratorResult{},
+		ctx:            ctx,
+		reader:         i,
+		topoCache:      topoCache,
+		preloadedDicts: preloadedDicts,
+		spec:           spec,
+		job:            job,
+		jobFirstTrace:  jobFirstTrace,
+		plans:          plans,
+		res:            &parquetquery.IteratorResult{},
 	}, nil
 }
 
 // attributeIndexIterator streams matching generic attributes lazily, one flush at a time,
 // using dictionary-first predicate pushdown and zero-sort k-way merging.
 type attributeIndexIterator struct {
-	ctx           context.Context
-	reader        *attributeIndexReader
-	spec          attributeIndexIteratorSpec
-	job           attributeIndexJob
-	jobFirstTrace uint32
-	plans         []attributeIndexFlushPlan
-	planIdx       int
+	ctx            context.Context
+	reader         *attributeIndexReader
+	topoCache      *attributeIndexTopologyCache
+	preloadedDicts map[*attributeIndexRun]*preloadedRunDict
+	spec           attributeIndexIteratorSpec
+	job            attributeIndexJob
+	jobFirstTrace  uint32
+	plans          []attributeIndexFlushPlan
+	planIdx        int
 
 	// Active flush state
 	flushLoaded bool
@@ -412,7 +576,7 @@ func (it *attributeIndexIterator) nextInternal(seekTo *parquetquery.RowNumber, s
 		owner := cur.curOwner
 		attrIdx := cur.curAttrIdx
 
-		rn, err := it.walker.ownerToRowNumber(it.ctx, it.reader, it.jobFirstTrace, it.spec.scope, owner, attrIdx)
+		rn, err := it.walker.ownerToRowNumber(it.ctx, it.reader, it.topoCache, it.jobFirstTrace, it.spec.scope, owner, attrIdx)
 		if err != nil {
 			return nil, err
 		}
@@ -516,58 +680,80 @@ func (it *attributeIndexIterator) openRunCursor(run *attributeIndexRun, start, e
 		}
 		allFailValues = true
 	} else if run.Dictionary {
-		const minTwoStageBodyBytes = 512
-		bodyLen := run.ValuesLength + run.OwnersLength + run.AttrIndexLength + run.ElemIndexLength
-		singleRead := !isSelectiveDictPredicate(pred) || bodyLen <= minTwoStageBodyBytes
-
-		var dictCompressed []byte
-		if singleRead {
-			allBuf, err := it.reader.readRange(it.ctx, run.Offset, run.DictionaryLength+bodyLen)
-			if err != nil {
-				return nil, fmt.Errorf("reading run for %q: %w", run.key, err)
-			}
-			dictCompressed = allBuf[:run.DictionaryLength]
-			preloadedBuf = allBuf[run.DictionaryLength:]
+		if pre, ok := it.preloadedDicts[run]; ok {
+			dictVals = pre.dictVals
+			passMask = pre.passMask
+			passAll = pre.passAll
 		} else {
-			// Fetch ONLY the dictionary section first so 0-match runs skip the body completely.
-			var err error
-			dictCompressed, err = it.reader.readRange(it.ctx, run.Offset, run.DictionaryLength)
-			if err != nil {
-				return nil, fmt.Errorf("reading dictionary for %q: %w", run.key, err)
-			}
-		}
-		if attributeIndexChecksum(dictCompressed) != run.DictionaryChecksum {
-			return nil, errors.New("attribute index dictionary checksum mismatch")
-		}
-		dictRaw, err := decodeAttributeIndexSection(dictCompressed, run.DictionaryRawLength)
-		if err != nil {
-			return nil, fmt.Errorf("decoding dictionary for %q: %w", run.key, err)
-		}
-		dictVals, err = decodeAttributeIndexParquetDictionary(dictRaw, vt, run.EntryCount)
-		if err != nil {
-			return nil, err
-		}
+			const minTwoStageBodyBytes = 512
+			bodyLen := run.ValuesLength + run.OwnersLength + run.AttrIndexLength + run.ElemIndexLength
+			singleRead := !isSelectiveDictPredicate(pred) || bodyLen <= minTwoStageBodyBytes
 
-		if pred == nil {
-			passAll = true
-		} else {
-			passMask = make([]bool, len(dictVals))
-			passing := 0
-			for idx, v := range dictVals {
-				if pred.KeepValue(v) {
+			var dictCompressed []byte
+			if singleRead {
+				allBuf, err := it.reader.readRange(it.ctx, run.Offset, run.DictionaryLength+bodyLen)
+				if err != nil {
+					return nil, fmt.Errorf("reading run for %q: %w", run.key, err)
+				}
+				dictCompressed = allBuf[:run.DictionaryLength]
+				preloadedBuf = allBuf[run.DictionaryLength:]
+			} else {
+				// Fetch ONLY the dictionary section first so 0-match runs skip the body completely.
+				var err error
+				dictCompressed, err = it.reader.readRange(it.ctx, run.Offset, run.DictionaryLength)
+				if err != nil {
+					return nil, fmt.Errorf("reading dictionary for %q: %w", run.key, err)
+				}
+			}
+			if attributeIndexChecksum(dictCompressed) != run.DictionaryChecksum {
+				return nil, errors.New("attribute index dictionary checksum mismatch")
+			}
+			dictRaw, err := decodeAttributeIndexSection(dictCompressed, run.DictionaryRawLength)
+			if err != nil {
+				return nil, fmt.Errorf("decoding dictionary for %q: %w", run.key, err)
+			}
+			bitsetBytes := 0
+			var jobMask []byte
+			if it.reader.hasDictRGBitsets() {
+				bitsetBytes = attributeIndexRunBitsetBytes(run.RowGroups)
+				if bitsetBytes > 0 && (start > 0 || end < run.EntryCount) {
+					jobMask = attributeIndexJobRGMask(run, it.job, bitsetBytes)
+				}
+			}
+			var bitsets []byte
+			dictVals, bitsets, err = decodeAttributeIndexParquetDictionaryWithBitsets(dictRaw, vt, run.EntryCount, bitsetBytes)
+			if err != nil {
+				return nil, err
+			}
+
+			if pred == nil {
+				passAll = true
+			} else {
+				passMask = make([]bool, len(dictVals))
+				passing := 0
+				for idx, v := range dictVals {
+					if !pred.KeepValue(v) {
+						continue
+					}
+					if len(jobMask) > 0 && len(bitsets) > 0 {
+						entryBits := bitsets[idx*bitsetBytes : (idx+1)*bitsetBytes]
+						if !byteBitsetIntersects(entryBits, jobMask) {
+							continue
+						}
+					}
 					passMask[idx] = true
 					passing++
 				}
-			}
-			if passing == 0 {
-				it.reader.runsDictPruned.Add(1)
-				if it.spec.innerJoin {
-					return nil, nil
+				if passing == 0 {
+					it.reader.runsDictPruned.Add(1)
+					if it.spec.innerJoin {
+						return nil, nil
+					}
+					allFailValues = true
+				} else if passing == len(dictVals) {
+					passAll = true
+					passMask = nil
 				}
-				allFailValues = true
-			} else if passing == len(dictVals) {
-				passAll = true
-				passMask = nil
 			}
 		}
 	} else if pred == nil {
@@ -821,26 +1007,40 @@ func (c *attributeIndexRunCursor) advanceToOwner(minOwner uint32) error {
 }
 
 func decodeAttributeIndexParquetDictionary(data []byte, valueType attributeIndexValueType, maxEntries uint64) ([]parquet.Value, error) {
+	vals, _, err := decodeAttributeIndexParquetDictionaryWithBitsets(data, valueType, maxEntries, 0)
+	return vals, err
+}
+
+func decodeAttributeIndexParquetDictionaryWithBitsets(data []byte, valueType attributeIndexValueType, maxEntries uint64, bitsetBytes int) ([]parquet.Value, []byte, error) {
 	d := attributeIndexDecoder{data: data}
 	count, err := d.uvarint()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if count == 0 || count > maxEntries || count > attributeIndexMaxEntries || count > uint64(d.remaining()+1) {
-		return nil, errors.New("invalid attribute index dictionary count")
+		return nil, nil, errors.New("invalid attribute index dictionary count")
+	}
+	var bitsets []byte
+	if bitsetBytes > 0 {
+		totalBitsetBytes := int(count) * bitsetBytes
+		if totalBitsetBytes < 0 || totalBitsetBytes > d.remaining() {
+			return nil, nil, errors.New("attribute index dictionary bitsets exceed section size")
+		}
+		bitsets = data[len(data)-totalBitsetBytes:]
+		d.data = data[:len(data)-totalBitsetBytes]
 	}
 	vals := make([]parquet.Value, int(count))
 	for idx := range vals {
 		v, err := decodeAttributeIndexParquetValue(&d, valueType)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		vals[idx] = v
 	}
 	if d.remaining() != 0 {
-		return nil, errors.New("trailing data in attribute index dictionary")
+		return nil, nil, errors.New("trailing data in attribute index dictionary")
 	}
-	return vals, nil
+	return vals, bitsets, nil
 }
 
 func decodeAttributeIndexParquetValue(d *attributeIndexDecoder, valueType attributeIndexValueType) (parquet.Value, error) {
@@ -906,14 +1106,14 @@ func (w *attributeIndexTopologyWalker) reset(firstRG, lastRG uint32) {
 	w.spanHint = 0
 }
 
-func (w *attributeIndexTopologyWalker) ensureRG(ctx context.Context, reader *attributeIndexReader, scope attributeIndexScope, owner uint32) error {
+func (w *attributeIndexTopologyWalker) ensureRG(ctx context.Context, reader *attributeIndexReader, topoCache *attributeIndexTopologyCache, scope attributeIndexScope, owner uint32) error {
 	if w.loadedRG && owner >= w.rgMeta.FirstOwner[scope] && owner < w.rgMeta.FirstOwner[scope]+w.rgMeta.OwnerCount[scope] {
 		return nil
 	}
 	for rg := w.curRG; rg <= w.lastRG; rg++ {
 		meta := &reader.directory.RowGroupMetas[rg]
 		if owner >= meta.FirstOwner[scope] && owner < meta.FirstOwner[scope]+meta.OwnerCount[scope] {
-			topo, err := reader.loadTopology(ctx, rg)
+			topo, err := topoCache.load(ctx, reader, rg, scope)
 			if err != nil {
 				return err
 			}
@@ -952,8 +1152,8 @@ func findParentIndex(arr []uint32, child uint32, hint *int) int {
 	return idx
 }
 
-func (w *attributeIndexTopologyWalker) ownerToRowNumber(ctx context.Context, reader *attributeIndexReader, jobFirstTrace uint32, scope attributeIndexScope, owner uint32, attrIdx int32) (parquetquery.RowNumber, error) {
-	if err := w.ensureRG(ctx, reader, scope, owner); err != nil {
+func (w *attributeIndexTopologyWalker) ownerToRowNumber(ctx context.Context, reader *attributeIndexReader, topoCache *attributeIndexTopologyCache, jobFirstTrace uint32, scope attributeIndexScope, owner uint32, attrIdx int32) (parquetquery.RowNumber, error) {
+	if err := w.ensureRG(ctx, reader, topoCache, scope, owner); err != nil {
 		return parquetquery.EmptyRowNumber(), err
 	}
 	rn := parquetquery.EmptyRowNumber()
@@ -1040,7 +1240,7 @@ func (it *attributeIndexIterator) computeMinOwner(seekTo parquetquery.RowNumber,
 		return rgMeta.FirstOwner[scope], false, nil
 	}
 
-	topo, err := it.reader.loadTopology(it.ctx, targetRG)
+	topo, err := it.topoCache.load(it.ctx, it.reader, targetRG, scope)
 	if err != nil {
 		return 0, false, err
 	}

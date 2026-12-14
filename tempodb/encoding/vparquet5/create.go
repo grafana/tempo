@@ -203,11 +203,13 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		aiW := &backendWriter{ctx, to, AttributeIndexFileName, uuid.UUID(meta.BlockID), meta.TenantID, nil}
 		aiBW := createBufferedWriter(aiW)
 		aiWriter, err := newAttributeIndexWriter(newMeta, schema, aiBW, attributeIndexWriterOptions{
-			FlushBudgetBytes: 0, // RG-aligned flushes with mid-RG safety cap
-			MaxBufferedBytes: maxBuffered,
-			MaxUniqueKeys:    maxKeys,
-			MaxIndexBytes:    cfg.AttributeIndexMaxBytes,
-			IncludeIterators: true,
+			FlushBudgetBytes:        0, // RG-aligned flushes with mid-RG safety cap
+			MaxBufferedBytes:        maxBuffered,
+			MaxUniqueKeys:           maxKeys,
+			MaxIndexBytes:           cfg.AttributeIndexMaxBytes,
+			IncludeIterators:        true,
+			IncludeDictRGBitsets:    true,
+			SkipHighCardinalityRuns: true,
 		})
 		if err != nil {
 			sb.attrIndexErr = err

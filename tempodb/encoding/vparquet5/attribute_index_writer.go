@@ -43,6 +43,13 @@ type attributeIndexWriterOptions struct {
 	// IncludeIterators writes per-RG topology and per-run owners/attrIdx/elemIdx sections
 	// gated by attributeIndexFeatureIterators.
 	IncludeIterators bool
+	// IncludeDictRGBitsets writes per-value row-group bitsets into multi-RG dictionaries
+	// (gated by attributeIndexFeatureDictRGBitsets) and stores dictionary-only payloads for
+	// dedicated columns so sharded SearchTagValuesV2 never reads valuesData.
+	IncludeDictRGBitsets bool
+	// SkipHighCardinalityRuns drops value/posting payloads for near-unique (GUID-like) runs
+	// while keeping key presence and row-group metadata in the directory.
+	SkipHighCardinalityRuns bool
 }
 
 // attributeIndexWriter builds an attribute index incrementally from stored Trace or raw parquet.Row inputs.
@@ -96,6 +103,7 @@ type attributeIndexRunBuilder struct {
 	lastRG      uint32
 	hasRG       bool
 	useDict     bool
+	skipped     bool
 	strDict     map[string]uint32
 	strVals     []string
 	lastStr     string
@@ -107,6 +115,8 @@ type attributeIndexRunBuilder struct {
 	dblVals     []uint64
 	boolDict    [2]int32
 	boolVals    []bool
+	valLastRG   []uint32
+	valRGPairs  []uint32
 	codesBuf    []byte
 	rawBuf      []byte
 	lastOwner   uint32
@@ -152,6 +162,10 @@ func encodeAttributeIndexTopology(t *attributeIndexRowGroupTopologyData, rawBuf,
 }
 
 func decodeAttributeIndexTopology(compressed []byte, rawLen uint64) (*attributeIndexRowGroupTopologyData, error) {
+	return decodeAttributeIndexTopologyForScope(compressed, rawLen, attributeIndexScopeLink)
+}
+
+func decodeAttributeIndexTopologyForScope(compressed []byte, rawLen uint64, maxScope attributeIndexScope) (*attributeIndexRowGroupTopologyData, error) {
 	raw, err := decodeAttributeIndexSection(compressed, rawLen)
 	if err != nil {
 		return nil, fmt.Errorf("decoding attribute index topology: %w", err)
@@ -181,14 +195,26 @@ func decodeAttributeIndexTopology(compressed []byte, rawLen uint64) (*attributeI
 	if topo.traceFirstResource, err = readDeltas(); err != nil {
 		return nil, err
 	}
+	if maxScope < attributeIndexScopeInstrumentation {
+		return &topo, nil
+	}
 	if topo.resourceFirstScope, err = readDeltas(); err != nil {
 		return nil, err
+	}
+	if maxScope < attributeIndexScopeSpan {
+		return &topo, nil
 	}
 	if topo.scopeFirstSpan, err = readDeltas(); err != nil {
 		return nil, err
 	}
+	if maxScope < attributeIndexScopeEvent {
+		return &topo, nil
+	}
 	if topo.spanFirstEvent, err = readDeltas(); err != nil {
 		return nil, err
+	}
+	if maxScope < attributeIndexScopeLink {
+		return &topo, nil
 	}
 	if topo.spanFirstLink, err = readDeltas(); err != nil {
 		return nil, err
@@ -213,6 +239,9 @@ func newAttributeIndexWriter(meta *backend.BlockMeta, schema *parquet.Schema, ou
 	var featureFlags uint16
 	if options.IncludeIterators {
 		featureFlags |= attributeIndexFeatureIterators
+	}
+	if options.IncludeDictRGBitsets {
+		featureFlags |= attributeIndexFeatureDictRGBitsets
 	}
 
 	w := &attributeIndexWriter{
@@ -423,7 +452,18 @@ func (w *attributeIndexWriter) recycleRunBuilder(run *attributeIndexRunBuilder) 
 	run.ownersBuf = resetBuf(run.ownersBuf)
 	run.attrIdxBuf = resetBuf(run.attrIdxBuf)
 	run.elemIdxBuf = resetBuf(run.elemIdxBuf)
+	if cap(run.valLastRG) > 1024 {
+		run.valLastRG = nil
+	} else {
+		run.valLastRG = run.valLastRG[:0]
+	}
+	if cap(run.valRGPairs) > 4096 {
+		run.valRGPairs = nil
+	} else {
+		run.valRGPairs = run.valRGPairs[:0]
+	}
 	run.rowGroups = nil // transferred to directory.Runs
+	run.skipped = false
 	if len(w.runFreeList) < 1024 {
 		w.runFreeList = append(w.runFreeList, run)
 	}
@@ -516,6 +556,45 @@ func appendSmallUvarint(buf []byte, v uint64) []byte {
 	return binary.AppendUvarint(buf, v)
 }
 
+func (w *attributeIndexWriter) isDictOnlyColumn(run *attributeIndexRunBuilder) bool {
+	return run.column && w.options.IncludeDictRGBitsets && w.options.SkipHighCardinalityRuns
+}
+
+func (w *attributeIndexWriter) markRunSkipped(run *attributeIndexRunBuilder) {
+	run.skipped = true
+	run.useDict = false
+	run.strDict = nil
+	run.strVals = nil
+	run.lastStr = ""
+	run.hasLastStr = false
+	run.intDict = nil
+	run.intVals = nil
+	run.dblDict = nil
+	run.dblVals = nil
+	run.boolVals = nil
+	run.valLastRG = nil
+	run.valRGPairs = nil
+	run.codesBuf = nil
+	run.rawBuf = nil
+	run.ownersBuf = nil
+	run.attrIdxBuf = nil
+	run.elemIdxBuf = nil
+	run.hasArray = false
+}
+
+func (w *attributeIndexWriter) recordCodeRG(run *attributeIndexRunBuilder, code uint32) int {
+	rgTag := w.currentRowGroup + 1
+	if int(code) >= len(run.valLastRG) {
+		run.valLastRG = append(run.valLastRG, make([]uint32, int(code)+1-len(run.valLastRG))...)
+	}
+	if run.valLastRG[code] == rgTag {
+		return 0
+	}
+	run.valLastRG[code] = rgTag
+	run.valRGPairs = append(run.valRGPairs, code, w.currentRowGroup)
+	return 8
+}
+
 func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, owner uint32, attrIdx int32, elemIdx uint32) int {
 	if !run.hasRG || run.lastRG != w.currentRowGroup {
 		run.rowGroups = append(run.rowGroups, attributeIndexRunRowGroup{
@@ -525,8 +604,12 @@ func (w *attributeIndexWriter) recordEntryMeta(run *attributeIndexRunBuilder, ow
 		run.lastRG = w.currentRowGroup
 		run.hasRG = true
 	}
+	if run.skipped {
+		run.count++
+		return 0
+	}
 	added := 0
-	if w.options.IncludeIterators {
+	if w.options.IncludeIterators && !w.isDictOnlyColumn(run) {
 		delta := owner
 		if run.hasOwner {
 			delta = owner - run.lastOwner
@@ -576,6 +659,9 @@ func shouldSwitchDictToRaw(count, distinct uint64) bool {
 func (w *attributeIndexWriter) addString(scope attributeIndexScope, keyBytes []byte, keyStr string, column bool, owner uint32, attrIdx int32, elemIdx uint32, valBytes []byte, valStr string) {
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexString, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	if run.useDict {
 		var code uint32
 		if run.hasLastStr && ((valBytes != nil && string(valBytes) == run.lastStr) || (valBytes == nil && valStr == run.lastStr)) {
@@ -607,11 +693,19 @@ func (w *attributeIndexWriter) addString(scope attributeIndexScope, keyBytes []b
 			run.lastStrCode = code
 			run.hasLastStr = true
 		}
-		before := len(run.codesBuf)
-		run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
-		added += len(run.codesBuf) - before
+		if w.isDictOnlyColumn(run) {
+			added += w.recordCodeRG(run, code)
+		} else {
+			before := len(run.codesBuf)
+			run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
+			added += len(run.codesBuf) - before
+		}
 
 		if shouldSwitchDictToRaw(run.count, uint64(len(run.strVals))) {
+			if w.options.SkipHighCardinalityRuns {
+				w.markRunSkipped(run)
+				return
+			}
 			run.switchStringToRaw()
 		}
 	} else {
@@ -651,6 +745,9 @@ func (r *attributeIndexRunBuilder) switchStringToRaw() {
 func (w *attributeIndexWriter) addInt(scope attributeIndexScope, keyBytes []byte, keyStr string, column bool, owner uint32, attrIdx int32, elemIdx uint32, val int64) {
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexInt, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	if run.useDict {
 		if run.intDict == nil {
 			run.intDict = make(map[int64]uint32, 8)
@@ -662,11 +759,19 @@ func (w *attributeIndexWriter) addInt(scope attributeIndexScope, keyBytes []byte
 			run.intVals = append(run.intVals, val)
 			added += 24
 		}
-		before := len(run.codesBuf)
-		run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
-		added += len(run.codesBuf) - before
+		if w.isDictOnlyColumn(run) {
+			added += w.recordCodeRG(run, code)
+		} else {
+			before := len(run.codesBuf)
+			run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
+			added += len(run.codesBuf) - before
+		}
 
 		if shouldSwitchDictToRaw(run.count, uint64(len(run.intVals))) {
+			if w.options.SkipHighCardinalityRuns {
+				w.markRunSkipped(run)
+				return
+			}
 			run.switchIntToRaw()
 		}
 	} else {
@@ -697,6 +802,9 @@ func (w *attributeIndexWriter) addDouble(scope attributeIndexScope, keyBytes []b
 	bits := math.Float64bits(val)
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexDouble, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	if run.useDict {
 		if run.dblDict == nil {
 			run.dblDict = make(map[uint64]uint32, 8)
@@ -708,11 +816,19 @@ func (w *attributeIndexWriter) addDouble(scope attributeIndexScope, keyBytes []b
 			run.dblVals = append(run.dblVals, bits)
 			added += 24
 		}
-		before := len(run.codesBuf)
-		run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
-		added += len(run.codesBuf) - before
+		if w.isDictOnlyColumn(run) {
+			added += w.recordCodeRG(run, code)
+		} else {
+			before := len(run.codesBuf)
+			run.codesBuf = appendSmallUvarint(run.codesBuf, uint64(code))
+			added += len(run.codesBuf) - before
+		}
 
 		if shouldSwitchDictToRaw(run.count, uint64(len(run.dblVals))) {
+			if w.options.SkipHighCardinalityRuns {
+				w.markRunSkipped(run)
+				return
+			}
 			run.switchDoubleToRaw()
 		}
 	} else {
@@ -742,6 +858,9 @@ func (r *attributeIndexRunBuilder) switchDoubleToRaw() {
 func (w *attributeIndexWriter) addBool(scope attributeIndexScope, keyBytes []byte, keyStr string, column bool, owner uint32, attrIdx int32, elemIdx uint32, val bool) {
 	run := w.getRun(scope, keyBytes, keyStr, attributeIndexBool, column)
 	added := w.recordEntryMeta(run, owner, attrIdx, elemIdx)
+	if run.skipped {
+		return
+	}
 	slot := 0
 	if val {
 		slot = 1
@@ -752,9 +871,13 @@ func (w *attributeIndexWriter) addBool(scope attributeIndexScope, keyBytes []byt
 		run.boolDict[slot] = code
 		run.boolVals = append(run.boolVals, val)
 	}
-	before := len(run.codesBuf)
-	run.codesBuf = binary.AppendUvarint(run.codesBuf, uint64(code))
-	added += len(run.codesBuf) - before
+	if w.isDictOnlyColumn(run) {
+		added += w.recordCodeRG(run, uint32(code))
+	} else {
+		before := len(run.codesBuf)
+		run.codesBuf = binary.AppendUvarint(run.codesBuf, uint64(code))
+		added += len(run.codesBuf) - before
+	}
 	w.scopes[scope].estimatedBytes += added
 }
 
@@ -1101,6 +1224,33 @@ func (w *attributeIndexWriter) flushScope(scope attributeIndexScope) error {
 
 func (w *attributeIndexWriter) writeRun(r *attributeIndexRunBuilder) (attributeIndexRun, error) {
 	runOffset := w.output.offset
+	if !r.skipped && w.options.SkipHighCardinalityRuns && r.useDict && r.count >= 64 && r.valueType != attributeIndexPresence && r.valueType != attributeIndexBool {
+		var distinct uint64
+		switch r.valueType {
+		case attributeIndexString:
+			distinct = uint64(len(r.strVals))
+		case attributeIndexInt:
+			distinct = uint64(len(r.intVals))
+		case attributeIndexDouble:
+			distinct = uint64(len(r.dblVals))
+		}
+		if distinct*20 >= r.count*19 {
+			r.skipped = true
+		}
+	}
+	if r.skipped {
+		return attributeIndexRun{
+			key:        r.key,
+			Scope:      r.scope,
+			ValueType:  r.valueType,
+			EntryCount: r.count,
+			Offset:     runOffset,
+			Column:     r.column,
+			Skipped:    true,
+			RowGroups:  r.rowGroups,
+		}, nil
+	}
+
 	var (
 		dictLen, dictRawLen       uint64
 		dictChecksum              uint32
@@ -1129,7 +1279,7 @@ func (w *attributeIndexWriter) writeRun(r *attributeIndexRunBuilder) (attributeI
 	}
 
 	if r.valueType != attributeIndexPresence {
-		if useDict && r.count > 16 {
+		if useDict && !w.options.SkipHighCardinalityRuns && r.count > 16 {
 			switch r.valueType {
 			case attributeIndexString:
 				if uint64(len(r.strVals)) == r.count {
@@ -1151,24 +1301,29 @@ func (w *attributeIndexWriter) writeRun(r *attributeIndexRunBuilder) (attributeI
 
 		if useDict {
 			w.dictScratch.Reset()
+			dictCount := 0
 			switch r.valueType {
 			case attributeIndexString:
-				w.dictScratch.uvarint(uint64(len(r.strVals)))
+				dictCount = len(r.strVals)
+				w.dictScratch.uvarint(uint64(dictCount))
 				for _, s := range r.strVals {
 					w.dictScratch.string(s)
 				}
 			case attributeIndexInt:
-				w.dictScratch.uvarint(uint64(len(r.intVals)))
+				dictCount = len(r.intVals)
+				w.dictScratch.uvarint(uint64(dictCount))
 				for _, v := range r.intVals {
 					w.dictScratch.varint(v)
 				}
 			case attributeIndexDouble:
-				w.dictScratch.uvarint(uint64(len(r.dblVals)))
+				dictCount = len(r.dblVals)
+				w.dictScratch.uvarint(uint64(dictCount))
 				for _, bits := range r.dblVals {
 					w.dictScratch.uint64(bits)
 				}
 			case attributeIndexBool:
-				w.dictScratch.uvarint(uint64(len(r.boolVals)))
+				dictCount = len(r.boolVals)
+				w.dictScratch.uvarint(uint64(dictCount))
 				for _, b := range r.boolVals {
 					if b {
 						w.dictScratch.uint8(1)
@@ -1177,12 +1332,47 @@ func (w *attributeIndexWriter) writeRun(r *attributeIndexRunBuilder) (attributeI
 					}
 				}
 			}
+			if w.options.IncludeDictRGBitsets && len(r.rowGroups) > 1 {
+				bitsetBytes := attributeIndexRunBitsetBytes(r.rowGroups)
+				if bitsetBytes > 0 {
+					firstRG := r.rowGroups[0].rowGroup
+					bitsets := make([]byte, dictCount*bitsetBytes)
+					if w.isDictOnlyColumn(r) {
+						for i := 0; i+1 < len(r.valRGPairs); i += 2 {
+							code := int(r.valRGPairs[i])
+							rel := r.valRGPairs[i+1] - firstRG
+							bitsets[code*bitsetBytes+int(rel/8)] |= 1 << (rel % 8)
+						}
+					} else {
+						dec := attributeIndexDecoder{data: r.codesBuf}
+						for rgIdx, rg := range r.rowGroups {
+							endEntry := r.count
+							if rgIdx+1 < len(r.rowGroups) {
+								endEntry = r.rowGroups[rgIdx+1].firstEntry
+							}
+							rel := rg.rowGroup - firstRG
+							byteOff := int(rel / 8)
+							bit := byte(1 << (rel % 8))
+							for entry := rg.firstEntry; entry < endEntry; entry++ {
+								code, err := dec.uvarint()
+								if err != nil {
+									return attributeIndexRun{}, err
+								}
+								bitsets[int(code)*bitsetBytes+byteOff] |= bit
+							}
+						}
+					}
+					_, _ = w.dictScratch.Write(bitsets)
+				}
+			}
 			var err error
 			if dictLen, dictRawLen, dictChecksum, err = writeSection(w.dictScratch.Bytes()); err != nil {
 				return attributeIndexRun{}, err
 			}
-			if valsLen, valsRawLen, valsChecksum, err = writeSection(r.codesBuf); err != nil {
-				return attributeIndexRun{}, err
+			if !(r.column && w.options.IncludeDictRGBitsets) {
+				if valsLen, valsRawLen, valsChecksum, err = writeSection(r.codesBuf); err != nil {
+					return attributeIndexRun{}, err
+				}
 			}
 		} else {
 			var err error
@@ -1194,7 +1384,8 @@ func (w *attributeIndexWriter) writeRun(r *attributeIndexRunBuilder) (attributeI
 		useDict = true
 	}
 
-	if w.options.IncludeIterators {
+	dictOnlyColumn := r.column && useDict && w.options.IncludeDictRGBitsets
+	if w.options.IncludeIterators && !dictOnlyColumn {
 		var err error
 		if ownersLen, ownersRawLen, ownersChecksum, err = writeSection(r.ownersBuf); err != nil {
 			return attributeIndexRun{}, err
@@ -1268,6 +1459,12 @@ func (w *attributeIndexWriter) Complete(dataSize uint64, footerSize uint32, foot
 		return stats, fmt.Errorf("writing attribute index trailer: %w", err)
 	}
 
+	var skippedRuns uint64
+	for i := range w.directory.Runs {
+		if w.directory.Runs[i].Skipped {
+			skippedRuns++
+		}
+	}
 	stats = AttributeIndexBuildStats{
 		SizeBytes:      w.output.offset,
 		DirectoryBytes: uint64(len(encodedDirectory)),
@@ -1275,6 +1472,7 @@ func (w *attributeIndexWriter) Complete(dataSize uint64, footerSize uint32, foot
 		Runs:           uint64(len(w.directory.Runs)),
 		Flushes:        uint64(len(w.directory.Flushes)),
 		RowGroups:      uint64(w.directory.RowGroups),
+		SkippedRuns:    skippedRuns,
 	}
 	return stats, nil
 }
