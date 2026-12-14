@@ -39,12 +39,28 @@ func NewSharded(ttl time.Duration, maxItems int, onComplete, onExpire Callback, 
 	return s
 }
 
+// shardIDs is the part of an edgeKey that picks its shard. It holds no
+// pointers, so maphash hashes it as plain memory. Hashing the whole key is
+// several times slower, because its fallback string makes maphash hash it
+// field by field.
+type shardIDs struct {
+	traceID [maxTraceIDLen]byte
+	spanID  [maxSpanIDLen]byte
+}
+
 // shardFor returns the Store that owns key. Equal keys always pick the same
 // Store, so both halves of an edge, and its dropped sides, meet there. The
 // span ID is part of the key, so the edges of one large trace spread across
 // shards.
 func (s *Sharded) shardFor(key *edgeKey) *Store {
-	return s.shards[maphash.Comparable(s.seed, *key)%uint64(len(s.shards))]
+	var h uint64
+	if key.fallback != "" {
+		// Oversized IDs are kept only in the fallback string.
+		h = maphash.String(s.seed, key.fallback)
+	} else {
+		h = maphash.Comparable(s.seed, shardIDs{key.traceID, key.spanID})
+	}
+	return s.shards[h%uint64(len(s.shards))]
 }
 
 // UpsertEdgeFromBytes is Store.UpsertEdgeFromBytes on the edge's shard.
