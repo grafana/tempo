@@ -178,8 +178,9 @@ ingest:
     tls_enabled: true
 ```
 
-Pass `-config.expand-env=true` when using environment variables.
-For private certificate authorities, mount the CA bundle and set `tls_ca_path`; mutual TLS also requires `tls_cert_path` and `tls_key_path`.
+Pass `-config.expand-env=true` to expand the username and password variables.
+For private certificate authorities, mount the CA bundle and set `tls_ca_path`.
+Mutual TLS also requires `tls_cert_path` and `tls_key_path`.
 Don't use `tls_insecure_skip_verify` in production.
 
 Tempo also supports `OAUTHBEARER` and `AWS_MSK_IAM`.
@@ -188,6 +189,34 @@ Refer to the [ingest configuration reference](/docs/tempo/<TEMPO_VERSION>/config
 If you deploy Tempo with the community-maintained `tempo-distributed` Helm chart,
 refer to [Get started with Grafana Tempo using Helm](/docs/helm-charts/tempo-distributed/next/get-started-helm-charts)
 for Helm values and deployment instructions.
+
+### Use IRSA with Amazon MSK
+
+On Amazon EKS, [configure IAM roles for service accounts (IRSA)](https://docs.aws.amazon.com/eks/latest/userguide/pod-configuration.html)
+for each Tempo component that connects to Kafka.
+Grant each role the [Kafka permissions its component needs](#create-the-topic).
+
+Use your MSK cluster's IAM bootstrap brokers with TLS.
+Omit the `sasl_msk_iam_*` credential fields to use the AWS SDK default credential chain.
+
+```yaml
+ingest:
+  kafka:
+    address: <MSK_IAM_BOOTSTRAP_BROKERS>
+    topic: tempo-traces
+    auto_create_topic_enabled: false
+    sasl_mechanism: AWS_MSK_IAM
+    tls_enabled: true
+```
+
+If the pod has no AWS region configured, set `AWS_REGION` or `AWS_DEFAULT_REGION`
+for AWS Security Token Service (STS).
+Tempo gets the Kafka signing region from the broker hostname.
+When Tempo authenticates, the SDK refreshes IRSA credentials that expire within five minutes.
+
+Static AWS credentials in the pod's environment take precedence over IRSA.
+Without IRSA or EKS Pod Identity,
+pods with access to instance metadata can use the node's IAM role.
 
 ## Validate and monitor
 

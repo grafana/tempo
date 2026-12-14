@@ -444,6 +444,7 @@ Distributors write to Kafka, and downstream consumers (block-builders, live-stor
 In monolithic mode (`target: all`), distributors bypass Kafka entirely, so these settings don't apply.
 
 For more information on configuration options, refer to [this file](https://github.com/grafana/tempo/blob/main/pkg/ingest/config.go).
+See [how to use IRSA with Amazon MSK](/docs/tempo/<TEMPO_VERSION>/set-up-for-tracing/setup-tempo/configure-kafka/#use-irsa-with-amazon-msk).
 For architectural details, refer to the [Kafka architecture](/docs/tempo/<TEMPO_VERSION>/reference-tempo-architecture/components/kafka/) documentation.
 
 ```yaml
@@ -511,12 +512,13 @@ ingest:
         # Timeout for requesting the token from the HTTP socket.
         [sasl_oauthbearer_http_socket_timeout: <duration> | default = 10s]
 
-        # AWS_MSK_IAM mechanism: exactly one credentials source must be configured.
+        # AWS_MSK_IAM uses the AWS SDK default credential chain, including IRSA and EKS Pod Identity.
+        # To override it, choose one source (static keys, a JSON file, or an HTTP socket).
         # The AWS access key ID.
         [sasl_msk_iam_access_key: <string>]
         # The AWS secret access key.
         [sasl_msk_iam_secret_key: <string>]
-        # Optional AWS session token.
+        # Optional session token for static AWS keys.
         [sasl_msk_iam_session_token: <string>]
         # Optional user agent to send when authenticating.
         [sasl_msk_iam_user_agent: <string>]
