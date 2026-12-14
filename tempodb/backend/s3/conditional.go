@@ -1,9 +1,11 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -15,18 +17,94 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
-// probeTimeout bounds the startup probe, which minio retries on server errors.
-const probeTimeout = 30 * time.Second
+const (
+	// probeTimeout bounds the probe, which minio retries on server errors.
+	probeTimeout = 10 * time.Second
+	// conditionalWritesRecheckInterval is how often a backend that doesn't support conditional
+	// writes is probed again, in case it was a transient error.
+	conditionalWritesRecheckInterval = 30 * time.Minute
+	// probeObjectPrefix is the name of the probe object, without its random suffix.
+	probeObjectPrefix = ".tempo-conditional-write-probe-"
+)
 
 // errConditionalWritesUnsupported is returned when the backend rejects a request with a precondition.
 var errConditionalWritesUnsupported = errors.New("backend does not support conditional writes")
 
-// probeConditionalWrites checks if the backend honors the If-Match header of PutObject.
-func (rw *readerWriter) probeConditionalWrites(ctx context.Context) {
+// conditionalWriteSupport is whether the backend honors the preconditions of PutObject.
+type conditionalWriteSupport int32
+
+const (
+	conditionalWritesUnknown conditionalWriteSupport = iota
+	conditionalWritesSupported
+	conditionalWritesUnsupported
+)
+
+func (rw *readerWriter) support() conditionalWriteSupport {
+	return conditionalWriteSupport(rw.conditionalWrites.support.Load())
+}
+
+func (rw *readerWriter) setUnsupported() {
+	rw.conditionalWrites.checkedAt.Store(time.Now().UnixNano())
+	rw.conditionalWrites.support.Store(int32(conditionalWritesUnsupported))
+}
+
+// needsProbe returns true if the support of the backend is unknown, or if it's unsupported and
+// it's time to check again.
+func (rw *readerWriter) needsProbe() bool {
+	switch rw.support() {
+	case conditionalWritesUnknown:
+		return true
+	case conditionalWritesUnsupported:
+		return time.Since(time.Unix(0, rw.conditionalWrites.checkedAt.Load())) >= rw.conditionalWrites.recheckInterval
+	default:
+		return false
+	}
+}
+
+// ensureProbed probes the backend if needed, once for concurrent requests.
+func (rw *readerWriter) ensureProbed(ctx context.Context, keypath backend.KeyPath) {
+	rw.conditionalWrites.probeMu.Lock()
+	defer rw.conditionalWrites.probeMu.Unlock()
+
+	if rw.needsProbe() {
+		rw.probeConditionalWrites(ctx, keypath)
+	}
+}
+
+// probeConditionalWrites checks if the backend honors the If-Match header of PutObject, with an
+// object next to the objects at keypath. If it can't tell, the support stays unknown, or stays
+// unsupported until the next recheck.
+func (rw *readerWriter) probeConditionalWrites(ctx context.Context, keypath backend.KeyPath) {
+	result, msg, err := rw.sendProbe(ctx, keypath)
+
+	logArgs := []any{"msg", msg, "bucket", rw.cfg.Bucket}
+	if err != nil {
+		logArgs = append(logArgs, "err", err)
+	}
+
+	switch {
+	case result == conditionalWritesSupported:
+		rw.conditionalWrites.support.Store(int32(conditionalWritesSupported))
+		level.Info(rw.logger).Log(logArgs...)
+	case rw.support() == conditionalWritesUnsupported:
+		// a recheck that found no support
+		rw.setUnsupported()
+		level.Debug(rw.logger).Log(logArgs...)
+	case result == conditionalWritesUnsupported:
+		rw.setUnsupported()
+		level.Warn(rw.logger).Log(logArgs...)
+	default:
+		level.Warn(rw.logger).Log(logArgs...)
+	}
+}
+
+// sendProbe writes a probe object with an If-Match header of an ETag no object has, and returns
+// whether the backend honored it with a message for the logs.
+func (rw *readerWriter) sendProbe(ctx context.Context, keypath backend.KeyPath) (conditionalWriteSupport, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	name := backend.ObjectFileName(backend.KeyPathWithPrefix(nil, rw.cfg.Prefix), ".tempo-conditional-write-probe-"+uuid.NewString())
+	name := backend.ObjectFileName(backend.KeyPathWithPrefix(keypath, rw.cfg.Prefix), probeObjectPrefix+uuid.NewString())
 
 	opts := getPutObjectOptions(rw)
 	opts.DisableMultipart = true
@@ -38,18 +116,38 @@ func (rw *readerWriter) probeConditionalWrites(ctx context.Context) {
 	resp, isResponse := errorResponse(err)
 	switch {
 	case isResponse && isPreconditionFailure(resp):
-		rw.conditionalWrites.Store(true)
-		level.Info(rw.logger).Log("msg", "s3 backend supports conditional writes", "bucket", rw.cfg.Bucket)
+		return conditionalWritesSupported, "s3 backend supports conditional writes", nil
 	case err == nil:
-		level.Warn(rw.logger).Log("msg", "s3 backend ignores conditional write headers, versioned writes are best-effort", "bucket", rw.cfg.Bucket)
 		if err := rw.core.RemoveObject(ctx, rw.cfg.Bucket, name, minio.RemoveObjectOptions{}); err != nil {
 			level.Warn(rw.logger).Log("msg", "failed to delete the conditional write probe object", "object", name, "err", err)
 		}
-	case isResponse && (resp.StatusCode == http.StatusBadRequest || isNotImplemented(resp)):
-		level.Warn(rw.logger).Log("msg", "s3 backend rejects conditional write headers, versioned writes are best-effort", "bucket", rw.cfg.Bucket, "err", err)
+		return conditionalWritesUnsupported, "s3 backend ignores conditional write headers, versioned writes are best-effort", nil
+	case isResponse && isNotImplemented(resp):
+		return conditionalWritesUnsupported, "s3 backend rejects conditional write headers, versioned writes are best-effort", err
 	default:
-		level.Warn(rw.logger).Log("msg", "could not determine if the s3 backend supports conditional writes, versioned writes are best-effort", "bucket", rw.cfg.Bucket, "err", err)
+		return conditionalWritesUnknown, "could not determine if the s3 backend supports conditional writes, versioned writes are best-effort", err
 	}
+}
+
+// confirmWrite returns the version of the object if it has the content of body. When a write is
+// applied but its response is lost, minio retries it, and the retry fails its preconditions.
+func (rw *readerWriter) confirmWrite(ctx context.Context, name string, keypath backend.KeyPath, body []byte) (backend.Version, bool) {
+	rc, version, err := rw.ReadVersioned(ctx, name, keypath)
+	if err != nil {
+		if !errors.Is(err, backend.ErrDoesNotExist) {
+			level.Warn(rw.logger).Log("msg", "failed to read the object after a failed conditional write", "object", name, "err", err)
+		}
+		return "", false
+	}
+	defer rc.Close()
+
+	stored, err := io.ReadAll(rc)
+	if err != nil || !bytes.Equal(stored, body) {
+		return "", false
+	}
+
+	level.Debug(rw.logger).Log("msg", "conditional write failed but the object has its content, it was applied by an earlier attempt or another request", "object", name)
+	return version, true
 }
 
 // applyPreconditions makes the write fail unless the object has the version. A version is the ETag

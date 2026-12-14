@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/grafana/dskit/flagext"
 	"github.com/stretchr/testify/assert"
@@ -36,6 +37,9 @@ const (
 	modeBadRequest
 	modeForbidden
 	modeConflict
+	// modeLoseResponse evaluates the preconditions and stores the object, but responds with an
+	// error once, as if the response was lost. Then it switches to modeHonour.
+	modeLoseResponse
 )
 
 type recordedRequest struct {
@@ -56,6 +60,8 @@ type fakeConditionalS3 struct {
 	objects map[string]fakeObject
 	reqs    []recordedRequest
 	stored  int
+	// failGets makes reading objects fail
+	failGets bool
 }
 
 func newFakeConditionalS3(t *testing.T, mode conditionalMode) (*fakeConditionalS3, *Config) {
@@ -80,6 +86,12 @@ func (f *fakeConditionalS3) setMode(mode conditionalMode) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	f.mode = mode
+}
+
+func (f *fakeConditionalS3) setFailGets(fail bool) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	f.failGets = fail
 }
 
 func (f *fakeConditionalS3) reset() {
@@ -121,6 +133,8 @@ func (f *fakeConditionalS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult></ListBucketResult>`))
 	case r.Method == http.MethodPut:
 		f.put(w, r, key)
+	case r.Method == http.MethodGet && f.failGets:
+		writeFakeError(w, http.StatusForbidden, "AccessDenied")
 	case r.Method == http.MethodGet:
 		o, ok := f.objects[key]
 		if !ok {
@@ -148,6 +162,7 @@ func (f *fakeConditionalS3) put(w http.ResponseWriter, r *http.Request, key stri
 	ifMatch, ifNoneMatch := r.Header.Get("If-Match"), r.Header.Get("If-None-Match")
 	if ifMatch != "" || ifNoneMatch != "" {
 		current, exists := f.objects[key]
+		evaluate := f.mode == modeHonour || f.mode == modeLoseResponse
 		switch {
 		case f.mode == modeNotImplemented:
 			writeFakeError(w, http.StatusNotImplemented, "NotImplemented")
@@ -161,13 +176,13 @@ func (f *fakeConditionalS3) put(w http.ResponseWriter, r *http.Request, key stri
 		case f.mode == modeConflict:
 			writeFakeError(w, http.StatusConflict, "ConditionalRequestConflict")
 			return
-		case f.mode == modeHonour && ifNoneMatch == "*" && exists:
+		case evaluate && ifNoneMatch == "*" && exists:
 			writeFakeError(w, http.StatusPreconditionFailed, "PreconditionFailed")
 			return
-		case f.mode == modeHonour && ifMatch != "" && !exists:
+		case evaluate && ifMatch != "" && !exists:
 			writeFakeError(w, http.StatusNotFound, "NoSuchKey")
 			return
-		case f.mode == modeHonour && ifMatch != "" && ifMatch != `"`+current.etag+`"`:
+		case evaluate && ifMatch != "" && ifMatch != `"`+current.etag+`"`:
 			writeFakeError(w, http.StatusPreconditionFailed, "PreconditionFailed")
 			return
 		}
@@ -176,6 +191,12 @@ func (f *fakeConditionalS3) put(w http.ResponseWriter, r *http.Request, key stri
 	f.stored++
 	etag := fmt.Sprintf("etag-%d", f.stored)
 	f.objects[key] = fakeObject{body: body, etag: etag}
+
+	if f.mode == modeLoseResponse {
+		f.mode = modeHonour
+		writeFakeError(w, http.StatusInternalServerError, "InternalError")
+		return
+	}
 	w.Header().Set("ETag", `"`+etag+`"`)
 }
 
@@ -225,34 +246,67 @@ func newTestVersionedReaderWriter(t *testing.T, cfg *Config) *readerWriter {
 	return rw.(*readerWriter)
 }
 
+// newProbedReaderWriter returns a client that probed the backend, with no requests recorded.
+func newProbedReaderWriter(t *testing.T, f *fakeConditionalS3, cfg *Config) *readerWriter {
+	t.Helper()
+
+	rw := newTestVersionedReaderWriter(t, cfg)
+	rw.probeConditionalWrites(context.Background(), backend.KeyPath{"overrides"})
+	f.reset()
+	return rw
+}
+
+func isProbe(req recordedRequest) bool {
+	return strings.Contains(req.key, probeObjectPrefix)
+}
+
+func probePuts(f *fakeConditionalS3) []recordedRequest {
+	var out []recordedRequest
+	for _, put := range f.recorded(http.MethodPut) {
+		if isProbe(put) {
+			out = append(out, put)
+		}
+	}
+	return out
+}
+
+func writePuts(f *fakeConditionalS3) []recordedRequest {
+	var out []recordedRequest
+	for _, put := range f.recorded(http.MethodPut) {
+		if !isProbe(put) {
+			out = append(out, put)
+		}
+	}
+	return out
+}
+
 func TestProbeConditionalWrites(t *testing.T) {
 	tests := []struct {
 		name          string
 		mode          conditionalMode
-		supported     bool
+		expected      conditionalWriteSupport
 		expectDeletes int
 	}{
-		{name: "backend honours the precondition", mode: modeHonour, supported: true},
-		{name: "backend ignores the precondition", mode: modeIgnore, expectDeletes: 1},
-		{name: "backend returns not implemented", mode: modeNotImplemented},
-		{name: "backend returns bad request", mode: modeBadRequest},
-		{name: "unexpected error", mode: modeForbidden},
+		{name: "backend honours the precondition", mode: modeHonour, expected: conditionalWritesSupported},
+		{name: "backend ignores the precondition", mode: modeIgnore, expected: conditionalWritesUnsupported, expectDeletes: 1},
+		{name: "backend returns not implemented", mode: modeNotImplemented, expected: conditionalWritesUnsupported},
+		{name: "backend returns bad request", mode: modeBadRequest, expected: conditionalWritesUnknown},
+		{name: "unexpected error", mode: modeForbidden, expected: conditionalWritesUnknown},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cfg := newFakeConditionalS3(t, tc.mode)
-
-			rw, err := internalNew(cfg, true, nil)
-			require.NoError(t, err)
+			rw := newTestVersionedReaderWriter(t, cfg)
 			f.reset()
 
-			rw.probeConditionalWrites(context.Background())
-			assert.Equal(t, tc.supported, rw.conditionalWrites.Load())
+			rw.probeConditionalWrites(context.Background(), backend.KeyPath{"overrides", "tenant"})
+			assert.Equal(t, tc.expected, rw.support())
 
 			puts := f.recorded(http.MethodPut)
 			require.Len(t, puts, 1)
-			assert.True(t, strings.HasPrefix(puts[0].key, conditionalPrefix+"/"), "probe key %q is not under the prefix", puts[0].key)
+			prefix := conditionalPrefix + "/overrides/tenant/" + probeObjectPrefix
+			assert.True(t, strings.HasPrefix(puts[0].key, prefix), "probe key %q is not next to the written object", puts[0].key)
 			assert.Regexp(t, `^"[0-9a-f]{32}"$`, puts[0].header.Get("If-Match"))
 			assert.Empty(t, puts[0].header.Get("If-None-Match"))
 
@@ -264,15 +318,66 @@ func TestProbeConditionalWrites(t *testing.T) {
 	}
 }
 
-func TestNewVersionedReaderWriterProbes(t *testing.T) {
-	_, cfg := newFakeConditionalS3(t, modeHonour)
-	assert.True(t, newTestVersionedReaderWriter(t, cfg).conditionalWrites.Load())
+func TestNewVersionedReaderWriterDoesNotProbe(t *testing.T) {
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	rw := newTestVersionedReaderWriter(t, cfg)
 
-	_, _, _, err := New(cfg)
+	assert.Empty(t, f.recorded(http.MethodPut))
+	assert.Equal(t, conditionalWritesUnknown, rw.support())
+}
+
+func TestWriteVersionedProbesOnFirstWrite(t *testing.T) {
+	const (
+		name = "overrides.json"
+		key  = conditionalPrefix + "/overrides/tenant/" + name
+	)
+	var (
+		ctx     = context.Background()
+		keypath = backend.KeyPath{"overrides", "tenant"}
+	)
+
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	rw := newTestVersionedReaderWriter(t, cfg)
+
+	v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.NoError(t, err)
-	rw, err := internalNew(cfg, true, nil)
+	assert.Equal(t, conditionalWritesSupported, rw.support())
+
+	puts := f.recorded(http.MethodPut)
+	require.Len(t, puts, 2)
+	assert.True(t, strings.HasPrefix(puts[0].key, conditionalPrefix+"/overrides/tenant/"+probeObjectPrefix), "first request is not the probe: %q", puts[0].key)
+	assert.Equal(t, key, puts[1].key)
+	assert.Equal(t, "*", puts[1].header.Get("If-None-Match"))
+
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
 	require.NoError(t, err)
-	assert.False(t, rw.conditionalWrites.Load(), "only versioned clients probe")
+	assert.Len(t, probePuts(f), 1, "the backend is only probed once")
+	assert.Len(t, writePuts(f), 2)
+}
+
+func TestWriteVersionedProbesOnce(t *testing.T) {
+	var (
+		ctx     = context.Background()
+		keypath = backend.KeyPath{"overrides", "tenant"}
+	)
+
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	rw := newTestVersionedReaderWriter(t, cfg)
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := rw.WriteVersioned(ctx, fmt.Sprintf("overrides-%d.json", i), keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+
+	assert.Len(t, probePuts(f), 1)
+	assert.Len(t, writePuts(f), 20)
+	assert.Equal(t, conditionalWritesSupported, rw.support())
 }
 
 func TestWriteVersionedConditional(t *testing.T) {
@@ -286,8 +391,7 @@ func TestWriteVersionedConditional(t *testing.T) {
 	)
 
 	f, cfg := newFakeConditionalS3(t, modeHonour)
-	rw := newTestVersionedReaderWriter(t, cfg)
-	f.reset()
+	rw := newProbedReaderWriter(t, f, cfg)
 
 	// create
 	v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
@@ -303,7 +407,7 @@ func TestWriteVersionedConditional(t *testing.T) {
 	assert.Equal(t, stored.etag, string(v1), "the version is the ETag of the PUT response")
 
 	// the object exists, so it isn't new anymore
-	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"b":2}`), 7, backend.VersionNew)
 	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
 
 	// update
@@ -336,28 +440,104 @@ func TestWriteVersionedConditional(t *testing.T) {
 	}
 	assert.Empty(t, f.recorded(http.MethodPut))
 
-	assert.True(t, rw.conditionalWrites.Load())
+	assert.Equal(t, conditionalWritesSupported, rw.support())
 }
 
 func TestWriteVersionedConflict(t *testing.T) {
 	f, cfg := newFakeConditionalS3(t, modeHonour)
-	rw := newTestVersionedReaderWriter(t, cfg)
+	rw := newProbedReaderWriter(t, f, cfg)
 
 	// a concurrent request is modifying the object
 	f.setMode(modeConflict)
 	_, err := rw.WriteVersioned(context.Background(), "overrides.json", backend.KeyPath{"overrides"}, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
-	assert.True(t, rw.conditionalWrites.Load())
+	assert.Equal(t, conditionalWritesSupported, rw.support())
+}
+
+func TestWriteVersionedLostResponse(t *testing.T) {
+	const (
+		name = "overrides.json"
+		key  = conditionalPrefix + "/overrides/tenant/" + name
+	)
+	var (
+		ctx     = context.Background()
+		keypath = backend.KeyPath{"overrides", "tenant"}
+	)
+
+	tests := []struct {
+		name   string
+		update bool
+	}{
+		{name: "new object"},
+		{name: "update", update: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cfg := newFakeConditionalS3(t, modeHonour)
+			rw := newProbedReaderWriter(t, f, cfg)
+
+			version := backend.VersionNew
+			if tc.update {
+				var err error
+				version, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+				require.NoError(t, err)
+			}
+
+			// the write is applied but its response is lost, minio retries it and the retry fails
+			// its preconditions
+			f.setMode(modeLoseResponse)
+			f.reset()
+			got, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, version)
+			require.NoError(t, err)
+			assert.Len(t, f.recorded(http.MethodPut), 2, "minio didn't retry the write")
+
+			stored, ok := f.object(key)
+			require.True(t, ok)
+			assert.Equal(t, `{"a":1}`, string(stored.body))
+			assert.Equal(t, stored.etag, string(got))
+		})
+	}
+}
+
+func TestWriteVersionedContentAlreadyStored(t *testing.T) {
+	const name = "overrides.json"
+	var (
+		ctx     = context.Background()
+		keypath = backend.KeyPath{"overrides", "tenant"}
+	)
+
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	rw := newProbedReaderWriter(t, f, cfg)
+
+	v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.NoError(t, err)
+	v2, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
+	require.NoError(t, err)
+
+	// the object already has the content, so the write is reported as applied
+	got, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
+	require.NoError(t, err)
+	assert.Equal(t, v2, got)
+
+	// the object can't be read back to compare it
+	f.setFailGets(true)
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
+	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
 }
 
 func TestWriteVersionedFallsBackWhenProbeFails(t *testing.T) {
 	tests := []struct {
-		name string
-		mode conditionalMode
+		name         string
+		mode         conditionalMode
+		expected     conditionalWriteSupport
+		expectProbes int
 	}{
-		{name: "backend ignores the precondition", mode: modeIgnore},
-		{name: "backend returns not implemented", mode: modeNotImplemented},
-		{name: "unexpected error", mode: modeForbidden},
+		{name: "backend ignores the precondition", mode: modeIgnore, expected: conditionalWritesUnsupported, expectProbes: 1},
+		{name: "backend returns not implemented", mode: modeNotImplemented, expected: conditionalWritesUnsupported, expectProbes: 1},
+		// the backend is probed again by every write until the probe can tell
+		{name: "backend returns bad request", mode: modeBadRequest, expected: conditionalWritesUnknown, expectProbes: 4},
+		{name: "unexpected error", mode: modeForbidden, expected: conditionalWritesUnknown, expectProbes: 4},
 	}
 
 	for _, tc := range tests {
@@ -370,8 +550,6 @@ func TestWriteVersionedFallsBackWhenProbeFails(t *testing.T) {
 
 			f, cfg := newFakeConditionalS3(t, tc.mode)
 			rw := newTestVersionedReaderWriter(t, cfg)
-			require.False(t, rw.conditionalWrites.Load())
-			f.reset()
 
 			v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 			require.NoError(t, err)
@@ -387,7 +565,9 @@ func TestWriteVersionedFallsBackWhenProbeFails(t *testing.T) {
 			_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, v1)
 			require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
 
-			for _, put := range f.recorded(http.MethodPut) {
+			assert.Equal(t, tc.expected, rw.support())
+			assert.Len(t, probePuts(f), tc.expectProbes)
+			for _, put := range writePuts(f) {
 				assert.Empty(t, put.header.Get("If-Match"))
 				assert.Empty(t, put.header.Get("If-None-Match"))
 			}
@@ -404,21 +584,84 @@ func TestWriteVersionedFallsBackWhenRejected(t *testing.T) {
 	)
 
 	f, cfg := newFakeConditionalS3(t, modeHonour)
-	rw := newTestVersionedReaderWriter(t, cfg)
-	require.True(t, rw.conditionalWrites.Load())
+	rw := newProbedReaderWriter(t, f, cfg)
+	require.Equal(t, conditionalWritesSupported, rw.support())
 
-	// the backend stops accepting preconditions after startup, the request fails
+	// the backend stops accepting preconditions after the probe, the request fails
 	f.setMode(modeNotImplemented)
 	_, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.ErrorIs(t, err, errConditionalWritesUnsupported)
-	assert.False(t, rw.conditionalWrites.Load())
+	assert.Equal(t, conditionalWritesUnsupported, rw.support())
 
-	// the next request uses the fallback
-	version, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	// the next request uses the fallback, without probing the backend again
+	v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.NoError(t, err)
-	assert.NotEmpty(t, version)
+	assert.Empty(t, probePuts(f))
 
 	stored, ok := f.object(key)
 	require.True(t, ok)
 	assert.Equal(t, "{}", string(stored.body))
+
+	// the backend accepts preconditions again, which a recheck finds
+	f.setMode(modeHonour)
+	f.reset()
+	rw.conditionalWrites.recheckInterval = 0
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
+	require.NoError(t, err)
+	assert.Equal(t, conditionalWritesSupported, rw.support())
+
+	puts := f.recorded(http.MethodPut)
+	require.Len(t, puts, 2)
+	assert.True(t, isProbe(puts[0]))
+	assert.Equal(t, `"`+string(v1)+`"`, puts[1].header.Get("If-Match"))
+}
+
+func TestWriteVersionedRechecksUnsupported(t *testing.T) {
+	const name = "overrides.json"
+	var (
+		ctx     = context.Background()
+		keypath = backend.KeyPath{"overrides", "tenant"}
+	)
+
+	f, cfg := newFakeConditionalS3(t, modeNotImplemented)
+	rw := newTestVersionedReaderWriter(t, cfg)
+
+	version, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.NoError(t, err)
+	require.Equal(t, conditionalWritesUnsupported, rw.support())
+	require.Len(t, probePuts(f), 1)
+
+	write := func(body string) {
+		t.Helper()
+		version, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(body), int64(len(body)), version)
+		require.NoError(t, err)
+	}
+
+	// the backend isn't probed again within the interval
+	f.setMode(modeHonour)
+	write(`{"a":1}`)
+	assert.Len(t, probePuts(f), 1)
+	assert.Equal(t, conditionalWritesUnsupported, rw.support())
+
+	// a recheck that can't tell keeps the backend unsupported until the next recheck
+	rw.conditionalWrites.recheckInterval = 0
+	f.setMode(modeForbidden)
+	checkedAt := rw.conditionalWrites.checkedAt.Load()
+	write(`{"b":2}`)
+	assert.Len(t, probePuts(f), 2)
+	assert.Equal(t, conditionalWritesUnsupported, rw.support())
+	assert.Greater(t, rw.conditionalWrites.checkedAt.Load(), checkedAt)
+
+	rw.conditionalWrites.recheckInterval = time.Hour
+	f.setMode(modeHonour)
+	write(`{"c":3}`)
+	assert.Len(t, probePuts(f), 2)
+
+	// a recheck finds the backend supports conditional writes
+	rw.conditionalWrites.recheckInterval = 0
+	write(`{"d":4}`)
+	assert.Len(t, probePuts(f), 3)
+	assert.Equal(t, conditionalWritesSupported, rw.support())
+	puts := writePuts(f)
+	assert.NotEmpty(t, puts[len(puts)-1].header.Get("If-Match"))
 }

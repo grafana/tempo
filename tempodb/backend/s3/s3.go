@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -37,15 +38,23 @@ import (
 
 // readerWriter can read/write from an s3 backend
 type readerWriter struct {
-	logger     gkLog.Logger
-	cfg        *Config
-	core       *minio.Core
-	hedgedCore *minio.Core
-	sse        encrypt.ServerSide
+	logger            gkLog.Logger
+	cfg               *Config
+	core              *minio.Core
+	hedgedCore        *minio.Core
+	sse               encrypt.ServerSide
+	conditionalWrites conditionalWrites
+}
 
-	// conditionalWrites is set once the backend is known to honor the preconditions of PutObject,
-	// see probeConditionalWrites. Until then WriteVersioned is best-effort.
-	conditionalWrites atomic.Bool
+type conditionalWrites struct {
+	// support is a conditionalWriteSupport. WriteVersioned probes the backend while it's
+	// unknown, and every recheckInterval while it's unsupported. Unless it's supported,
+	// WriteVersioned is best-effort.
+	support atomic.Int32
+	// checkedAt is when the backend was last found not to support conditional writes, in Unix nanoseconds.
+	checkedAt       atomic.Int64
+	recheckInterval time.Duration
+	probeMu         sync.Mutex
 }
 
 var tracer = otel.Tracer("tempodb/backend/s3")
@@ -113,16 +122,14 @@ func New(cfg *Config) (backend.RawReader, backend.RawWriter, backend.Compactor, 
 	return rw, rw, rw, err
 }
 
-// NewVersionedReaderWriter creates a client to perform versioned requests. It checks if the backend
-// supports conditional writes, which make write requests safe against concurrent requests. For
-// backends that don't, write requests are best-effort.
+// NewVersionedReaderWriter creates a client to perform versioned requests. Its write requests use
+// conditional writes, which make them safe against concurrent requests, once it found that the
+// backend supports them. For backends that don't, write requests are best-effort.
 func NewVersionedReaderWriter(cfg *Config) (backend.VersionedReaderWriter, error) {
 	rw, err := internalNew(cfg, true, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	rw.probeConditionalWrites(context.Background())
 	return rw, nil
 }
 
@@ -148,13 +155,6 @@ func NewWithTransport(cfg *Config, wrap TransportWrapper) (*Backend, error) {
 // Core returns the client the backend sends its requests with, other than hedged reads.
 func (b *Backend) Core() *minio.Core {
 	return b.core
-}
-
-// ProbeConditionalWrites checks if the backend supports conditional writes, for backends that
-// build on the s3 backend and perform versioned requests. Until it is called WriteVersioned is
-// best-effort, like NewVersionedReaderWriter does for the s3 backend.
-func (b *Backend) ProbeConditionalWrites(ctx context.Context) {
-	b.probeConditionalWrites(ctx)
 }
 
 func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWriter, error) {
@@ -206,6 +206,10 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		core:       core,
 		hedgedCore: hedgedCore,
 		sse:        encryption,
+
+		conditionalWrites: conditionalWrites{
+			recheckInterval: conditionalWritesRecheckInterval,
+		},
 	}
 
 	return rw, nil
@@ -631,7 +635,10 @@ func (rw *readerWriter) Shutdown() {
 // WriteVersioned writes the object if it has the version, with a conditional write when the
 // backend supports it. Otherwise the request is best-effort.
 func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath backend.KeyPath, data io.Reader, size int64, version backend.Version) (backend.Version, error) {
-	if !rw.conditionalWrites.Load() {
+	if rw.needsProbe() {
+		rw.ensureProbed(ctx, keypath)
+	}
+	if rw.support() != conditionalWritesSupported {
 		return rw.writeVersionedBestEffort(ctx, name, keypath, data, size, version)
 	}
 
@@ -648,17 +655,28 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 		return "", err
 	}
 
-	info, err := rw.putObject(derivedCtx, name, keypath, data, size, options)
+	// keep the content, to compare it with the object if the preconditions fail
+	body, err := tempo_io.ReadAllWithEstimate(data, size)
+	if err != nil {
+		return "", fmt.Errorf("error reading object content: %w", err)
+	}
+
+	info, err := rw.putObject(derivedCtx, name, keypath, bytes.NewReader(body), int64(len(body)), options)
 	if err == nil {
 		return backend.Version(info.ETag), nil
 	}
 
 	err = conditionalWriteError(err, version)
-	if errors.Is(err, errConditionalWritesUnsupported) {
-		// The backend supported preconditions at startup but doesn't anymore. This request fails,
-		// the following ones use the best-effort implementation.
-		rw.conditionalWrites.Store(false)
-		level.Warn(rw.logger).Log("msg", "s3 backend rejected a conditional write, versioned writes are best-effort from now on", "err", err)
+	switch {
+	case errors.Is(err, backend.ErrVersionDoesNotMatch):
+		if current, ok := rw.confirmWrite(derivedCtx, name, keypath, body); ok {
+			return current, nil
+		}
+	case errors.Is(err, errConditionalWritesUnsupported):
+		// The backend supported preconditions when it was probed but doesn't anymore. This
+		// request fails, the following ones are best-effort until a recheck finds support again.
+		rw.setUnsupported()
+		level.Warn(rw.logger).Log("msg", "s3 backend rejected a conditional write, versioned writes are best-effort", "bucket", rw.cfg.Bucket, "err", err)
 	}
 	span.SetStatus(codes.Error, "error writing object to s3 backend")
 	return "", err

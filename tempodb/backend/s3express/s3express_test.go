@@ -166,7 +166,7 @@ func testVersioned(t *testing.T, cfg *Config) {
 	assert.Equal(t, version, readVersion)
 
 	// the object exists, so it isn't new anymore
-	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, backend.VersionNew)
 	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
 
 	require.NoError(t, rw.DeleteVersioned(ctx, name, keypath, version))
@@ -182,7 +182,8 @@ func TestVersionedConditionalWrites(t *testing.T) {
 
 	testVersioned(t, fakeConfig(server))
 
-	// the bucket refused the probe and the second write of testVersioned, and honoured the first
+	// the first write of testVersioned probed the bucket, which refused the probe and the second
+	// write, and honoured the first
 	assert.Equal(t, 1, bucket.conditionalPuts())
 }
 

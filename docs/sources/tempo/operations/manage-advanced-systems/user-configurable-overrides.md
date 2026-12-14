@@ -221,9 +221,15 @@ If the version doesn't match the version in the backend, the request is rejected
 
 The backend checks the version atomically with the write on Google Cloud Storage.
 On Amazon S3, Tempo does the same with conditional writes, if the bucket supports them.
-When Tempo starts, it checks whether the S3 backend honors conditional writes.
-If it doesn't, for example on some S3-compatible servers, Tempo logs a warning and checks the version before the write instead.
+Before the first write of overrides, Tempo checks whether the S3 backend honors conditional writes,
+and repeats the check on later writes until it gets a clear answer.
+If the backend doesn't honor them, for example on some S3-compatible servers,
+Tempo logs a warning and checks the version before the write instead.
 In that case, concurrent requests that modify the same overrides at the same time can overwrite each other.
+Tempo checks the backend again at most every 30 minutes, in case the result was caused by a transient error.
+When a conditional write fails because of the version, but the stored overrides already have the content of the request,
+the request succeeds.
+This covers writes that S3 applied but whose response was lost.
 Azure Blob Storage and deleting overrides on S3 also check the version before the change, without an atomic guarantee.
 
 ### Conflicting runtime overrides check
