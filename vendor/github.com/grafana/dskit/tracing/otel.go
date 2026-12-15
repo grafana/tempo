@@ -23,10 +23,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel/sdk/trace/x"
 	"go.opentelemetry.io/otel/trace"
 
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 var tracer = otel.Tracer("dskit/tracing")
@@ -42,14 +43,14 @@ func NewOTelFromEnv(serviceName string, logger log.Logger, opts ...OTelOption) (
 
 	level.Info(logger).Log("msg", "initialising OpenTelemetry tracer")
 
+	cfg, err := newConfig(opts...)
+	if err != nil {
+		return nil, err
+	}
+
 	exp, err := autoexport.NewSpanExporter(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OTEL exporter: %w", err)
-	}
-
-	var cfg config
-	for _, opt := range opts {
-		opt.apply(&cfg)
 	}
 
 	resource, err := NewResource(serviceName, cfg.resourceAttributes)
@@ -61,12 +62,12 @@ func NewOTelFromEnv(serviceName string, logger log.Logger, opts ...OTelOption) (
 		tracesdk.WithBatcher(exp),
 		tracesdk.WithResource(resource),
 	}
-	if jaegerRemoteSampler, ok, err := maybeJaegerRemoteSamplerFromEnv(serviceName); err != nil {
+	if jaegerRemoteSampler, ok, err := maybeJaegerRemoteSamplerFromEnv(serviceName, cfg.probabilitySampling); err != nil {
 		return nil, fmt.Errorf("failed to create Jaeger remote sampler: %w", err)
 	} else if ok {
-		options = append(options, tracesdk.WithSampler(&JaegerDebuggingSampler{jaegerRemoteSampler}))
+		options = append(options, tracesdk.WithSampler(&JaegerDebuggingSampler{inner: jaegerRemoteSampler, probabilitySampling: cfg.probabilitySampling}))
 	} else {
-		options = append(options, tracesdk.WithSampler(&JaegerDebuggingSampler{otelSamplerFromEnv()}))
+		options = append(options, tracesdk.WithSampler(&JaegerDebuggingSampler{inner: otelSamplerFromEnv(cfg.probabilitySampling), probabilitySampling: cfg.probabilitySampling}))
 	}
 	options = append(options, cfg.tracerProviderOptions...)
 
@@ -94,10 +95,29 @@ func NewOTelFromEnv(serviceName string, logger log.Logger, opts ...OTelOption) (
 	}), nil
 }
 
+const envProbabilitySampling = "DSKIT_TRACING_PROBABILITY_SAMPLING"
+
 type config struct {
 	resourceAttributes    []attribute.KeyValue
 	tracerProviderOptions []tracesdk.TracerProviderOption
 	pyroscopeDisabled     bool
+	probabilitySampling   bool
+}
+
+// newConfig applies opts over the defaults and environment variables.
+func newConfig(opts ...OTelOption) (config, error) {
+	cfg := config{probabilitySampling: true}
+	if e := os.Getenv(envProbabilitySampling); e != "" {
+		enabled, err := strconv.ParseBool(e)
+		if err != nil {
+			return config{}, fmt.Errorf("cannot parse env var %s=%s: %w", envProbabilitySampling, e, err)
+		}
+		cfg.probabilitySampling = enabled
+	}
+	for _, opt := range opts {
+		opt.apply(&cfg)
+	}
+	return cfg, nil
 }
 
 type OTelOption interface {
@@ -139,6 +159,28 @@ func (o pyroscopeDisabledOption) apply(cfg *config) {
 	cfg.pyroscopeDisabled = true
 }
 
+// WithProbabilitySampling sets whether samplers configured from the environment use OpenTelemetry
+// probability sampling instead of TraceIDRatioBased. It is enabled by default and overrides the
+// DSKIT_TRACING_PROBABILITY_SAMPLING environment variable.
+func WithProbabilitySampling(enabled bool) OTelOption {
+	return probabilitySamplingOption(enabled)
+}
+
+type probabilitySamplingOption bool
+
+func (o probabilitySamplingOption) apply(cfg *config) {
+	cfg.probabilitySampling = bool(o)
+}
+
+// ratioSampler returns a sampler for the given fraction of traces that uses
+// probability sampling when probabilitySampling is set.
+func ratioSampler(fraction float64, probabilitySampling bool) tracesdk.Sampler {
+	if probabilitySampling {
+		return x.ProbabilitySampler(fraction)
+	}
+	return tracesdk.TraceIDRatioBased(fraction)
+}
+
 type ioCloser func() error
 
 func (c ioCloser) Close() error { return c() }
@@ -178,7 +220,7 @@ func NewResource(serviceName string, customAttributes []attribute.KeyValue) (*re
 // but `OTEL_TRACES_SAMPLER_ARG` is not in the correct format (according to the docs mentioned above), then an error is returned.
 //
 // When maybeJaegerRemoteSamplerFromEnv finds a supported Jaeger remote sampler OTEL_TRACES_SAMPLER value, it unsets that environment variable.
-func maybeJaegerRemoteSamplerFromEnv(serviceName string) (tracesdk.Sampler, bool, error) {
+func maybeJaegerRemoteSamplerFromEnv(serviceName string, probabilitySampling bool) (tracesdk.Sampler, bool, error) {
 	samplerName, ok := os.LookupEnv(tracesSamplerKey)
 	if !ok {
 		return nil, false, nil
@@ -244,12 +286,13 @@ func maybeJaegerRemoteSamplerFromEnv(serviceName string) (tracesdk.Sampler, bool
 
 	options := []jaegerremote.Option{
 		jaegerremote.WithSamplingServerURL(endpoint),
+		jaegerremote.WithProbabilitySampling(probabilitySampling),
 	}
 	if pollingInterval > 0 {
 		options = append(options, jaegerremote.WithSamplingRefreshInterval(pollingInterval))
 	}
 	if initialSamplingRateSet {
-		options = append(options, jaegerremote.WithInitialSampler(tracesdk.TraceIDRatioBased(initialSamplingRate)))
+		options = append(options, jaegerremote.WithInitialSampler(ratioSampler(initialSamplingRate, probabilitySampling)))
 	}
 
 	sampler := jaegerremote.New(serviceName, options...)
@@ -294,9 +337,11 @@ const (
 //   - "parentbased_always_off"     → ParentBased(NeverSample)
 //   - "parentbased_traceidratio"   → ParentBased(TraceIDRatioBased(arg))
 //
+// When probabilitySampling is set, the ratio samplers use x.ProbabilitySampler(arg) instead of TraceIDRatioBased(arg).
+//
 // See https://opentelemetry.io/docs/languages/sdk-configuration/general/#otel_traces_sampler
 // Source: https://github.com/open-telemetry/opentelemetry-go/blob/main/sdk/trace/sampler_env.go#L48
-func otelSamplerFromEnv() tracesdk.Sampler {
+func otelSamplerFromEnv(probabilitySampling bool) tracesdk.Sampler {
 	samplerName := strings.ToLower(strings.TrimSpace(os.Getenv(tracesSamplerKey)))
 	samplerArg := strings.TrimSpace(os.Getenv(tracesSamplerArgKey))
 
@@ -306,13 +351,13 @@ func otelSamplerFromEnv() tracesdk.Sampler {
 	case samplerAlwaysOff:
 		return tracesdk.NeverSample()
 	case samplerTraceIDRatio:
-		return tracesdk.TraceIDRatioBased(parseRatioOrDefault(samplerArg, 1.0))
+		return ratioSampler(parseRatioOrDefault(samplerArg, 1.0), probabilitySampling)
 	case samplerParentBasedAlwaysOn:
 		return tracesdk.ParentBased(tracesdk.AlwaysSample())
 	case samplerParentBasedAlwaysOff:
 		return tracesdk.ParentBased(tracesdk.NeverSample())
 	case samplerParentBasedTraceIDRatio:
-		return tracesdk.ParentBased(tracesdk.TraceIDRatioBased(parseRatioOrDefault(samplerArg, 1.0)))
+		return tracesdk.ParentBased(ratioSampler(parseRatioOrDefault(samplerArg, 1.0), probabilitySampling))
 	default:
 		// Matches the upstream default when no sampler is configured.
 		return tracesdk.ParentBased(tracesdk.AlwaysSample())

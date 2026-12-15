@@ -94,16 +94,9 @@ func NewProvider(resolverType ResolverType, maxIdleConnections uint, logger log.
 	return p
 }
 
-// Clone returns a new provider from an existing one.
-func (p *Provider) Clone() *Provider {
-	return &Provider{
-		resolver:              p.resolver,
-		resolved:              make(map[string][]string),
-		logger:                p.logger,
-		resolverAddrsDesc:     p.resolverAddrsDesc,
-		resolverLookupsCount:  p.resolverLookupsCount,
-		resolverFailuresCount: p.resolverFailuresCount,
-	}
+// Stop signals background tasks to stop and waits for them to do so.
+func (p *Provider) Stop() {
+	p.resolver.Stop()
 }
 
 // IsDynamicNode returns if the specified StoreAPI addr uses
