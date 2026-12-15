@@ -32,6 +32,10 @@ const (
 	fpKey
 	fpIsArray
 	fpString
+	fpInt
+	fpDouble
+	fpBool
+	fpUnsupported
 	fpID
 	fpParent
 	fpName
@@ -40,11 +44,14 @@ const (
 	fpFields
 )
 
+const columnPathResourceAttrUnsupported = "rs.Resource.Attrs.ValueUnsupported"
+
 type fingerprintColumn struct {
-	field int
-	path  string
-	kind  parquet.Kind
-	level int
+	field  int
+	path   string
+	kind   parquet.Kind
+	maxRep int
+	maxDef int
 }
 
 type fingerprintValues [fpFields][]parquet.Value
@@ -53,23 +60,32 @@ func newRowFingerprinter(schema *parquet.Schema, resources dedicatedColumnMappin
 	if schema == nil {
 		return nil, fmt.Errorf("missing fingerprint schema")
 	}
+	const (
+		resource = DefinitionLevelResourceSpans
+		attr     = DefinitionLevelResourceAttrs
+		span     = DefinitionLevelResourceSpansILSSpan
+	)
 	fields := []fingerprintColumn{
-		{fpService, ColumnPathResourceServiceName, parquet.ByteArray, DefinitionLevelResourceSpans},
-		{fpKey, FieldResourceAttrKey, parquet.ByteArray, DefinitionLevelResourceAttrs},
-		{fpIsArray, FieldResourceAttrIsArray, parquet.Boolean, DefinitionLevelResourceAttrs},
-		{fpString, FieldResourceAttrVal, parquet.ByteArray, DefinitionLevelResourceAttrs + 1},
-		{fpID, columnPathSpanID, parquet.ByteArray, DefinitionLevelResourceSpansILSSpan},
-		{fpParent, columnPathSpanParentSpanID, parquet.ByteArray, DefinitionLevelResourceSpansILSSpan},
-		{fpName, ColumnPathSpanName, parquet.ByteArray, DefinitionLevelResourceSpansILSSpan},
-		{fpKind, columnPathSpanKind, parquet.Int64, DefinitionLevelResourceSpansILSSpan},
+		{fpService, ColumnPathResourceServiceName, parquet.ByteArray, resource, resource},
+		{fpKey, FieldResourceAttrKey, parquet.ByteArray, attr, attr},
+		{fpIsArray, FieldResourceAttrIsArray, parquet.Boolean, attr, attr},
+		{fpString, FieldResourceAttrVal, parquet.ByteArray, attr + 1, attr + 1},
+		{fpInt, FieldResourceAttrValInt, parquet.Int64, attr + 1, attr + 1},
+		{fpDouble, FieldResourceAttrValDouble, parquet.Double, attr + 1, attr + 1},
+		{fpBool, FieldResourceAttrValBool, parquet.Boolean, attr + 1, attr + 1},
+		{fpUnsupported, columnPathResourceAttrUnsupported, parquet.ByteArray, attr, attr + 1},
+		{fpID, columnPathSpanID, parquet.ByteArray, span, span},
+		{fpParent, columnPathSpanParentSpanID, parquet.ByteArray, span, span},
+		{fpName, ColumnPathSpanName, parquet.ByteArray, span, span},
+		{fpKind, columnPathSpanKind, parquet.Int64, span, span},
 	}
 	if col, ok := resources.get(LabelServiceName); ok && col.Type == backend.DedicatedColumnTypeString {
-		fields = append(fields, fingerprintColumn{fpDedicated, col.ColumnPath, parquet.ByteArray, DefinitionLevelResourceSpans + 1})
+		fields = append(fields, fingerprintColumn{fpDedicated, col.ColumnPath, parquet.ByteArray, resource + 1, resource + 1})
 	}
 	c := &rowFingerprinter{columns: make([]fingerprintColumn, len(schema.Columns()))}
 	for _, field := range fields {
 		leaf, ok := schema.Lookup(strings.Split(field.path, ".")...)
-		if !ok || leaf.Node.Type().Kind() != field.kind || leaf.MaxRepetitionLevel != field.level || leaf.MaxDefinitionLevel != field.level {
+		if !ok || leaf.Node.Type().Kind() != field.kind || leaf.MaxRepetitionLevel != field.maxRep || leaf.MaxDefinitionLevel != field.maxDef {
 			return nil, fmt.Errorf("missing or incompatible fingerprint column %s", field.path)
 		}
 		c.columns[leaf.ColumnIndex] = field
@@ -126,10 +142,10 @@ func (field fingerprintColumn) valid(values []parquet.Value) bool {
 	previous := 0
 	for i, v := range values {
 		r, d := v.RepetitionLevel(), v.DefinitionLevel()
-		if (i == 0) != (r == 0) || r > previous || r > d || d > field.level {
+		if (i == 0) != (r == 0) || r > previous || r > d || r > field.maxRep || d > field.maxDef {
 			return false
 		}
-		if d == field.level && v.Kind() != field.kind || d < field.level && !v.IsNull() {
+		if d == field.maxDef && v.Kind() != field.kind || d < field.maxDef && !v.IsNull() {
 			return false
 		}
 		previous = d
@@ -191,10 +207,29 @@ func (v *fingerprintValues) collect(c *rowFingerprinter) error {
 			span++
 		}
 	}
-	if len(v[fpID])+len(v[fpKey])+len(v[fpString])+len(v[fpDedicated]) != 0 {
-		return fmt.Errorf("extra fingerprint values after last resource")
+	for _, field := range []int{fpID, fpKey, fpString, fpInt, fpDouble, fpBool, fpUnsupported, fpDedicated} {
+		if len(v[field]) != 0 {
+			return fmt.Errorf("extra fingerprint values after last resource")
+		}
 	}
 	return nil
+}
+
+// Consume every column for this key, but select the first populated one in
+// parquetToProtoAttrs order. A typed non-string also takes precedence over JSON.
+func (v *fingerprintValues) takeAttributeValue(key parquet.Value) (int, parquet.Value, error) {
+	var value parquet.Value
+	var selected int
+	for _, field := range []int{fpString, fpInt, fpDouble, fpBool, fpUnsupported} {
+		values := takeFingerprintGroup(&v[field], key, DefinitionLevelResourceAttrs)
+		if values == nil {
+			return 0, parquet.Value{}, fmt.Errorf("misaligned resource attribute values")
+		}
+		if value.IsNull() && !values[0].IsNull() {
+			selected, value = field, values[0]
+		}
+	}
+	return selected, value, nil
 }
 
 func (v *fingerprintValues) serviceName(resource parquet.Value) (string, error) {
@@ -204,12 +239,21 @@ func (v *fingerprintValues) serviceName(resource parquet.Value) (string, error) 
 	}
 	var service string
 	for i, key := range keys {
-		values := takeFingerprintGroup(&v[fpString], key, DefinitionLevelResourceAttrs)
-		if values == nil {
-			return "", fmt.Errorf("misaligned resource attribute values")
+		field, value, err := v.takeAttributeValue(key)
+		if err != nil {
+			return "", err
 		}
-		if !key.IsNull() && string(key.ByteArray()) == LabelServiceName && !v[fpIsArray][i].Boolean() && !values[0].IsNull() {
-			service = unsafeToString(values[0].ByteArray())
+		if key.IsNull() || string(key.ByteArray()) != LabelServiceName || v[fpIsArray][i].Boolean() {
+			continue
+		}
+		switch field {
+		case fpString:
+			service = unsafeToString(value.ByteArray())
+		case fpUnsupported:
+			encoded := unsafeToString(value.ByteArray())
+			if name := fallbackServiceName(Attribute{ValueUnsupported: &encoded}); name != nil {
+				service = *name
+			}
 		}
 	}
 	v[fpIsArray] = v[fpIsArray][len(keys):]

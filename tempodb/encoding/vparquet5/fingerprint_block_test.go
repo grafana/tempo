@@ -2,6 +2,7 @@ package vparquet5
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -185,7 +186,7 @@ func (block *fingerprintBlock) scan(tb testing.TB, visit func([]parquet.Row)) {
 				visit(rows[:n])
 			}
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil || n == 0 {

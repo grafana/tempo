@@ -1,6 +1,7 @@
 package vparquet5
 
 import (
+	v1 "github.com/grafana/tempo/v3/pkg/tempopb/common/v1"
 	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
@@ -41,9 +42,30 @@ func fingerprintServiceName(r *Resource, column dedicatedColumn) *string {
 	}
 	for i := len(r.Attrs) - 1; i >= 0; i-- {
 		a := &r.Attrs[i]
-		if a.Key == LabelServiceName && !a.IsArray && len(a.Value) > 0 {
+		if a.Key != LabelServiceName || a.IsArray {
+			continue
+		}
+		if len(a.Value) > 0 {
 			return &a.Value[0]
 		}
+		if a.ValueUnsupported != nil {
+			if name := fallbackServiceName(*a); name != nil {
+				return name
+			}
+		}
+	}
+	return nil
+}
+
+// Decode only the exceptional attribute, preserving the reader's type precedence
+// and the distinction between an empty string and a non-string value.
+func fallbackServiceName(attr Attribute) *string {
+	attrs := parquetToProtoAttrs([]Attribute{attr})
+	if len(attrs) == 0 {
+		return nil
+	}
+	if s, ok := attrs[0].Value.GetValue().(*v1.AnyValue_StringValue); ok {
+		return &s.StringValue
 	}
 	return nil
 }

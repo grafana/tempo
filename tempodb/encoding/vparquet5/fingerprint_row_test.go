@@ -2,6 +2,7 @@ package vparquet5
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -24,7 +25,7 @@ func readFingerprintRows(t *testing.T, cfg TraceSchemaConfig, data []byte, count
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	rows := make([]parquet.Row, count)
 	n, err := r.ReadRows(rows)
-	if err != io.EOF {
+	if !errors.Is(err, io.EOF) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, count, n)
@@ -108,6 +109,7 @@ func TestTraceFingerprintRowMalformed(t *testing.T) {
 		{"missing resource", ColumnPathResourceServiceName, removeSecond},
 		{"missing array flag", FieldResourceAttrIsArray, removeSecond},
 		{"missing attribute value", FieldResourceAttrVal, removeSecond},
+		{"missing fallback value", columnPathResourceAttrUnsupported, removeSecond},
 		{"missing dedicated value", FieldResourceDedicatedAttrs + ".String01", removeSecond},
 		{"invalid repetition", FieldResourceAttrVal, func(r parquet.Row, i int) parquet.Row {
 			r[i] = r[i].Level(1, 1, r[i].Column())

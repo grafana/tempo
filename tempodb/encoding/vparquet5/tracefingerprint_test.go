@@ -173,6 +173,9 @@ func TestTraceFingerprintFromParquetTrace(t *testing.T) {
 		{Key: LabelServiceName, Value: []string{"last"}},
 		{Key: LabelServiceName, Value: []string{"array"}, IsArray: true},
 		{Key: LabelServiceName, ValueInt: []int64{7}},
+		{Key: LabelServiceName, ValueInt: []int64{1}, ValueUnsupported: ptr(`{"stringValue":"ignored"}`)},
+		{Key: LabelServiceName, ValueUnsupported: ptr(`{"boolValue":true}`)},
+		{Key: LabelServiceName, ValueUnsupported: ptr(`{"stringValue":"array"}`), IsArray: true},
 	}
 	withService := func(name string, dedicated ...string) []ResourceSpans {
 		return []ResourceSpans{{
@@ -208,6 +211,12 @@ func TestTraceFingerprintFromParquetTrace(t *testing.T) {
 		}, tracefingerprint.StatusComputed},
 		{"cycle", []ResourceSpans{{ScopeSpans: []ScopeSpans{cycle}}}, tracefingerprint.StatusUnavailable},
 		{"last generic string", withService(""), tracefingerprint.StatusComputed},
+		{"fallback overrides earlier string", []ResourceSpans{{
+			Resource: Resource{Attrs: append(slices.Clone(generic), Attribute{
+				Key: LabelServiceName, ValueUnsupported: ptr(`{"stringValue":""}`),
+			})},
+			ScopeSpans: []ScopeSpans{scope(root)},
+		}}, tracefingerprint.StatusComputed},
 		{"dedicated singleton overrides generic", withService("", "cart"), tracefingerprint.StatusComputed},
 		{"dedicated array leaves generic", withService("", "cart", "shop"), tracefingerprint.StatusComputed},
 		{"built-in overrides dedicated", withService("checkout", "cart"), tracefingerprint.StatusComputed},
