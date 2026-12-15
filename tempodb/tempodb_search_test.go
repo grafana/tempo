@@ -3096,3 +3096,174 @@ func TestSearchByShortTraceID(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchLiteralNilStringValues(t *testing.T) {
+	dc := backend.DedicatedColumns{
+		{Scope: backend.DedicatedColumnScopeSpan, Name: "dedicated", Type: backend.DedicatedColumnTypeString},
+	}
+
+	const (
+		spanNilID     = "0000000000000001"
+		spanOtherID   = "0000000000000002"
+		spanMissingID = "0000000000000003"
+	)
+
+	traceID := test.ValidTraceID(nil)
+	tr := &tempopb.Trace{
+		ResourceSpans: []*v1.ResourceSpans{
+			{
+				Resource: &v1_resource.Resource{
+					Attributes: []*v1_common.KeyValue{
+						tempopb.MakeKeyValueStringPtr("service.name", "svc"),
+						tempopb.MakeKeyValueStringPtr("shadow", "aaa"),
+					},
+				},
+				ScopeSpans: []*v1.ScopeSpans{
+					{
+						Spans: []*v1.Span{
+							{
+								TraceId:           traceID,
+								SpanId:            []byte{0, 0, 0, 0, 0, 0, 0, 1},
+								Name:              "nil",
+								StartTimeUnixNano: uint64(10 * time.Second),
+								EndTimeUnixNano:   uint64(11 * time.Second),
+								Attributes: []*v1_common.KeyValue{
+									tempopb.MakeKeyValueStringPtr("foo", "nil"),
+									tempopb.MakeKeyValueStringPtr("dedicated", "nil"),
+									tempopb.MakeKeyValueStringPtr("shadow", "ccc"),
+								},
+							},
+							{
+								TraceId:           traceID,
+								SpanId:            []byte{0, 0, 0, 0, 0, 0, 0, 2},
+								Name:              "other",
+								StartTimeUnixNano: uint64(10 * time.Second),
+								EndTimeUnixNano:   uint64(11 * time.Second),
+								Attributes: []*v1_common.KeyValue{
+									tempopb.MakeKeyValueStringPtr("foo", "other"),
+									tempopb.MakeKeyValueStringPtr("dedicated", "other"),
+									tempopb.MakeKeyValueStringPtr("shadow", "ccc"),
+								},
+							},
+							{
+								TraceId:           traceID,
+								SpanId:            []byte{0, 0, 0, 0, 0, 0, 0, 3},
+								Name:              "missing",
+								StartTimeUnixNano: uint64(10 * time.Second),
+								EndTimeUnixNano:   uint64(11 * time.Second),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		query string
+		want  []string
+	}{
+		{`{ name = "nil" }`, []string{spanNilID}},
+		{`{ span:name = "nil" }`, []string{spanNilID}},
+		{`{ name != "nil" }`, []string{spanOtherID, spanMissingID}},
+		{`{ !(name = "nil") }`, []string{spanOtherID, spanMissingID}},
+		{`{ span.foo = "nil" }`, []string{spanNilID}},
+		{`{ span.foo != "nil" }`, []string{spanOtherID}},
+		{`{ !(span.foo = "nil") }`, []string{spanOtherID}},
+		{`{ span.foo = nil }`, []string{spanMissingID}},
+		{`{ span.foo != nil }`, []string{spanNilID, spanOtherID}},
+		{`{ .foo = "nil" }`, []string{spanNilID}},
+		{`{ span.dedicated = "nil" }`, []string{spanNilID}},
+		{`{ span.dedicated != "nil" }`, []string{spanOtherID}},
+		{`{ !(span.dedicated = "nil") }`, []string{spanOtherID}},
+		{`{ span.dedicated = nil }`, []string{spanMissingID}},
+		{`{ span.dedicated != nil }`, []string{spanNilID, spanOtherID}},
+		// mismatch tombstone must prevent fallback to resource.shadow="aaa" when span.shadow="ccc"
+		{`{ .shadow = "aaa" }`, []string{spanMissingID}},
+		{`{ .shadow = "aaa" || resource.shadow = "bbb" }`, []string{spanMissingID}},
+		// OpNotExists StaticNil on span must NOT prevent fallback to resource.shadow="aaa"
+		{`{ span.shadow = nil && .shadow = "aaa" }`, []string{spanMissingID}},
+	}
+
+	for _, v := range encoding.AllEncodingsForWrites() {
+		blockVersion := v.Version()
+		t.Run(blockVersion, func(t *testing.T) {
+			tempDir := t.TempDir()
+			r, w, c, err := New(testingConfig(tempDir, blockVersion, dc), nil, log.NewNopLogger())
+			require.NoError(t, err)
+
+			err = c.EnableCompaction(t.Context(), testingCompactorConfig, &mockSharder{}, &mockOverrides{})
+			require.NoError(t, err)
+			r.EnablePolling(t.Context(), &mockJobSharder{})
+
+			wal := w.WAL()
+			meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID, DedicatedColumns: dc}
+			head, err := wal.NewBlock(meta, model.CurrentEncoding)
+			require.NoError(t, err)
+
+			dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
+			b1, err := dec.PrepareForWrite(tr, 10, 11)
+			require.NoError(t, err)
+			b2, err := dec.ToObject([][]byte{b1})
+			require.NoError(t, err)
+			require.NoError(t, head.Append(traceID, b2, 10, 11, true))
+
+			block, err := w.CompleteBlock(t.Context(), head)
+			require.NoError(t, err)
+
+			fetcher := traceql.NewSpansetFetcherWrapperBoth(
+				func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansResponse, error) {
+					return block.Fetch(ctx, req, common.DefaultSearchOptions())
+				},
+				func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansOnlyResponse, error) {
+					return block.FetchSpans(ctx, req, common.DefaultSearchOptions())
+				},
+			)
+
+			for _, tc := range testCases {
+				for _, skipDeMorgan := range []bool{false, true} {
+					name := tc.query
+					var opts []traceql.CompileOption
+					if skipDeMorgan {
+						name += "/no demorgan"
+						opts = append(opts, traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
+					}
+					t.Run(name, func(t *testing.T) {
+						res, err := traceql.NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{Query: tc.query, Limit: 20, SpansPerSpanSet: 20}, fetcher, opts...)
+						require.NoError(t, err)
+
+						var got []string
+						for _, trace := range res.Traces {
+							for _, ss := range trace.SpanSets {
+								for _, sp := range ss.Spans {
+									got = append(got, sp.SpanID)
+								}
+							}
+						}
+						require.ElementsMatch(t, tc.want, got)
+
+						if blockVersion == vparquet5.VersionString {
+							req := &tempopb.QueryRangeRequest{
+								Query: tc.query + " | count_over_time()",
+								Start: uint64(1 * time.Second),
+								End:   uint64(16 * time.Second),
+								Step:  uint64(15 * time.Second),
+							}
+							eval, err := traceql.NewEngine().CompileMetricsQueryRange(req, append([]traceql.CompileOption{traceql.WithSpanOnlyFetch(true)}, opts...)...)
+							require.NoError(t, err)
+							require.NoError(t, eval.Do(t.Context(), fetcher, 0, 0, 0))
+							series := eval.Results().ToProto(req)
+							if len(tc.want) == 0 {
+								require.Empty(t, series)
+							} else {
+								require.Len(t, series, 1)
+								require.Len(t, series[0].Samples, 1)
+								require.Equal(t, float64(len(tc.want)), series[0].Samples[0].Value)
+							}
+						}
+					})
+				}
+			}
+		})
+	}
+}

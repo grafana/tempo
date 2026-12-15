@@ -20,36 +20,10 @@ func CompileSpansetFilter(query string) (*SpansetFilter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errParseFilter, err)
 	}
-	// validate before rewriteNotExists, like a normal search, so bad regexes and intrinsic=nil are a 400.
 	if err := Validate(expr); err != nil {
 		return nil, fmt.Errorf("%w: %w", errParseFilter, err)
 	}
-	filter, err := checkIfSupported(expr)
-	if err != nil {
-		return nil, err
-	}
-	filter.Expression = rewriteNotExists(filter.Expression)
-	return filter, nil
-}
-
-// rewriteNotExists replaces `attr = nil` (which the parser lowers to OpNotExists) with `!(attr exists)`
-// so it evaluates correctly on this filter's true-nil statics.
-// TODO: OpNotExists evaluate pairs with vparquet materializing missing attrs as StaticString("nil") - fix both layers together, then drop this rewrite.
-func rewriteNotExists(e FieldExpression) FieldExpression {
-	switch x := e.(type) {
-	case *BinaryOperation:
-		x.LHS = rewriteNotExists(x.LHS)
-		x.RHS = rewriteNotExists(x.RHS)
-		return x
-	case UnaryOperation:
-		if x.Op == OpNotExists {
-			return UnaryOperation{Op: OpNot, Expression: UnaryOperation{Op: OpExists, Expression: x.Expression}}
-		}
-		x.Expression = rewriteNotExists(x.Expression)
-		return x
-	default:
-		return e
-	}
+	return checkIfSupported(expr)
 }
 
 // matchSpansSupportedIntrinsics is the set the proto-span adapter resolves per span/event/link/scope.

@@ -911,10 +911,7 @@ func (o UnaryOperation) execute(span Span) (Static, error) {
 		return NewStaticBool(static.Type != TypeNil), nil
 	}
 	if o.Op == OpNotExists {
-		// TODO - Fix this: the storage layer marks a missing attribute with the string "nil". Evaluating the
-		// attribute of a span that doesn't have it, like in a later stage of a pipeline, returns nil.
-		staticNilString := NewStaticString(missingAttributePlaceholder)
-		return NewStaticBool(static.Type == TypeNil || static.Equals(&staticNilString)), nil
+		return NewStaticBool(static.Type == TypeNil), nil
 	}
 
 	return NewStaticNil(), fmt.Errorf("UnaryOperation has invalid operator %v", o.Op)
@@ -924,18 +921,9 @@ func (s Static) execute(Span) (Static, error) {
 	return s, nil
 }
 
-// missingAttributePlaceholder is the string that the storage layer returns for an attribute that the span doesn't have.
-const missingAttributePlaceholder = "nil"
-
 func (a Attribute) execute(span Span) (Static, error) {
 	static, ok := span.AttributeFor(a)
 	if ok {
-		// TODO - Fix this: the storage layer returns the string "nil" for the attributes that the span doesn't have,
-		// for example when they are only fetched. They are missing, so they must be unknown like in
-		// SQL, instead of a string that doesn't match.
-		if static.Type == TypeString && len(static.valBytes) == 3 && string(static.valBytes) == missingAttributePlaceholder {
-			return StaticNil, nil
-		}
 		return static, nil
 	}
 

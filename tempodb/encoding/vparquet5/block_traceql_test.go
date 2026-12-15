@@ -560,14 +560,17 @@ func TestBackendNilValueBlockSearchTraceQL(t *testing.T) {
 	}
 }
 
-// attributeEntries counts a's entries, because attributesMatched counts each one toward minAttributes.
+// attributeEntries counts a's matched entries, because attributesMatched counts each one toward minAttributes.
 func attributeEntries(sp traceql.Span, a traceql.Attribute) int {
+	s := sp.(*span)
 	n := 0
-	sp.AllAttributesFunc(func(got traceql.Attribute, _ traceql.Static) {
-		if got == a {
-			n++
+	for _, list := range [][]attrVal{s.traceAttrs, s.resourceAttrs, s.instrumentationAttrs, s.spanAttrs, s.eventAttrs, s.linkAttrs} {
+		for _, av := range list {
+			if av.a == a && !av.mismatch {
+				n++
+			}
 		}
-	})
+	}
 	return n
 }
 
@@ -638,8 +641,13 @@ func TestBackendBlockSearchTraceQLDedicatedColumnOtherType(t *testing.T) {
 			}
 			for a, v := range want(sp) {
 				got, ok := sp.AttributeFor(a)
-				require.True(t, ok, "%s: %s missing for %s", path, a, query)
-				require.Equal(t, v.EncodeToString(true), got.EncodeToString(true), "%s: %s for %s", path, a, query)
+				if v.Type == traceql.TypeNil {
+					require.False(t, ok, "%s: %s unexpected for %s", path, a, query)
+					require.Equal(t, traceql.TypeNil, got.Type, "%s: %s for %s", path, a, query)
+				} else {
+					require.True(t, ok, "%s: %s missing for %s", path, a, query)
+					require.Equal(t, v.EncodeToString(true), got.EncodeToString(true), "%s: %s for %s", path, a, query)
+				}
 				require.Equal(t, 1, attributeEntries(sp, a), "%s: %s entries for %s", path, a, query)
 			}
 		}
@@ -734,9 +742,9 @@ func TestBackendBlockSearchTraceQLDedicatedColumnOtherType(t *testing.T) {
 						return map[traceql.Attribute]traceql.Static{mixedAttr(scope): staticOf[tc.value]}
 					}
 				case tc.match && strings.Contains(tc.query, ".mixed = nil"):
-					// One "nil" placeholder, so the generic half of = nil stays unselected.
+					// One nil match, so the generic half of = nil stays unselected.
 					want = func(traceql.Span) map[traceql.Attribute]traceql.Static {
-						return map[traceql.Attribute]traceql.Static{mixedAttr(scope): traceql.NewStaticString("nil")}
+						return map[traceql.Attribute]traceql.Static{mixedAttr(scope): traceql.StaticNil}
 					}
 				}
 				fetchIDs, fetchSpansIDs := checkQuery(t, dc, id, makeTrace(id, scope, tc.value, tc.onlyAttr, true), query, want)
@@ -1961,24 +1969,24 @@ func flattenForSelectAll(tr *Trace, dcm dedicatedColumnMapping) *traceql.Spanset
 		TraceID:         tr.TraceID,
 		DurationNanos:   tr.DurationNano,
 	}
-	traceAttrs = append(traceAttrs, attrVal{traceql.IntrinsicTraceIDAttribute, traceql.NewStaticString(tr.TraceIDText)})
-	traceAttrs = append(traceAttrs, attrVal{traceql.IntrinsicTraceDurationAttribute, traceql.NewStaticDuration(time.Duration(tr.DurationNano))})
-	traceAttrs = append(traceAttrs, attrVal{traceql.IntrinsicTraceRootServiceAttribute, traceql.NewStaticString(tr.RootServiceName)})
-	traceAttrs = append(traceAttrs, attrVal{traceql.IntrinsicTraceRootSpanAttribute, traceql.NewStaticString(tr.RootSpanName)})
+	traceAttrs = append(traceAttrs, attrVal{a: traceql.IntrinsicTraceIDAttribute, s: traceql.NewStaticString(tr.TraceIDText)})
+	traceAttrs = append(traceAttrs, attrVal{a: traceql.IntrinsicTraceDurationAttribute, s: traceql.NewStaticDuration(time.Duration(tr.DurationNano))})
+	traceAttrs = append(traceAttrs, attrVal{a: traceql.IntrinsicTraceRootServiceAttribute, s: traceql.NewStaticString(tr.RootServiceName)})
+	traceAttrs = append(traceAttrs, attrVal{a: traceql.IntrinsicTraceRootSpanAttribute, s: traceql.NewStaticString(tr.RootSpanName)})
 	sortAttrs(traceAttrs)
 
 	for _, rs := range tr.ResourceSpans {
 		var rsAttrs []attrVal
-		rsAttrs = append(rsAttrs, attrVal{traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, LabelServiceName), traceql.NewStaticString(rs.Resource.ServiceName)})
+		rsAttrs = append(rsAttrs, attrVal{a: traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, LabelServiceName), s: traceql.NewStaticString(rs.Resource.ServiceName)})
 
 		for _, a := range parquetToProtoAttrs(rs.Resource.Attrs) {
 			if arr := a.Value.GetArrayValue(); arr != nil {
 				for _, v := range arr.Values {
-					rsAttrs = append(rsAttrs, attrVal{traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, a.Key), traceql.StaticFromAnyValue(v)})
+					rsAttrs = append(rsAttrs, attrVal{a: traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, a.Key), s: traceql.StaticFromAnyValue(v)})
 				}
 				continue
 			}
-			rsAttrs = append(rsAttrs, attrVal{traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, a.Key), traceql.StaticFromAnyValue(a.Value)})
+			rsAttrs = append(rsAttrs, attrVal{a: traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, a.Key), s: traceql.StaticFromAnyValue(a.Value)})
 		}
 
 		for attr, col := range dcm.items() {
@@ -1986,13 +1994,12 @@ func flattenForSelectAll(tr *Trace, dcm dedicatedColumnMapping) *traceql.Spanset
 				v := col.readValue(&rs.Resource.DedicatedAttributes)
 				if v == nil {
 					a := traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, attr)
-					s := traceql.NewStaticString("nil")
-					rsAttrs = append(rsAttrs, attrVal{a, s})
+					rsAttrs = append(rsAttrs, attrVal{a: a, s: traceql.StaticNil})
 					continue
 				}
 				a := traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, attr)
 				s := traceql.StaticFromAnyValue(v)
-				rsAttrs = append(rsAttrs, attrVal{a, s})
+				rsAttrs = append(rsAttrs, attrVal{a: a, s: s})
 			}
 		}
 
@@ -2000,16 +2007,16 @@ func flattenForSelectAll(tr *Trace, dcm dedicatedColumnMapping) *traceql.Spanset
 
 		for _, ss := range rs.ScopeSpans {
 			var instrumentationAttrs []attrVal
-			instrumentationAttrs = append(instrumentationAttrs, attrVal{traceql.IntrinsicInstrumentationNameAttribute, traceql.NewStaticString(ss.Scope.Name)})
-			instrumentationAttrs = append(instrumentationAttrs, attrVal{traceql.IntrinsicInstrumentationVersionAttribute, traceql.NewStaticString(ss.Scope.Version)})
+			instrumentationAttrs = append(instrumentationAttrs, attrVal{a: traceql.IntrinsicInstrumentationNameAttribute, s: traceql.NewStaticString(ss.Scope.Name)})
+			instrumentationAttrs = append(instrumentationAttrs, attrVal{a: traceql.IntrinsicInstrumentationVersionAttribute, s: traceql.NewStaticString(ss.Scope.Version)})
 			for _, a := range parquetToProtoAttrs(ss.Scope.Attrs) {
 				if arr := a.Value.GetArrayValue(); arr != nil {
 					for _, v := range arr.Values {
-						instrumentationAttrs = append(instrumentationAttrs, attrVal{traceql.NewScopedAttribute(traceql.AttributeScopeInstrumentation, false, a.Key), traceql.StaticFromAnyValue(v)})
+						instrumentationAttrs = append(instrumentationAttrs, attrVal{a: traceql.NewScopedAttribute(traceql.AttributeScopeInstrumentation, false, a.Key), s: traceql.StaticFromAnyValue(v)})
 					}
 					continue
 				}
-				instrumentationAttrs = append(instrumentationAttrs, attrVal{traceql.NewScopedAttribute(traceql.AttributeScopeInstrumentation, false, a.Key), traceql.StaticFromAnyValue(a.Value)})
+				instrumentationAttrs = append(instrumentationAttrs, attrVal{a: traceql.NewScopedAttribute(traceql.AttributeScopeInstrumentation, false, a.Key), s: traceql.StaticFromAnyValue(a.Value)})
 			}
 			sortAttrs(instrumentationAttrs)
 
@@ -2034,8 +2041,7 @@ func flattenForSelectAll(tr *Trace, dcm dedicatedColumnMapping) *traceql.Spanset
 						v := col.readValue(&s.DedicatedAttributes)
 						if v == nil {
 							a := traceql.NewScopedAttribute(traceql.AttributeScopeSpan, false, attr)
-							s := traceql.NewStaticString("nil")
-							newS.addSpanAttr(a, s)
+							newS.addSpanAttr(a, traceql.StaticNil)
 							continue
 						}
 						a := traceql.NewScopedAttribute(traceql.AttributeScopeSpan, false, attr)

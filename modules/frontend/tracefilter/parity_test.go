@@ -98,7 +98,7 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 		{name: "cross-event AND under OR boolean", query: `{ (event.exception.message = "boom" && event.level = "error") || name = "auth" }`, diverges: true, wantSearch: hexIDs(ids, "B", "D"), wantFilter: hexIDs(ids, "D")},
 		{name: "cross-scope OR event/link", query: `{ event.exception.message = "boom" || link.rel = "child" }`},
 		{name: "dup key single condition", query: `{ event.cache.key = "user:2" }`},
-		{name: "dup key under OR", query: `{ event.cache.key = "user:2" || name = "auth" }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: hexIDs(ids, "C", "D")},
+		{name: "dup key under OR", query: `{ event.cache.key = "user:2" || name = "auth" }`},
 		{name: "dup key negation", query: `{ event.cache.key != "user:1" }`},
 		{name: "span exists", query: `{ span.abc = nil }`},
 		{name: "span not-exists", query: `{ span.abc != nil }`},

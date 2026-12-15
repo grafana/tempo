@@ -36,8 +36,9 @@ var (
 )
 
 type attrVal struct {
-	a traceql.Attribute
-	s traceql.Static
+	a        traceql.Attribute
+	s        traceql.Static
+	mismatch bool // key existed on the span, but its value did not match the pushed-down predicate
 }
 
 // span implements traceql.Span
@@ -109,21 +110,39 @@ func (s *span) AllAttributes() map[traceql.Attribute]traceql.Static {
 
 func (s *span) AllAttributesFunc(cb func(traceql.Attribute, traceql.Static)) {
 	for _, a := range s.traceAttrs {
+		if a.s.Type == traceql.TypeNil {
+			continue
+		}
 		cb(a.a, a.s)
 	}
 	for _, a := range s.resourceAttrs {
+		if a.s.Type == traceql.TypeNil {
+			continue
+		}
 		cb(a.a, a.s)
 	}
 	for _, a := range s.instrumentationAttrs {
+		if a.s.Type == traceql.TypeNil {
+			continue
+		}
 		cb(a.a, a.s)
 	}
 	for _, a := range s.spanAttrs {
+		if a.s.Type == traceql.TypeNil {
+			continue
+		}
 		cb(a.a, a.s)
 	}
 	for _, a := range s.eventAttrs {
+		if a.s.Type == traceql.TypeNil {
+			continue
+		}
 		cb(a.a, a.s)
 	}
 	for _, a := range s.linkAttrs {
+		if a.s.Type == traceql.TypeNil {
+			continue
+		}
 		cb(a.a, a.s)
 	}
 }
@@ -131,48 +150,48 @@ func (s *span) AllAttributesFunc(cb func(traceql.Attribute, traceql.Static)) {
 func (s *span) AttributeFor(a traceql.Attribute) (traceql.Static, bool) {
 	find := func(a traceql.Attribute, attrs []attrVal) *traceql.Static {
 		if len(attrs) == 1 {
-			if attrs[0].a == a {
+			if attrs[0].a == a && attrs[0].s.Type != traceql.TypeNil {
 				return &attrs[0].s
 			}
 			return nil
 		}
 		if len(attrs) == 2 {
-			if attrs[0].a == a {
+			if attrs[0].a == a && attrs[0].s.Type != traceql.TypeNil {
 				return &attrs[0].s
 			}
-			if attrs[1].a == a {
+			if attrs[1].a == a && attrs[1].s.Type != traceql.TypeNil {
 				return &attrs[1].s
 			}
 			return nil
 		}
 
 		for i := range attrs {
-			if attrs[i].a == a {
+			if attrs[i].a == a && attrs[i].s.Type != traceql.TypeNil {
 				return &attrs[i].s
 			}
 		}
 		return nil
 	}
-	findName := func(s string, attrs []attrVal) *traceql.Static {
+	findName := func(s string, attrs []attrVal) *attrVal {
 		if len(attrs) == 1 {
-			if attrs[0].a.Name == s {
-				return &attrs[0].s
+			if attrs[0].a.Name == s && (attrs[0].s.Type != traceql.TypeNil || attrs[0].mismatch) {
+				return &attrs[0]
 			}
 			return nil
 		}
 		if len(attrs) == 2 {
-			if attrs[0].a.Name == s {
-				return &attrs[0].s
+			if attrs[0].a.Name == s && (attrs[0].s.Type != traceql.TypeNil || attrs[0].mismatch) {
+				return &attrs[0]
 			}
-			if attrs[1].a.Name == s {
-				return &attrs[1].s
+			if attrs[1].a.Name == s && (attrs[1].s.Type != traceql.TypeNil || attrs[1].mismatch) {
+				return &attrs[1]
 			}
 			return nil
 		}
 
 		for i := range attrs {
-			if attrs[i].a.Name == s {
-				return &attrs[i].s
+			if attrs[i].a.Name == s && (attrs[i].s.Type != traceql.TypeNil || attrs[i].mismatch) {
+				return &attrs[i]
 			}
 		}
 		return nil
@@ -253,31 +272,46 @@ func (s *span) AttributeFor(a traceql.Attribute) (traceql.Static, bool) {
 	// we don't need to do a name search at the trace level b/c it is intrinsics only
 	if len(s.spanAttrs) > 0 {
 		if attr := findName(a.Name, s.spanAttrs); attr != nil {
-			return *attr, true
+			if attr.mismatch {
+				return traceql.StaticNil, false
+			}
+			return attr.s, true
 		}
 	}
 
 	if len(s.resourceAttrs) > 0 {
 		if attr := findName(a.Name, s.resourceAttrs); attr != nil {
-			return *attr, true
+			if attr.mismatch {
+				return traceql.StaticNil, false
+			}
+			return attr.s, true
 		}
 	}
 
 	if len(s.eventAttrs) > 0 {
 		if attr := findName(a.Name, s.eventAttrs); attr != nil {
-			return *attr, true
+			if attr.mismatch {
+				return traceql.StaticNil, false
+			}
+			return attr.s, true
 		}
 	}
 
 	if len(s.linkAttrs) > 0 {
 		if attr := findName(a.Name, s.linkAttrs); attr != nil {
-			return *attr, true
+			if attr.mismatch {
+				return traceql.StaticNil, false
+			}
+			return attr.s, true
 		}
 	}
 
 	if len(s.instrumentationAttrs) > 0 {
 		if attr := findName(a.Name, s.instrumentationAttrs); attr != nil {
-			return *attr, true
+			if attr.mismatch {
+				return traceql.StaticNil, false
+			}
+			return attr.s, true
 		}
 	}
 
@@ -773,32 +807,32 @@ func (s *span) attributesMatched() int {
 	count := 0
 	// todo: attributesMatced is called a lot. we could cache this count on set
 	for _, st := range s.spanAttrs {
-		if st.s.Type != traceql.TypeNil {
+		if !st.mismatch {
 			count++
 		}
 	}
 	for _, st := range s.resourceAttrs {
-		if st.s.Type != traceql.TypeNil {
+		if !st.mismatch {
 			count++
 		}
 	}
 	for _, st := range s.traceAttrs {
-		if st.s.Type != traceql.TypeNil {
+		if !st.mismatch {
 			count++
 		}
 	}
 	for _, st := range s.eventAttrs {
-		if st.s.Type != traceql.TypeNil {
+		if !st.mismatch {
 			count++
 		}
 	}
 	for _, st := range s.linkAttrs {
-		if st.s.Type != traceql.TypeNil {
+		if !st.mismatch {
 			count++
 		}
 	}
 	for _, st := range s.instrumentationAttrs {
-		if st.s.Type != traceql.TypeNil {
+		if !st.mismatch {
 			count++
 		}
 	}
@@ -3313,7 +3347,11 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	for _, e := range res.OtherEntries {
 		switch v := e.Value.(type) {
 		case traceql.Static:
-			sp.addSpanAttr(newSpanAttr(e.Key), v)
+			sp.spanAttrs = append(sp.spanAttrs, attrVal{
+				a:        newSpanAttr(e.Key),
+				s:        v,
+				mismatch: v.Type == traceql.TypeNil,
+			})
 		case *event:
 			sp.setEventAttrs(v.attrs)
 			putEvent(v)
@@ -3391,7 +3429,7 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 			default:
 				// This is a null value, indicating the attribute doesn't exist
 				if kv.Value.IsNull() {
-					sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticString("nil"))
+					sp.addSpanAttr(newSpanAttr(kv.Key), traceql.StaticNil)
 				}
 			}
 		}
@@ -3440,7 +3478,11 @@ func (c *instrumentationCollector) KeepGroup(res *parquetquery.IteratorResult) b
 		case *span:
 			spans = append(spans, kv)
 		case traceql.Static:
-			c.instrumentationAttrs = append(c.instrumentationAttrs, attrVal{newInstrumentationAttrs(kv.Key), v})
+			c.instrumentationAttrs = append(c.instrumentationAttrs, attrVal{
+				a:        newInstrumentationAttrs(kv.Key),
+				s:        v,
+				mismatch: v.Type == traceql.TypeNil,
+			})
 		}
 	}
 	res.OtherEntries = spans
@@ -3468,7 +3510,7 @@ func (c *instrumentationCollector) KeepGroup(res *parquetquery.IteratorResult) b
 			if kv.Value.IsNull() {
 				c.instrumentationAttrs = append(c.instrumentationAttrs, attrVal{
 					a: newInstrumentationAttrs(kv.Key),
-					s: traceql.NewStaticString("nil"),
+					s: traceql.StaticNil,
 				})
 			}
 		}
@@ -3533,7 +3575,11 @@ func (c *batchCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 		case *span:
 			spans = append(spans, kv)
 		case traceql.Static:
-			c.resAttrs = append(c.resAttrs, attrVal{newResAttr(kv.Key), v})
+			c.resAttrs = append(c.resAttrs, attrVal{
+				a:        newResAttr(kv.Key),
+				s:        v,
+				mismatch: v.Type == traceql.TypeNil,
+			})
 		}
 	}
 	res.OtherEntries = spans
@@ -3547,13 +3593,13 @@ func (c *batchCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	for _, e := range res.Entries {
 		switch e.Value.Kind() {
 		case parquet.Int64:
-			c.resAttrs = append(c.resAttrs, attrVal{newResAttr(e.Key), traceql.NewStaticInt(int(e.Value.Int64()))})
+			c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.NewStaticInt(int(e.Value.Int64()))})
 		case parquet.ByteArray:
-			c.resAttrs = append(c.resAttrs, attrVal{newResAttr(e.Key), traceql.NewStaticString(unsafeToString(e.Value.Bytes()))})
+			c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.NewStaticString(unsafeToString(e.Value.Bytes()))})
 		default:
 			// This is a null value, indicating the attribute doesn't exist
 			if e.Value.IsNull() {
-				c.resAttrs = append(c.resAttrs, attrVal{newResAttr(e.Key), traceql.NewStaticString("nil")})
+				c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.StaticNil})
 			}
 		}
 	}
@@ -3643,18 +3689,18 @@ func (c *traceCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 		switch e.Key {
 		case columnPathTraceID:
 			finalSpanset.TraceID = e.Value.ByteArray()
-			c.traceAttrs = append(c.traceAttrs, attrVal{traceql.IntrinsicTraceIDAttribute, traceql.NewStaticString(util.TraceIDToHexString(e.Value.ByteArray()))})
+			c.traceAttrs = append(c.traceAttrs, attrVal{a: traceql.IntrinsicTraceIDAttribute, s: traceql.NewStaticString(util.TraceIDToHexString(e.Value.ByteArray()))})
 		case columnPathStartTimeUnixNano:
 			finalSpanset.StartTimeUnixNanos = e.Value.Uint64()
 		case columnPathDurationNanos:
 			finalSpanset.DurationNanos = e.Value.Uint64()
-			c.traceAttrs = append(c.traceAttrs, attrVal{traceql.IntrinsicTraceDurationAttribute, traceql.NewStaticDuration(time.Duration(finalSpanset.DurationNanos))})
+			c.traceAttrs = append(c.traceAttrs, attrVal{a: traceql.IntrinsicTraceDurationAttribute, s: traceql.NewStaticDuration(time.Duration(finalSpanset.DurationNanos))})
 		case columnPathRootSpanName:
 			finalSpanset.RootSpanName = unsafeToString(e.Value.Bytes())
-			c.traceAttrs = append(c.traceAttrs, attrVal{traceql.IntrinsicTraceRootSpanAttribute, traceql.NewStaticString(finalSpanset.RootSpanName)})
+			c.traceAttrs = append(c.traceAttrs, attrVal{a: traceql.IntrinsicTraceRootSpanAttribute, s: traceql.NewStaticString(finalSpanset.RootSpanName)})
 		case columnPathRootServiceName:
 			finalSpanset.RootServiceName = unsafeToString(e.Value.Bytes())
-			c.traceAttrs = append(c.traceAttrs, attrVal{traceql.IntrinsicTraceRootServiceAttribute, traceql.NewStaticString(finalSpanset.RootServiceName)})
+			c.traceAttrs = append(c.traceAttrs, attrVal{a: traceql.IntrinsicTraceRootServiceAttribute, s: traceql.NewStaticString(finalSpanset.RootServiceName)})
 		}
 	}
 
@@ -3860,8 +3906,9 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	for _, e := range res.OtherEntries {
 		if v, ok := e.Value.(traceql.Static); ok {
 			ev.attrs = append(ev.attrs, attrVal{
-				a: newEventAttr(e.Key),
-				s: v,
+				a:        newEventAttr(e.Key),
+				s:        v,
+				mismatch: v.Type == traceql.TypeNil,
 			})
 		}
 	}
@@ -3881,7 +3928,7 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 		default:
 			// This is a null value, indicating the attribute doesn't exist
 			if e.Value.IsNull() {
-				ev.attrs = append(ev.attrs, attrVal{newEventAttr(e.Key), traceql.NewStaticString("nil")})
+				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: traceql.StaticNil})
 			}
 		}
 	}
@@ -3950,8 +3997,9 @@ func (c *linkCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	for _, e := range res.OtherEntries {
 		if v, ok := e.Value.(traceql.Static); ok {
 			l.attrs = append(l.attrs, attrVal{
-				a: newLinkAttr(e.Key),
-				s: v,
+				a:        newLinkAttr(e.Key),
+				s:        v,
+				mismatch: v.Type == traceql.TypeNil,
 			})
 		}
 	}
@@ -3971,7 +4019,7 @@ func (c *linkCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 		default:
 			// This is a null value, indicating the attribute doesn't exist
 			if e.Value.IsNull() {
-				l.attrs = append(l.attrs, attrVal{newLinkAttr(e.Key), traceql.NewStaticString("nil")})
+				l.attrs = append(l.attrs, attrVal{a: newLinkAttr(e.Key), s: traceql.StaticNil})
 			}
 		}
 	}

@@ -2648,3 +2648,55 @@ func TestUnaryOperationTriStateLogic(t *testing.T) {
 		})
 	}
 }
+
+// A real string value equal to "nil" must remain a string rather than being treated as missing (TypeNil).
+func TestLiteralNilStringAttribute(t *testing.T) {
+	spanWithNilStr := newMockSpan([]byte{1}).WithSpanString("foo", "nil")
+	spanWithNilStr.attributes[IntrinsicNameAttribute] = NewStaticString("nil")
+
+	spanWithOther := newMockSpan([]byte{2}).WithSpanString("foo", "other")
+	spanWithOther.attributes[IntrinsicNameAttribute] = NewStaticString("other")
+
+	spanMissing := newMockSpan([]byte{3})
+	spanMissing.attributes[IntrinsicNameAttribute] = NewStaticString("missing")
+
+	tests := []struct {
+		query string
+		span  Span
+		want  Static
+	}{
+		{`{ name = "nil" }`, spanWithNilStr, StaticTrue},
+		{`{ name = "nil" }`, spanWithOther, StaticFalse},
+		{`{ name != "nil" }`, spanWithNilStr, StaticFalse},
+		{`{ name != "nil" }`, spanWithOther, StaticTrue},
+		{`{ !(name = "nil") }`, spanWithNilStr, StaticFalse},
+		{`{ !(name = "nil") }`, spanWithOther, StaticTrue},
+		{`{ span.foo = "nil" }`, spanWithNilStr, StaticTrue},
+		{`{ span.foo = "nil" }`, spanWithOther, StaticFalse},
+		{`{ span.foo = "nil" }`, spanMissing, StaticNil},
+		{`{ span.foo != "nil" }`, spanWithNilStr, StaticFalse},
+		{`{ span.foo != "nil" }`, spanWithOther, StaticTrue},
+		{`{ span.foo != "nil" }`, spanMissing, StaticNil},
+		{`{ !(span.foo = "nil") }`, spanWithNilStr, StaticFalse},
+		{`{ !(span.foo = "nil") }`, spanWithOther, StaticTrue},
+		{`{ !(span.foo = "nil") }`, spanMissing, StaticNil},
+		{`{ span.foo = nil }`, spanWithNilStr, StaticFalse},
+		{`{ span.foo = nil }`, spanWithOther, StaticFalse},
+		{`{ span.foo = nil }`, spanMissing, StaticTrue},
+		{`{ span.foo != nil }`, spanWithNilStr, StaticTrue},
+		{`{ span.foo != nil }`, spanMissing, StaticFalse},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := Parse(tc.query)
+			require.NoError(t, err)
+			pipeline, ok := expr.SinglePipeline()
+			require.True(t, ok)
+			ss := pipeline.Elements[0].(*SpansetFilter)
+			got, err := ss.Expression.execute(tc.span)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
