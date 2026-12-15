@@ -1,7 +1,7 @@
 ---
 Author: Mario Rodríguez (@mapno)
 Created: November 2026
-Last updated: 2026-12-14
+Last updated: 2026-12-15
 ---
 
 # vParquet5 Attribute Index
@@ -235,7 +235,11 @@ gated behind format feature bits so earlier milestones stay lean:
   owners are numbered block-wide, in stored order, per scope.
   Small per-row-group offset arrays map each parent to its first child,
   so any owner number converts to an exact `RowNumber` without decoding `data.parquet`.
-  Decoded topologies are **query-scoped** (never retained across queries on the reader)
+  Raw Snappy-compressed topology bytes (~14 MB across a 3.75 GB block,
+  versus ~620 MB decoded)
+  are cached per row group on the reader
+  so subsequent queries avoid repeating topology range reads.
+  Decoded offset slices stay **query-scoped** (never retained across queries)
   and **scope-aware**:
   resource, instrumentation, and span queries stop decoding after `scopeFirstSpan`,
   skipping `spanFirstEvent` and `spanFirstLink` to cut per-query topology memory by over half.
@@ -280,7 +284,39 @@ because TraceQL workloads combine selective equality filters with `exists`, `sel
 We then folded the two strongest ideas from the other prototypes into owner-major:
 **per-value row-group bitsets** (eliminating `valuesData` scans on sharded `SearchTagValues`
 and allowing dictionary-only dedicated column runs)
-and **high-cardinality run skipping**.
+and **high-cardinality run skipping**,
+along with compressed per-row-group topology caching,
+query-scoped/scope-aware topology decoding,
+pure-intrinsic fast paths,
+and dense-run dictionary pre-checks.
+
+### End-to-end verification (`owner-major-v2`)
+
+Running the final `owner-major-v2` prototype (354 MB index for the 3.75 GB block,
+9,037 runs with 232 high-cardinality runs skipped)
+back-to-back against Parquet on the same binary
+across all 309 non-`traceByID` cases
+(20 shards, 10 ms / 200 MiB/s simulated backend, 0 equivalence diffs):
+
+| Query family (cases) | Wall total (Parquet → index) | Backend bytes (Parquet → index) | Backend reads (Parquet → index) | Alloc bytes (Parquet → index) |
+| --- | ---: | ---: | ---: | ---: |
+| `metadata` (46) | 272.8 s → 16.0 s (**−94.1%**) | 17.92 → 0.62 GB (**−96.5%**) | 11,096 → 895 (**−91.9%**) | 26.05 → 3.99 GB (**−84.7%**) |
+| — dedicated `tagvalues` (20) | 24.0 s → 9.3 s (**−61.3%**) | 1.58 → 0.33 GB (**−78.8%**) | 1,217 → 497 (**−59.2%**) | — |
+| — generic `tagvalues` (20) | 220.2 s → 6.7 s (**−96.9%**) | 15.07 → 0.29 GB (**−98.1%**) | 8,083 → 398 (**−95.1%**) | — |
+| `metrics` (164) | 881.0 s → 629.3 s (**−28.6%**) | 61.12 → 38.20 GB (**−37.5%**) | 31,773 → 22,277 (**−29.9%**) | 82.21 → 45.98 GB (**−44.1%**) |
+| — generic metrics (80) | 535.8 s → 284.1 s (**−47.0%**) | 39.72 → 17.25 GB (**−56.6%**) | 19,485 → 10,350 (**−46.9%**) | — |
+| — dedicated metrics (78) | 314.6 s → 314.0 s (**−0.2%**) | 19.69 → 19.24 GB (**−2.3%**) | 11,275 → 10,914 (**−3.2%**) | — |
+| `search` (99) | 653.7 s → 512.8 s (**−21.6%**) | 42.55 → 29.73 GB (**−30.1%**) | 36,384 → 30,990 (**−14.8%**) | 45.70 → 25.90 GB (**−43.3%**) |
+| — generic search (50) | 368.0 s → 252.7 s (**−31.3%**) | 26.20 → 14.27 GB (**−45.5%**) | 19,273 → 14,601 (**−24.2%**) | — |
+| — dedicated search (48) | 281.3 s → 256.0 s (**−9.0%**) | 16.15 → 15.26 GB (**−5.5%**) | 16,831 → 16,109 (**−4.3%**) | — |
+| **All 309 cases** | **1,807.5 s → 1,158.1 s (−35.9%)** | **121.58 → 68.55 GB (−43.6%)** | **79,253 → 54,162 (−31.7%)** | **153.96 → 75.87 GB (−50.7%)** |
+
+Memory stayed below Parquet across the full suite:
+median `HeapAlloc` dropped from 102.6 MiB to 82.4 MiB (peak 686.6 → 317.1 MiB)
+and median RSS dropped from 213.2 MiB to 191.1 MiB (peak 751.9 → 405.1 MiB).
+Caching Snappy-compressed topologies on the reader eliminated 1,527 extra backend reads (~1.09 GB) per pass
+relative to decoding from storage on every query,
+and no case regressed by more than 2.1 MB of backend bytes.
 
 ## Writing and publishing (Milestone 4)
 
