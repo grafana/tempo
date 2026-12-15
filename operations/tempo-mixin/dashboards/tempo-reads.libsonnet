@@ -70,11 +70,20 @@ dashboard_utils {
           $.panel('Budget rate limit (top 10 tenants)') +
           $.panelDescription(
             'Budget rate limit (top 10 tenants)',
-            'Effective query budget rate of each tenant, as a per query-frontend replica value. A cell budget is the rate times the number of query-frontend replicas. Burst is 60 seconds of rate.',
+            'Effective query budget rate per tenant, as a per query-frontend replica value. Tenants without an explicit override use the configured default. A cell budget is the rate times the number of query-frontend replicas. Burst is 60 seconds of rate.',
           ) +
           $.queryPanel(
-            'topk(10, max by (user) (tempo_limits_overrides{%s, limit_name="query_budget_rate"}))' % $.jobMatcher($._config.jobs.query_frontend),
-            '{{user}}',
+            |||
+              topk(10,
+                max by (tenant) (label_replace(tempo_limits_overrides{%(job)s, limit_name="query_budget_rate", user!="*"}, "tenant", "$1", "user", "(.+)"))
+                or
+                (
+                  max by (tenant) (rate(tempo_query_frontend_queries_total{%(job)s}[$__rate_interval])) * 0
+                  + scalar(max(tempo_limits_defaults{%(job)s, limit_name="query_budget_rate"}))
+                )
+              )
+            ||| % { job: $.jobMatcher($._config.jobs.query_frontend) },
+            '{{tenant}}',
           ) +
           { fieldConfig+: { defaults+: { unit: 'Bps' } } }
         )

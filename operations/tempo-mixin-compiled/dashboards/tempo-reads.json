@@ -539,7 +539,7 @@
     },
     {
      "datasource": "$datasource",
-     "description": "### Budget rate limit (top 10 tenants)\nEffective query budget rate of each tenant, as a per query-frontend replica value. A cell budget is the rate times the number of query-frontend replicas. Burst is 60 seconds of rate.\n",
+     "description": "### Budget rate limit (top 10 tenants)\nEffective query budget rate per tenant, as a per query-frontend replica value. Tenants without an explicit override use the configured default. A cell budget is the rate times the number of query-frontend replicas. Burst is 60 seconds of rate.\n",
      "fieldConfig": {
       "defaults": {
        "custom": {
@@ -582,10 +582,10 @@
      "span": 2,
      "targets": [
       {
-       "expr": "topk(10, max by (user) (tempo_limits_overrides{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\", limit_name=\"query_budget_rate\"}))",
+       "expr": "topk(10,\n  max by (tenant) (label_replace(tempo_limits_overrides{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\", limit_name=\"query_budget_rate\", user!=\"*\"}, \"tenant\", \"$1\", \"user\", \"(.+)\"))\n  or\n  (\n    max by (tenant) (rate(tempo_query_frontend_queries_total{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"}[$__rate_interval])) * 0\n    + scalar(max(tempo_limits_defaults{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\", limit_name=\"query_budget_rate\"}))\n  )\n)\n",
        "format": "time_series",
        "interval": "1m",
-       "legendFormat": "{{user}}",
+       "legendFormat": "{{tenant}}",
        "legendLink": null
       }
      ],
