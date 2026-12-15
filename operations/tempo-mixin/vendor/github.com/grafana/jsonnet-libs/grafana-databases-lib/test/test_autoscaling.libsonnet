@@ -117,6 +117,37 @@ test.new(std.thisFile)
   ),
 )
 + test.case.new(
+  name='KEDA queries copy exported_namespace to the configured join label',
+  test=test.expect.eq(
+    actual=(
+      local custom = (databases + dblib.withConfigMixin({ namespaceLabel: 'k8s_namespace' })).autoscaling.panels.querier;
+      local replacements(panel) = std.length(std.findSubstr(
+        '"k8s_namespace", "$1", "exported_namespace"', queries(panel)[0].expr
+      ));
+      { desiredReplicas: replacements(custom.desiredReplicas), failures: replacements(custom.failures) }
+    ),
+    // Desired replicas has one branch each for AverageValue and Value.
+    expected={ desiredReplicas: 2, failures: 1 },
+  ),
+)
++ test.case.new(
+  name='KEDA selectors and replacements use the configured source label even when it matches the join label',
+  test=test.expect.eq(
+    actual=(
+      local check(source) =
+        local custom = (databases + dblib.autoscaling.withConfigMixin({ kedaNamespaceLabel: source })).autoscaling.panels.querier;
+        local matches(panel, count) =
+          local expr = queries(panel)[0].expr;
+          std.length(std.findSubstr(', %s=~"$namespace"' % source, expr)) >= count
+          && std.length(std.findSubstr('"namespace", "$1", "%s"' % source, expr)) == count
+          && std.length(std.findSubstr('exported_namespace', expr)) == 0;
+        matches(custom.desiredReplicas, 2) && matches(custom.failures, 1);
+      [check('scaled_namespace'), check('namespace')]
+    ),
+    expected=[true, true],
+  ),
+)
++ test.case.new(
   name='Trigger legend',
   test=test.expect.eq(
     actual=[

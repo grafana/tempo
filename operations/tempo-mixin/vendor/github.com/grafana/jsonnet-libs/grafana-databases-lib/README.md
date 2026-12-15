@@ -83,7 +83,8 @@ HPA/KEDA panels and rows, per component.
 | Field          | Default                          | Purpose                                 |
 | -------------- | -------------------------------- | --------------------------------------- |
 | `hpaPrefix`    | `keda-hpa-`                      | Prefix KEDA gives the HPAs it creates   |
-| `kedaSelector` | `clusterLabel` + `exported_namespace` | Matcher applied to KEDA series     |
+| `kedaNamespaceLabel` | `exported_namespace` | Label for the scaled object’s namespace on KEDA series |
+| `kedaSelector` | `clusterLabel` + `kedaNamespaceLabel` | Matcher applied to KEDA series |
 | `triggerLegend` | `{{ scaledObject }} {{ metric }}` | Legend of per-trigger series; `{{ scaler }}` suits named triggers |
 | `axisMin`      | `null` (fit to data)             | Y-axis minimum, e.g. `0`                |
 | `noValue`      | `Not auto-scaled`                | Shown instead of "No data" without an HPA; per-scaler panels say "Not scaled on \<scaler\>"; `null` keeps "No data" |

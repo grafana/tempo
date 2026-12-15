@@ -18,9 +18,10 @@ local ts = g.panel.timeSeries;
     axisMin: null,
     // Shown when a component has no HPA. null shows "No data".
     noValue: 'Not auto-scaled',
-    // KEDA exports the scaled object's namespace as `exported_namespace`, as
-    // `namespace` is the KEDA operator's own.
-    kedaSelector: '%s=~"$cluster", exported_namespace=~"$namespace"' % shared.clusterLabel,
+    // Prometheus renames the scaled object's namespace when the scrape target
+    // already has a namespace label and honor_labels is false.
+    kedaNamespaceLabel: 'exported_namespace',
+    kedaSelector: '%s=~"$cluster", %s=~"$namespace"' % [shared.clusterLabel, self.kedaNamespaceLabel],
     // Component key -> { hpaName, title, keda, scalers, extraReplicaQueries }; see README.md.
     components: {},
   },
@@ -33,6 +34,8 @@ local ts = g.panel.timeSeries;
     local params = {
       selector: config.selector,
       kedaSelector: a.kedaSelector,
+      namespaceLabel: config.namespaceLabel,
+      kedaNamespaceLabel: a.kedaNamespaceLabel,
       hpaPrefix: a.hpaPrefix,
       groupBy: groupBy,
     },
@@ -112,7 +115,7 @@ local ts = g.panel.timeSeries;
           max by (%(groupBy)s, scaledObject, metric, scaler) (
             label_replace(
               keda_scaler_metrics_value{%(kedaSelector)s},
-              "namespace", "$1", "exported_namespace", "(.*)"
+              "%(namespaceLabel)s", "$1", "%(kedaNamespaceLabel)s", "(.*)"
             )
           )
           / on (%(groupBy)s, scaledObject, metric) group_left
@@ -158,7 +161,7 @@ local ts = g.panel.timeSeries;
             max by (%(groupBy)s, scaledObject, metric, scaler) (
               label_replace(
                 rate({__name__=~"keda_scaler_detail_errors_total|keda_scaler_errors", %(kedaSelector)s}[$__rate_interval]),
-                "namespace", "$1", "exported_namespace", "(.+)"
+                "%(namespaceLabel)s", "$1", "%(kedaNamespaceLabel)s", "(.+)"
               )
             )
             + on (%(groupBy)s, scaledObject, metric) group_left
