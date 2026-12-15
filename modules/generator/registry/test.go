@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -15,8 +16,10 @@ func newTestLabelLimiter() *PerLabelLimiter {
 	return NewPerLabelLimiter("test", func(string) uint64 { return 0 }, 0)
 }
 
-// TestRegistry is a simple implementation of Registry intended for tests. It is not concurrent-safe.
+// TestRegistry is a simple implementation of Registry intended for tests. Like
+// the real registry, it is safe for concurrent use.
 type TestRegistry struct {
+	mtx sync.Mutex
 	// "metric{labels}" -> value
 	metrics map[string]float64
 
@@ -51,11 +54,14 @@ func (t *TestRegistry) NewGauge(name string) Gauge {
 }
 
 func (t *TestRegistry) NewLabelBuilder() LabelBuilder {
+	t.mtx.Lock()
 	if t.sanitizer == nil {
 		t.sanitizer = NewDrainSanitizer("test", func(string) string { return SpanNameSanitizationDisabled }, 0)
 		t.perLabelLimiter = newTestLabelLimiter()
 	}
-	return NewLabelBuilder(0, 0, t.sanitizer, t.perLabelLimiter)
+	sanitizer, perLabelLimiter := t.sanitizer, t.perLabelLimiter
+	t.mtx.Unlock()
+	return NewLabelBuilder(0, 0, sanitizer, perLabelLimiter)
 }
 
 func (t *TestRegistry) NewInfoMetricLabelBuilder() LabelBuilder {
@@ -77,6 +83,8 @@ func (t *TestRegistry) addToMetric(name string, lbls labels.Labels, value float6
 	if t == nil || t.metrics == nil {
 		return
 	}
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
 	t.metrics[name+lbls.String()] += value
 }
 
@@ -84,6 +92,8 @@ func (t *TestRegistry) setMetric(name string, lbls labels.Labels, value float64)
 	if t == nil || t.metrics == nil {
 		return
 	}
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
 	t.metrics[name+lbls.String()] = value
 }
 
@@ -92,12 +102,16 @@ func (t *TestRegistry) setMetric(name string, lbls labels.Labels, value float64)
 func (t *TestRegistry) Query(name string, lbls labels.Labels) float64 {
 	// The prometheus data model does not distinguish between empty labels and
 	// missing labels, so here we ignore empty labels in the query.
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
 	return t.metrics[name+lbls.WithoutEmpty().String()]
 }
 
 func (t *TestRegistry) String() string {
-	var metrics []string
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
 
+	var metrics []string
 	for metric, value := range t.metrics {
 		metrics = append(metrics, fmt.Sprintf("%s %g", metric, value))
 	}
