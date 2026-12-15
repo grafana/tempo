@@ -134,6 +134,48 @@ var queryRangeTestCases = []struct {
 		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
 	},
 	{
+		name:       "rate_with_scoped_negation",
+		req:        requestWithDefaultRange(`{ !(resource.service.name="even") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_negated_duration",
+		req:        requestWithDefaultRange(`{ !(duration > 25s) } | rate()`), // spans of at most 25s: 15 in (0, 15], 10 in (15, 30]
+		expectedL1: rateOverIntervals(1, 15, 10, 0, 0),
+		expectedL2: rateOverIntervals(2, 15, 10, 0, 0),
+	},
+	{
+		name: "count_over_time_with_negated_duration",
+		req:  requestWithDefaultRange(`{ !(duration > 25s) } | count_over_time()`),
+		expectedL1: []*tempopb.TimeSeries{
+			{
+				Labels: []common_v1.KeyValue{
+					tempopb.MakeKeyValueString("__name__", "count_over_time"),
+				},
+				Samples: []tempopb.Sample{
+					{TimestampMs: 15_000, Value: 15},
+					{TimestampMs: 30_000, Value: 10},
+					{TimestampMs: 45_000, Value: 0},
+					{TimestampMs: 60_000, Value: 0},
+				},
+			},
+		},
+		expectedL2: []*tempopb.TimeSeries{
+			{
+				Labels: []common_v1.KeyValue{
+					tempopb.MakeKeyValueString("__name__", "count_over_time"),
+				},
+				Samples: []tempopb.Sample{
+					{TimestampMs: 15_000, Value: 2 * 15},
+					{TimestampMs: 30_000, Value: 2 * 10},
+					{TimestampMs: 45_000, Value: 0},
+					{TimestampMs: 60_000, Value: 0},
+				},
+			},
+		},
+	},
+	{
 		name:       "rate_with_flipped_negation",
 		req:        requestWithDefaultRange(`{ .service.name!="even" } | rate()`),
 		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
@@ -2990,7 +3032,11 @@ func TestTempoDBQueryRange(t *testing.T) {
 
 		// The demorgan rewrite is an optimization, so the results are the same without it.
 		t.Run(tc.name+"/no demorgan", func(t *testing.T) {
-			runTestWithHint(t, traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
+			runTestWithHint(t, traceql.WithSpanOnlyFetch(false), traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
+		})
+
+		t.Run(tc.name+"/new/no demorgan", func(t *testing.T) {
+			runTestWithHint(t, traceql.WithSpanOnlyFetch(true), traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
 		})
 	}
 
