@@ -68,8 +68,14 @@ func TestTraceFingerprintSurvivesRoundTrip(t *testing.T) {
 
 	row, _ := traceToParquet(&meta, traceID, tr, nil)
 	tsc := TraceSchemaConfig{DedicatedColumns: meta.DedicatedColumns}
-	read := readTraceTestFile(t, tsc, writeTraceTestFile(t, tsc, []*Trace{row}), 1)
-	require.Equal(t, want, f.Fingerprint(ParquetTraceToTempopbTrace(&meta, read[0])))
+	data := writeTraceTestFile(t, tsc, []*Trace{row})
+	read := readTraceTestFile(t, tsc, data, 1)
+	stored := f.Fingerprint(ParquetTraceToTempopbTrace(&meta, read[0]))
+	require.Equal(t, want, stored)
+	columns := dedicatedColumnsToColumnMapping(meta.DedicatedColumns, backend.DedicatedColumnScopeResource)
+	require.Equal(t, stored, fingerprintParquetTrace(&f, read[0], columns))
+	raw, collector := readFingerprintRows(t, tsc, data, 1)
+	requireRowFingerprint(t, collector, raw[0], stored)
 }
 
 // TestTraceFingerprintDedicatedServiceNameColumn checks the exception in the
@@ -107,10 +113,148 @@ func TestTraceFingerprintDedicatedServiceNameColumn(t *testing.T) {
 
 	row, _ := traceToParquet(&meta, traceID, tr, nil)
 	tsc := TraceSchemaConfig{DedicatedColumns: meta.DedicatedColumns}
-	read := readTraceTestFile(t, tsc, writeTraceTestFile(t, tsc, []*Trace{row}), 1)
+	data := writeTraceTestFile(t, tsc, []*Trace{row})
+	read := readTraceTestFile(t, tsc, data, 1)
 	stored := f.Fingerprint(ParquetTraceToTempopbTrace(&meta, read[0]))
 	require.Equal(t, f.Fingerprint(withService(cart)), stored)
 	require.NotEqual(t, written, stored)
+	columns := dedicatedColumnsToColumnMapping(meta.DedicatedColumns, backend.DedicatedColumnScopeResource)
+	require.Equal(t, stored, fingerprintParquetTrace(&f, read[0], columns))
+	raw, collector := readFingerprintRows(t, tsc, data, 1)
+	requireRowFingerprint(t, collector, raw[0], stored)
+}
+
+func TestTraceFingerprintServiceNameFromValueUnsupported(t *testing.T) {
+	// Construct the stored attribute directly: Tempo normally writes strings to Value.
+	tr := &Trace{ResourceSpans: []ResourceSpans{{
+		Resource: Resource{Attrs: []Attribute{{
+			Key:              LabelServiceName,
+			ValueUnsupported: ptr(`{"stringValue":"cart"}`),
+		}}},
+		ScopeSpans: []ScopeSpans{{Spans: []Span{{SpanID: []byte{1}, Name: "GET"}}}},
+	}}}
+	cfg := TraceSchemaConfig{}
+	data := writeTraceTestFile(t, cfg, []*Trace{tr})
+	stored := readTraceTestFile(t, cfg, data, 1)[0]
+	proto := ParquetTraceToTempopbTrace(&backend.BlockMeta{}, stored)
+	attrs := proto.ResourceSpans[0].Resource.Attributes
+	require.Len(t, attrs, 1)
+	require.Equal(t, LabelServiceName, attrs[0].Key)
+	require.Equal(t, "cart", attrs[0].Value.GetStringValue())
+
+	var oracle tracefingerprint.Fingerprinter
+	want := oracle.Fingerprint(proto)
+	require.Equal(t, tracefingerprint.StatusComputed, want.Status)
+	t.Run("trace", func(t *testing.T) {
+		var f tracefingerprint.Fingerprinter
+		require.Equal(t, want, fingerprintParquetTrace(&f, stored, dedicatedColumnMapping{}))
+	})
+	t.Run("row", func(t *testing.T) {
+		rows, collector := readFingerprintRows(t, cfg, data, 1)
+		requireRowFingerprint(t, collector, rows[0], want)
+	})
+}
+
+func TestTraceFingerprintFromParquetTrace(t *testing.T) {
+	root := Span{SpanID: []byte{1}, Name: "GET"}
+	client := Span{SpanID: []byte{2}, ParentSpanID: root.SpanID, Kind: int(v1_trace.Span_SPAN_KIND_CLIENT), Name: "call"}
+	server := Span{SpanID: client.SpanID, ParentSpanID: client.SpanID, Kind: int(v1_trace.Span_SPAN_KIND_SERVER), Name: "handle"}
+	duplicate := client
+	duplicate.Name = "retry"
+	scope := func(spans ...Span) ScopeSpans { return ScopeSpans{Spans: spans} }
+	get := func(id, parent byte) Span { return Span{SpanID: []byte{id}, ParentSpanID: []byte{parent}, Name: "GET"} }
+	cycle := scope(
+		Span{SpanID: []byte{1}, ParentSpanID: []byte{2}},
+		Span{SpanID: []byte{2}, ParentSpanID: []byte{1}},
+	)
+	generic := []Attribute{
+		{Key: LabelServiceName, Value: []string{"first"}},
+		{Key: "tags", IsArray: true, Value: []string{"a", "b"}},
+		{Key: LabelServiceName, Value: []string{"last"}},
+		{Key: LabelServiceName, Value: []string{"array"}, IsArray: true},
+		{Key: LabelServiceName, ValueInt: []int64{7}},
+	}
+	withService := func(name string, dedicated ...string) []ResourceSpans {
+		return []ResourceSpans{{
+			Resource: Resource{
+				ServiceName:         name,
+				Attrs:               generic,
+				DedicatedAttributes: DedicatedAttributes{String01: []string{"other"}, String02: dedicated},
+			},
+			ScopeSpans: []ScopeSpans{scope(root)},
+		}}
+	}
+	cases := []struct {
+		name      string
+		resources []ResourceSpans
+		status    tracefingerprint.Status
+	}{
+		{"multiple resources and scopes", []ResourceSpans{
+			{Resource: Resource{ServiceName: "frontend"}, ScopeSpans: []ScopeSpans{scope(root), {}, scope(duplicate, client)}},
+			{},
+			{Resource: Resource{ServiceName: "backend"}, ScopeSpans: []ScopeSpans{scope(server)}},
+		}, tracefingerprint.StatusComputed},
+		{"empty trace", nil, tracefingerprint.StatusEmpty},
+		{"empty groups", []ResourceSpans{{}, {ScopeSpans: []ScopeSpans{{}}}}, tracefingerprint.StatusEmpty},
+		{"cross-resource chain", []ResourceSpans{
+			{},
+			{Resource: Resource{ServiceName: "frontend"}, ScopeSpans: []ScopeSpans{{}, scope(root)}},
+			{Resource: Resource{ServiceName: "unused"}, ScopeSpans: []ScopeSpans{{}}},
+			{Resource: Resource{Attrs: generic}, ScopeSpans: []ScopeSpans{scope(get(2, 1)), {}}},
+			{
+				Resource:   Resource{DedicatedAttributes: DedicatedAttributes{String02: []string{"db"}}},
+				ScopeSpans: []ScopeSpans{scope(get(3, 2), get(4, 3))},
+			},
+		}, tracefingerprint.StatusComputed},
+		{"cycle", []ResourceSpans{{ScopeSpans: []ScopeSpans{cycle}}}, tracefingerprint.StatusUnavailable},
+		{"last generic string", withService(""), tracefingerprint.StatusComputed},
+		{"dedicated singleton overrides generic", withService("", "cart"), tracefingerprint.StatusComputed},
+		{"dedicated array leaves generic", withService("", "cart", "shop"), tracefingerprint.StatusComputed},
+		{"built-in overrides dedicated", withService("checkout", "cart"), tracefingerprint.StatusComputed},
+	}
+
+	dedicated := backend.DedicatedColumns{
+		{Scope: backend.DedicatedColumnScopeResource, Name: "other", Type: backend.DedicatedColumnTypeString},
+		{Scope: backend.DedicatedColumnScopeResource, Name: LabelServiceName, Type: backend.DedicatedColumnTypeString},
+	}
+	stale := TraceSimilarity{Signature: [64]byte{42}, ShingleCount: 123}
+	rows := make([]*Trace, len(cases))
+	for i, tc := range cases {
+		rows[i] = &Trace{TraceID: []byte{byte(i + 1)}, ResourceSpans: tc.resources, Similarity: stale}
+	}
+	for _, schema := range []struct {
+		name       string
+		columns    backend.DedicatedColumns
+		options    map[string]string
+		similarity TraceSimilarity
+	}{
+		{"no dedicated columns", nil, nil, TraceSimilarity{}},
+		{"service in first column", dedicated[1:], nil, TraceSimilarity{}},
+		{"unsigned", dedicated, nil, TraceSimilarity{}},
+		{"signed", dedicated, map[string]string{TraceSignatureVersionOption: TraceSignatureVersionV1}, stale},
+	} {
+		t.Run(schema.name, func(t *testing.T) {
+			meta := backend.BlockMeta{DedicatedColumns: schema.columns, Options: schema.options}
+			cfg := TraceSchemaConfig{DedicatedColumns: meta.DedicatedColumns, Options: meta.Options}
+			columns := dedicatedColumnsToColumnMapping(meta.DedicatedColumns, backend.DedicatedColumnScopeResource)
+			data := writeTraceTestFile(t, cfg, rows)
+			raw, collector := readFingerprintRows(t, cfg, data, len(rows))
+			stored := readTraceTestFile(t, cfg, data, len(rows))
+			before := readTraceTestFile(t, cfg, data, len(rows))
+			var f, oracle tracefingerprint.Fingerprinter
+			for i, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					row := stored[i]
+					require.Equal(t, schema.similarity, row.Similarity)
+					want := oracle.Fingerprint(ParquetTraceToTempopbTrace(&meta, row))
+					require.Equal(t, tc.status, want.Status)
+					require.Equal(t, want, fingerprintParquetTrace(&f, row, columns))
+					require.Equal(t, before[i], row)
+					requireRowFingerprint(t, collector, raw[i], want)
+				})
+			}
+		})
+	}
 }
 
 // TestCreateBlockWritesFingerprints checks that CreateBlock, asked to compute
