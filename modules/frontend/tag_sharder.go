@@ -282,6 +282,9 @@ func (s searchTagSharder) backendRequests(ctx context.Context, tenantID string, 
 	startT := time.Unix(int64(start), 0)
 	endT := time.Unix(int64(end), 0)
 	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), startT, endT, acceptAllBlocks)
+	if len(blocks) > 0 {
+		startJobCostQuery(ctx, s.estimator, tenantID, jobcost.OpMetadata)
+	}
 
 	targetBytesPerRequest := s.cfg.TargetBytesPerRequest
 	// the callback function is nil, so we will use it just for counting the total number of jobs
@@ -324,7 +327,7 @@ func (s searchTagSharder) buildBackendRequests(ctx context.Context, tenantID str
 
 		key := cacheKey(keyPrefix, tenantID, hash, startTime, endTime, m, startPage, pages)
 		pipelineR.SetCacheKey(key)
-		pipelineR.SetCost(blockJobCost(s.estimator, jobcost.OpMetadata, m, startPage, pages))
+		pipelineR.SetCost(blockJobCost(s.estimator, tenantID, jobcost.OpMetadata, m, startPage, pages))
 
 		select {
 		case reqCh <- pipelineR:
