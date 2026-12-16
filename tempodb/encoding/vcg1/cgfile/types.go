@@ -2,10 +2,8 @@ package cgfile
 
 import (
 	"context"
-	"sync"
 
 	"github.com/klauspost/compress/zstd"
-
 )
 
 // DefaultWindow is the default I/O coalescing window size (1 MiB).
@@ -82,10 +80,6 @@ type Footer struct {
 	gsec       [][][]byte
 	ksec       [][]byte
 	loc        [][]colLoc // column id -> group, position; gi = -1 if not in any group
-
-	zonesOnce sync.Once
-	zones     [][2][]pageSpan // per SemiInfo: entry pages by owner, element pages by entry
-	zonesErr  error
 }
 
 // ZoneKind is the kind of a page zone.

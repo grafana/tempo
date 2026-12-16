@@ -105,16 +105,6 @@ func TestReaderOptionsCacheEvictionAndAnchors(t *testing.T) {
 	for _, ref := range emptyRefs {
 		require.Nil(t, q.Run(ref).Vals)
 	}
-
-	anchors, err := f.BuildAnchors(0, 0, []int{0})
-	require.NoError(t, err)
-	require.NotEmpty(t, anchors)
-
-	eLo, eHi, _, err := f.SemiEntryRange(0, 0, 10)
-	require.NoError(t, err)
-	elLo, elHi, _, err := f.SemiElemRange(0, eLo, eHi)
-	require.NoError(t, err)
-	require.Less(t, elLo, elHi)
 }
 
 type failWriter struct {
@@ -157,19 +147,8 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	anchors, err := f.q.F.BuildAnchors(0, 0, []int{0, 1})
-	require.NoError(t, err)
-	require.NotEmpty(t, anchors)
-
-	iv, err := f.q.SortedBounds(ctx, 0, 0, cg.Interval{Lo: 5000, Hi: 6000})
-	require.NoError(t, err)
-	require.Equal(t, iv.Lo, iv.Hi)
-	iv, err = f.q.SortedBounds(ctx, 0, 0, cg.Interval{Lo: 100, Hi: 100})
-	require.NoError(t, err)
-	require.Equal(t, iv.Lo, iv.Hi)
-
 	col := f.col("parent", "ts")
-	_, _, err = col.At(99999)
+	_, _, err := col.At(99999)
 	require.Error(t, err)
 	_, _, err = col.Int(99999)
 	require.Error(t, err)
@@ -233,12 +212,6 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	kmNil, err := uF.q.F.DecodeKm(99)
 	require.NoError(t, err)
 	require.Nil(t, kmNil)
-	_, _, _, err = uF.q.F.SemiEntryRange(99, 0, 1)
-	require.Error(t, err)
-	_, _, _, err = uF.q.F.SemiElemRange(99, 0, 1)
-	require.Error(t, err)
-	_, err = uF.q.F.BuildAnchors(0, 0, []int{0})
-	require.Error(t, err)
 
 	uCol := uF.col("u", "unstored")
 	require.Nil(t, uCol.Group)
@@ -248,9 +221,6 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, uF.q.Load(ctx, []cg.PageSel{{T: 0, C: 1, Pages: []int{0}}}, nil))
 	uF.load("u", "unstored")
-	iv2, err := uF.q.SortedBounds(ctx, 0, 1, cg.Interval{Lo: 0, Hi: 1})
-	require.NoError(t, err)
-	require.Equal(t, cg.Interval{}, iv2)
 
 	errRR := errRRFunc(func(context.Context, int64, []byte) error { return errors.New("io fail") })
 	_, err = cg.Open(ctx, errRR, int64(len(uF.raw)))
@@ -378,8 +348,6 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	qDF, err := rdDF.NewRequest(ctx)
 	require.NoError(t, err)
 	require.Error(t, qDF.LoadRows(ctx, []cg.RowSel{{T: 0, Cols: []int{0}, Ivs: []cg.Interval{{Lo: 0, Hi: 10}}}}))
-	_, err = qDF.SortedBounds(ctx, 0, 0, cg.Interval{Lo: 55, Hi: 155})
-	require.Error(t, err)
 
 	dec, err := zstd.NewReader(nil)
 	require.NoError(t, err)

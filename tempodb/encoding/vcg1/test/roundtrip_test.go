@@ -107,7 +107,7 @@ func TestMultiChunkDictAndFallback(t *testing.T) {
 	}
 }
 
-func TestZonesSortedBoundsAndOpenKnown(t *testing.T) {
+func TestZonesAndOpenKnown(t *testing.T) {
 	s := parseSchema(t, `
 		table series (
 			ts i64 delta zone
@@ -135,10 +135,7 @@ func TestZonesSortedBoundsAndOpenKnown(t *testing.T) {
 	require.Greater(t, len(colTS.Group.Pages), 1)
 	require.Equal(t, cg.ZoneInt, colTS.Zone(0).Kind)
 	require.Equal(t, int64(0), colTS.Zone(0).Min)
-
-	iv, err := q.SortedBounds(ctx, 0, 0, cg.Interval{Lo: 500, Hi: 1200})
-	require.NoError(t, err)
-	require.Equal(t, cg.Interval{Lo: 50, Hi: 120}, iv)
+	require.Equal(t, int64((n-1)*10), colTS.Zone(colTS.NumPages()-1).Max)
 }
 
 func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
@@ -179,20 +176,19 @@ func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
 	}
 	require.Equal(t, n, totalOwners)
 
-	// Verify row-major virtual EntriesTable via SemiEntryRange.
+	// Verify row-major virtual EntriesTable directly.
 	semi := f.q.F.Semi[0]
-	eLo, eHi, _, err := f.q.F.SemiEntryRange(0, 10, 20)
-	require.NoError(t, err)
-	require.Less(t, eLo, eHi)
+	eHi := f.q.Rows(semi.EntriesTable)
+	require.Equal(t, uint32(n*2), eHi)
 
 	require.NoError(t, f.q.LoadRows(context.Background(), []cg.RowSel{{
 		T:    semi.EntriesTable,
 		Cols: []int{cg.AtOwner, cg.AtKey, cg.AtStr, cg.AtInt},
-		Ivs:  []cg.Interval{{Lo: eLo, Hi: eHi}},
+		Ivs:  []cg.Interval{{Lo: 0, Hi: eHi}},
 	}}))
 	colOwner, _ := f.q.Column(semi.EntriesTable, cg.AtOwner)
 	foundOwners := 0
-	for r := eLo; r < eHi; r++ {
+	for r := uint32(0); r < eHi; r++ {
 		o, ok, err := colOwner.Int(r)
 		require.NoError(t, err)
 		require.True(t, ok)
@@ -289,15 +285,13 @@ func TestSemiArraysRoundTrip(t *testing.T) {
 	// 2. Verify row-major EntriesTable + ElemsTable for all 4 typed arrays.
 	ctx := context.Background()
 	semi := f.q.F.Semi[0]
-	eLo, eHi, _, err := f.q.F.SemiEntryRange(0, 0, 3)
-	require.NoError(t, err)
-	elLo, elHi, _, err := f.q.F.SemiElemRange(0, eLo, eHi)
-	require.NoError(t, err)
-	require.Equal(t, uint32(24), elHi-elLo) // 3 owners * 4 non-empty arrays * 2 elements
+	eHi := f.q.Rows(semi.EntriesTable)
+	elHi := f.q.Rows(semi.ElemsTable)
+	require.Equal(t, uint32(24), elHi) // 3 owners * 4 non-empty arrays * 2 elements
 
 	require.NoError(t, f.q.LoadRows(ctx, []cg.RowSel{
-		{T: semi.EntriesTable, Ivs: []cg.Interval{{Lo: eLo, Hi: eHi}}},
-		{T: semi.ElemsTable, Ivs: []cg.Interval{{Lo: elLo, Hi: elHi}}},
+		{T: semi.EntriesTable, Ivs: []cg.Interval{{Lo: 0, Hi: eHi}}},
+		{T: semi.ElemsTable, Ivs: []cg.Interval{{Lo: 0, Hi: elHi}}},
 	}))
 
 	colVType, _ := f.q.Column(semi.EntriesTable, cg.AtVType)
@@ -311,7 +305,7 @@ func TestSemiArraysRoundTrip(t *testing.T) {
 	var gotInt []int64
 	var gotDbl []float64
 	var gotBool []bool
-	for r := elLo; r < elHi; r++ {
+	for r := uint32(0); r < elHi; r++ {
 		attrRow, ok, err := colElAttr.Int(r)
 		require.NoError(t, err)
 		require.True(t, ok)
