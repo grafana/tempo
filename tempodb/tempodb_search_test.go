@@ -32,6 +32,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet4"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
@@ -62,8 +63,8 @@ func TestSearchCompleteBlock(t *testing.T) {
 				traceQLDuration,
 			)
 		})
-		if vers == vparquet4.VersionString || vers == vparquet5.VersionString {
-			t.Run("event/link/instrumentation query", func(t *testing.T) {
+		if vers == vparquet4.VersionString || vers == vparquet5.VersionString || vers == vcg1.VersionString {
+			t.Run("event/link/instrumentation query/"+vers, func(t *testing.T) {
 				runEventLinkInstrumentationSearchTest(t, vers)
 			})
 		}
@@ -1723,7 +1724,7 @@ func tagNamesRunner(t *testing.T, _ *tempopb.Trace, _ *tempopb.TraceSearchMetada
 
 			actualMap := valueCollector.Strings()
 
-			if (bm.Version == vparquet4.VersionString || bm.Version == vparquet5.VersionString) && (tc.name == "resource match" || tc.name == "span match") {
+			if (bm.Version == vparquet4.VersionString || bm.Version == vparquet5.VersionString || bm.Version == vcg1.VersionString) && (tc.name == "resource match" || tc.name == "span match") {
 				// v4 has scope, events, and links
 				tc.expected["instrumentation"] = []string{"scope-attr-str"}
 				tc.expected["event"] = []string{"event-dedicated.01", "exception.message"}
@@ -1735,6 +1736,10 @@ func tagNamesRunner(t *testing.T, _ *tempopb.Trace, _ *tempopb.TraceSearchMetada
 				tc.expected["resource"] = []string{"res-dedicated.01", "res-dedicated.02", "service.name"}
 				tc.expected["span"] = []string{"span-dedicated.01", "span-dedicated.02"}
 				tc.expected["event"] = []string{"event-dedicated.01"}
+			}
+			if bm.Version == vcg1.VersionString && tc.name == "no matches" {
+				// vCG1 has no dedicated columns, only the well-known resource service.name column
+				tc.expected = map[string][]string{"resource": {"service.name"}}
 			}
 			require.Equal(t, len(tc.expected), len(actualMap))
 

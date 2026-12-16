@@ -21,6 +21,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
 	"github.com/stretchr/testify/require"
@@ -2716,11 +2717,18 @@ var expectedCompareTs = []*tempopb.TimeSeries{
 //   - Level 2: Results after first aggregation simulating multiple sources
 //   - Level 3: Final aggregation results
 func TestTempoDBQueryRange(t *testing.T) {
+	for _, blockVersion := range []string{vparquet5.VersionString, vcg1.VersionString} {
+		t.Run(blockVersion, func(t *testing.T) {
+			testTempoDBQueryRange(t, blockVersion)
+		})
+	}
+}
+
+func testTempoDBQueryRange(t *testing.T, blockVersion string) {
 	var (
-		ctx          = t.Context()
-		tempDir      = t.TempDir()
-		blockVersion = vparquet5.VersionString
-		e            = traceql.NewEngine()
+		ctx     = t.Context()
+		tempDir = t.TempDir()
+		e       = traceql.NewEngine()
 	)
 
 	dc := backend.DedicatedColumns{
