@@ -122,7 +122,9 @@ func (f *failWriter) Write(p []byte) (int, error) {
 
 type errRRFunc func(context.Context, int64, []byte) error
 
-func (f errRRFunc) ReadRange(ctx context.Context, off int64, dst []byte) error { return f(ctx, off, dst) }
+func (f errRRFunc) ReadRange(ctx context.Context, off int64, dst []byte) error {
+	return f(ctx, off, dst)
+}
 
 func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	s := parseSchema(t, `

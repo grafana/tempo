@@ -50,9 +50,10 @@ type SemiValue struct {
 	arr  any
 }
 
-func SemiStr(v []byte) SemiValue             { return SemiValue{Type: cg.VTStr, str: v} }
-func SemiInt(v int64) SemiValue              { return SemiValue{Type: cg.VTInt, num: uint64(v)} }
-func SemiDouble(v float64) SemiValue         { return SemiValue{Type: cg.VTDouble, num: math.Float64bits(v)} }
+func SemiStr(v []byte) SemiValue     { return SemiValue{Type: cg.VTStr, str: v} }
+func SemiInt(v int64) SemiValue      { return SemiValue{Type: cg.VTInt, num: uint64(v)} }
+func SemiDouble(v float64) SemiValue { return SemiValue{Type: cg.VTDouble, num: math.Float64bits(v)} }
+
 func SemiBool(v bool) SemiValue {
 	var n uint64
 	if v {
@@ -60,11 +61,11 @@ func SemiBool(v bool) SemiValue {
 	}
 	return SemiValue{Type: cg.VTBool, num: n}
 }
-func SemiNone(vtype uint8) SemiValue         { return SemiValue{Type: vtype} }
-func SemiStrArray(v [][]byte) SemiValue      { return SemiValue{Type: cg.VTStrArr, arr: v} }
-func SemiIntArray(v []int64) SemiValue       { return SemiValue{Type: cg.VTIntArr, arr: v} }
-func SemiDoubleArray(v []float64) SemiValue  { return SemiValue{Type: cg.VTDoubleArr, arr: v} }
-func SemiBoolArray(v []bool) SemiValue       { return SemiValue{Type: cg.VTBoolArr, arr: v} }
+func SemiNone(vtype uint8) SemiValue        { return SemiValue{Type: vtype} }
+func SemiStrArray(v [][]byte) SemiValue     { return SemiValue{Type: cg.VTStrArr, arr: v} }
+func SemiIntArray(v []int64) SemiValue      { return SemiValue{Type: cg.VTIntArr, arr: v} }
+func SemiDoubleArray(v []float64) SemiValue { return SemiValue{Type: cg.VTDoubleArr, arr: v} }
+func SemiBoolArray(v []bool) SemiValue      { return SemiValue{Type: cg.VTBoolArr, arr: v} }
 
 // Writer is the contract for writing a generic CG file described by a cgfile.FileSchema.
 type Writer interface {

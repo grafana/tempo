@@ -71,8 +71,9 @@ type ColSpec struct {
 	Zone   bool // per-page min/max in the footer
 }
 
-func col(name string, p Phys) ColSpec  { return ColSpec{Name: name, Phys: p, Stored: true} }
-func opt(name string, p Phys) ColSpec  { return ColSpec{Name: name, Phys: p, Opt: true, Stored: true} }
+func col(name string, p Phys) ColSpec { return ColSpec{Name: name, Phys: p, Stored: true} }
+func opt(name string, p Phys) ColSpec { return ColSpec{Name: name, Phys: p, Opt: true, Stored: true} }
+
 func zone(name string, p Phys) ColSpec { return ColSpec{Name: name, Phys: p, Stored: true, Zone: true} }
 
 // SemiEntryCols is the fixed column schema of a row-major semi-structured entry stream.
