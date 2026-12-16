@@ -1,12 +1,15 @@
 package reader
 
-import "fmt"
+import (
+	"fmt"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
+)
 
 // Column is one column's state in a request: its pages (from the footer), the pages decoded
 // so far, and its merged dictionary.
 type Column struct {
 	T, C      int
-	Spec      ColSpec
+	Spec      cg.ColSpec
 	Group     *Group // nil when the column is in no group (not stored)
 	K         int    // position in the group
 	tableName string
@@ -57,7 +60,7 @@ func (c *Column) Page(i int) *Page { return &c.Group.Pages[i] }
 func (c *Column) Buf(i int) *Buf { return &c.Group.Pages[i].Bufs[c.K] }
 
 // Zone returns the zone of page i (ZoneNone for unzoned columns).
-func (c *Column) Zone(i int) Zone { return c.Buf(i).Zone }
+func (c *Column) Zone(i int) cg.Zone { return c.Buf(i).Zone }
 
 // AllNull reports whether every row of page i is null for this column.
 func (c *Column) AllNull(i int) bool { return c.Buf(i).Nulls == c.Group.Pages[i].Rows }
@@ -70,7 +73,7 @@ func (c *Column) Values(i int) *Values { return c.pages[i] }
 func (c *Column) Dict() *Dict { return &c.dict }
 
 // PagesForIntervals appends the pages meeting any of the (sorted) intervals to dst.
-func (c *Column) PagesForIntervals(ivs []Interval, dst []int) []int {
+func (c *Column) PagesForIntervals(ivs []cg.Interval, dst []int) []int {
 	if c.Group == nil {
 		return dst
 	}
@@ -92,8 +95,8 @@ func (c *Column) PagesForIntervals(ivs []Interval, dst []int) []int {
 }
 
 // PageIntervals returns the merged row intervals of the pages for which keep is true.
-func (c *Column) PageIntervals(keep func(i int) bool) []Interval {
-	var out []Interval
+func (c *Column) PageIntervals(keep func(i int) bool) []cg.Interval {
+	var out []cg.Interval
 	if c.Group == nil {
 		return out
 	}
@@ -105,7 +108,7 @@ func (c *Column) PageIntervals(keep func(i int) bool) []Interval {
 		if n := len(out); n > 0 && out[n-1].Hi == p.First {
 			out[n-1].Hi = p.First + p.Rows
 		} else {
-			out = append(out, Interval{p.First, p.First + p.Rows})
+			out = append(out, cg.Interval{p.First, p.First + p.Rows})
 		}
 	}
 	return out

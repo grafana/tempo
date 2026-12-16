@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"math"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 )
 
 // colBuf is one column of a group: the pending page's values (non-null values only, plus a

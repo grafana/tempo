@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"fmt"
 	"sort"
 	"sync"
@@ -36,14 +37,14 @@ type colLoc struct{ gi, k int32 }
 // so callers can read semi-structured entry/element columns with the same Group/Column/Load
 // API.
 type Footer struct {
-	Schema *FileSchema
+	Schema *cg.FileSchema
 	Groups [][]GroupDef
 	Keys   [][]string // one key dictionary per key-major group, sorted bytewise
 	Rows   []uint32
 	Semi   []SemiInfo
 
 	tableNames []string
-	cols       [][]ColSpec
+	cols       [][]cg.ColSpec
 	storedCols [][]int
 	gsec       [][][]byte
 	ksec       [][]byte
@@ -70,7 +71,7 @@ func (f *Footer) TableName(t int) string {
 }
 
 // Cols returns the column specs of table t.
-func (f *Footer) Cols(t int) []ColSpec {
+func (f *Footer) Cols(t int) []cg.ColSpec {
 	if t < 0 || t >= len(f.cols) {
 		return nil
 	}
@@ -95,8 +96,8 @@ func DecodeFooter(dec *zstd.Decoder, compressed []byte) (*Footer, error) {
 }
 
 func parseFooter(raw []byte) (*Footer, error) {
-	c := &cursor{B: raw}
-	s, err := decodeFileSchema(c, len(raw))
+	c := &cg.Cursor{B: raw}
+	s, err := cg.DecodeFileSchemaCursor(c, len(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +109,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 	numKM := 0
 	for ti := range s.Tables {
 		for gi := range s.Tables[ti].Groups {
-			if s.Tables[ti].Groups[gi].Enc == GroupSemiKeyMajor {
+			if s.Tables[ti].Groups[gi].Enc == cg.GroupSemiKeyMajor {
 				numKM++
 			}
 		}
@@ -122,7 +123,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 	for l := range f.Keys {
 		n := c.Uvarint()
 		if n > uint64(len(raw)) {
-			return nil, errShort
+			return nil, cg.ErrShort
 		}
 		keys := make([]string, n)
 		for i := range keys {
@@ -156,7 +157,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 	f.Groups = make([][]GroupDef, nt)
 	f.gsec = make([][][]byte, nt)
 	f.tableNames = make([]string, nt)
-	f.cols = make([][]ColSpec, nt)
+	f.cols = make([][]cg.ColSpec, nt)
 	f.storedCols = make([][]int, nt)
 	f.ksec = make([][]byte, 0, numKM)
 
@@ -185,9 +186,9 @@ func parseFooter(raw []byte) (*Footer, error) {
 	for t := 0; t < nt; t++ {
 		tb := &s.Tables[t]
 		f.tableNames[t] = tb.Name
-		specs := make([]ColSpec, len(tb.Cols))
+		specs := make([]cg.ColSpec, len(tb.Cols))
 		for ci, fc := range tb.Cols {
-			specs[ci] = ColSpec{
+			specs[ci] = cg.ColSpec{
 				Name:   fc.Name,
 				Phys:   fc.Phys,
 				Opt:    fc.Nullable,
@@ -197,15 +198,15 @@ func parseFooter(raw []byte) (*Footer, error) {
 		}
 		for gi, fg := range tb.Groups {
 			switch fg.Enc {
-			case GroupStructured:
+			case cg.GroupStructured:
 				cols := append([]int(nil), fg.Cols...)
 				for _, cid := range cols {
 					specs[cid].Stored = true
 				}
 				f.Groups[t] = append(f.Groups[t], GroupDef{Name: fg.Name, Cols: cols})
 				f.gsec[t] = append(f.gsec[t], sec[t][gi])
-			case GroupSemiRowMajor:
-				rc := &cursor{B: sec[t][gi]}
+			case cg.GroupSemiRowMajor:
+				rc := &cg.Cursor{B: sec[t][gi]}
 				ent, el := rc.Bytes(), rc.Bytes()
 				if rc.Err != nil || !rc.Done() {
 					return nil, fmt.Errorf("cgfile: %s.%s row-major section: entry and element streams expected", tb.Name, fg.Name)
@@ -222,11 +223,11 @@ func parseFooter(raw []byte) (*Footer, error) {
 
 				for _, x := range []struct {
 					name  string
-					specs []ColSpec
+					specs []cg.ColSpec
 					sec   []byte
 				}{
-					{tb.Name + "." + fg.Name + ".entries", SemiEntryCols, ent},
-					{tb.Name + "." + fg.Name + ".elems", SemiElemCols, el},
+					{tb.Name + "." + fg.Name + ".entries", cg.SemiEntryCols, ent},
+					{tb.Name + "." + fg.Name + ".elems", cg.SemiElemCols, el},
 				} {
 					cids := make([]int, len(x.specs))
 					for i := range cids {
@@ -239,7 +240,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 					f.cols = append(f.cols, x.specs)
 					f.storedCols = append(f.storedCols, cids)
 				}
-			case GroupSemiKeyMajor:
+			case cg.GroupSemiKeyMajor:
 				colIdx := -1
 				if len(fg.Cols) > 0 {
 					colIdx = fg.Cols[0]
@@ -307,7 +308,7 @@ func (f *Footer) zoneMins(t, c int) ([][2]uint32, error) {
 	for i := range g.Pages {
 		p := &g.Pages[i]
 		z := p.Bufs[k].Zone
-		if z.Kind != ZoneInt || z.Min < 0 || z.Min > 1<<32-1 {
+		if z.Kind != cg.ZoneInt || z.Min < 0 || z.Min > 1<<32-1 {
 			return nil, fmt.Errorf("cgfile: %s.%s: the page at row %d has no row zone", f.TableName(t), f.Cols(t)[c].Name, p.First)
 		}
 		out[i] = [2]uint32{p.First, uint32(z.Min)}
@@ -359,7 +360,7 @@ type pageSpan struct{ first, end, min, max uint32 }
 func (f *Footer) semiZones() error {
 	f.zonesOnce.Do(func() {
 		for idx, si := range f.Semi {
-			for i, x := range [2][2]int{{si.EntriesTable, AtOwner}, {si.ElemsTable, ElAttrRow}} {
+			for i, x := range [2][2]int{{si.EntriesTable, cg.AtOwner}, {si.ElemsTable, cg.ElAttrRow}} {
 				if x[0] < 0 {
 					continue
 				}
@@ -373,7 +374,7 @@ func (f *Footer) semiZones() error {
 				for j := range g.Pages {
 					p := &g.Pages[j]
 					z := p.Bufs[k].Zone
-					if z.Kind != ZoneInt {
+					if z.Kind != cg.ZoneInt {
 						f.zonesErr = fmt.Errorf("cgfile: %s page %d has no row zone", f.TableName(x[0]), j)
 						return
 					}
@@ -447,13 +448,13 @@ func (f *Footer) KeyID(l int, key string) (uint32, bool) {
 }
 
 // sectionStreams splits a section into its 12 column-wise streams.
-func sectionStreams(b []byte) ([numStreams]cursor, error) {
-	var s [numStreams]cursor
-	c := &cursor{B: b}
-	if n := c.Uvarint(); c.Err == nil && n != numStreams {
-		return s, fmt.Errorf("cgfile: section has %d streams, want %d", n, numStreams)
+func sectionStreams(b []byte) ([cg.NumStreams]cg.Cursor, error) {
+	var s [cg.NumStreams]cg.Cursor
+	c := &cg.Cursor{B: b}
+	if n := c.Uvarint(); c.Err == nil && n != cg.NumStreams {
+		return s, fmt.Errorf("cgfile: section has %d streams, want %d", n, cg.NumStreams)
 	}
-	var lens [numStreams]uint64
+	var lens [cg.NumStreams]uint64
 	for i := range lens {
 		lens[i] = c.Uvarint()
 	}
@@ -463,9 +464,9 @@ func sectionStreams(b []byte) ([numStreams]cursor, error) {
 	p := c.P
 	for i, l := range lens {
 		if l > uint64(len(b)-p) {
-			return s, errShort
+			return s, cg.ErrShort
 		}
-		s[i] = cursor{B: b[p : p+int(l)]}
+		s[i] = cg.Cursor{B: b[p : p+int(l)]}
 		p += int(l)
 	}
 	if p != len(b) {
@@ -490,7 +491,7 @@ const (
 	sRMisc
 )
 
-func streamsErr(s *[numStreams]cursor) error {
+func streamsErr(s *[cg.NumStreams]cg.Cursor) error {
 	for i := range s {
 		if s[i].Err != nil {
 			return s[i].Err

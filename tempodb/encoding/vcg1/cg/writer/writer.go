@@ -14,7 +14,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 )
 
 // Default writer limits.
@@ -89,15 +89,7 @@ type Options struct {
 	ZstdLevel     zstd.EncoderLevel
 }
 
-// Result is returned by Writer.Close.
-type Result struct {
-	Size      uint64
-	FooterLen uint32
-}
-
-type groupKey struct{ t, gi int }
-
-// Writer writes a generic CG file described by a cgfile.FileSchema.
+// Writer writes a generic CG file described by a cg.FileSchema.
 type Writer struct {
 	schema *cg.FileSchema
 	sink   *Sink
@@ -136,6 +128,10 @@ func width(p cg.Phys) int {
 		return 4
 	}
 }
+
+var _ cg.Writer = (*Writer)(nil)
+
+type groupKey struct{ t, gi int }
 
 func valueOr(v, d int) int {
 	if v > 0 {
@@ -321,43 +317,43 @@ func (w *Writer) maybeFlushKm() error {
 }
 
 // Close flushes all pending pages, chunks, key-major runs, and writes the footer and trailer.
-func (w *Writer) Close() (Result, error) {
+func (w *Writer) Close() (cg.WriteResult, error) {
 	defer w.c.zw.Close()
 
 	for _, tw := range w.tables {
 		if err := tw.finish(w); err != nil {
-			return Result{}, err
+			return cg.WriteResult{}, err
 		}
 	}
 	for _, et := range w.semiEntries {
 		if err := et.finish(w); err != nil {
-			return Result{}, err
+			return cg.WriteResult{}, err
 		}
 	}
 	for _, el := range w.semiElems {
 		if err := el.finish(w); err != nil {
-			return Result{}, err
+			return cg.WriteResult{}, err
 		}
 	}
 	for i, k := range w.km {
 		if err := k.flush(w, w.rows[w.kmOwnerTable[i]]); err != nil {
-			return Result{}, err
+			return cg.WriteResult{}, err
 		}
 	}
 
 	raw, err := w.footer()
 	if err != nil {
-		return Result{}, err
+		return cg.WriteResult{}, err
 	}
 	comp := w.c.zw.EncodeAll(raw, nil)
 	if _, err := w.sink.Write(comp); err != nil {
-		return Result{}, err
+		return cg.WriteResult{}, err
 	}
 	if _, err := w.sink.Write(trailer(len(comp))); err != nil {
-		return Result{}, err
+		return cg.WriteResult{}, err
 	}
 	if err := w.sink.Flush(); err != nil {
-		return Result{}, err
+		return cg.WriteResult{}, err
 	}
-	return Result{Size: w.sink.Pos, FooterLen: uint32(len(comp))}, nil
+	return cg.WriteResult{Size: w.sink.Pos, FooterLen: uint32(len(comp))}, nil
 }

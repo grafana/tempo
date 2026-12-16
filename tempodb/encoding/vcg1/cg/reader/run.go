@@ -1,21 +1,18 @@
 package reader
 
 import (
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"fmt"
 )
 
 // RunRef names one run of a key-major flush.
-type RunRef struct {
-	Level, Flush, Run int
-}
-
 // RunData is one decoded key-major run. Owners and Links[0] are file rows; for resource and
 // scope levels Links[1] is a span count.
 type RunData struct {
-	Ref    RunRef
+	Ref    cg.RunRef
 	Meta   Run
 	Owners []uint32 // owner file row per entry, non-decreasing
-	Vals   *Values  // nil when the run has no value buffer (VCol == VColNone)
+	Vals   *Values  // nil when the run has no value buffer (VCol == cg.VColNone)
 	Dict   *Dict    // the run's string dictionary (Vals.Dict codes index it)
 	Links  [][]uint32
 }
@@ -30,12 +27,12 @@ type RunBody struct {
 
 // ParseRunHeader parses the header at the start of a run's bytes b (run at file offset off).
 func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
-	c := &cursor{B: b}
+	c := &cg.Cursor{B: b}
 	hl := c.Uvarint()
 	if c.Err != nil || hl > uint64(len(b)-c.P) {
 		return nil, fmt.Errorf("cgfile: run header truncated")
 	}
-	h := &cursor{B: b[c.P : c.P+int(hl)]}
+	h := &cg.Cursor{B: b[c.P : c.P+int(hl)]}
 	o := off + int64(c.P) + int64(hl)
 	rb := &RunBody{}
 	runBuf(h, &rb.Owner, &o)
@@ -66,7 +63,7 @@ func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
 	return rb, nil
 }
 
-func runBuf(h *cursor, b *Buf, o *int64) {
+func runBuf(h *cg.Cursor, b *Buf, o *int64) {
 	b.Flags = h.U8()
 	b.Len = h.U32()
 	b.Off = *o
@@ -78,12 +75,12 @@ func runBuf(h *cursor, b *Buf, o *int64) {
 }
 
 // KeyRuns returns the runs of key id at level l in flushes overlapping owner rows [o0, o1).
-func (q *Request) KeyRuns(l int, key uint32, o0, o1 uint32) ([]RunRef, error) {
+func (q *Request) KeyRuns(l int, key uint32, o0, o1 uint32) ([]cg.RunRef, error) {
 	km, err := q.Km(l)
 	if err != nil {
 		return nil, err
 	}
-	var out []RunRef
+	var out []cg.RunRef
 	for fi := range km {
 		k := &km[fi]
 		if k.Owner0 >= o1 || k.Owner0+k.Owners <= o0 {
@@ -91,29 +88,29 @@ func (q *Request) KeyRuns(l int, key uint32, o0, o1 uint32) ([]RunRef, error) {
 		}
 		a, b := k.KeyRuns(key)
 		for i := a; i < b; i++ {
-			out = append(out, RunRef{Level: l, Flush: fi, Run: i})
+			out = append(out, cg.RunRef{Level: l, Flush: fi, Run: i})
 		}
 	}
 	return out, nil
 }
 
 // Run returns a run loaded by Load (nil if not loaded).
-func (q *Request) Run(ref RunRef) *RunData { return q.runs[ref] }
+func (q *Request) Run(ref cg.RunRef) *RunData { return q.runs[ref] }
 
-func (q *Request) runMeta(ref RunRef) (*Run, Unit, error) {
+func (q *Request) runMeta(ref cg.RunRef) (*Run, cg.Unit, error) {
 	km, err := q.Km(ref.Level)
 	if err != nil {
-		return nil, Unit{}, err
+		return nil, cg.Unit{}, err
 	}
 	if ref.Flush < 0 || ref.Flush >= len(km) || ref.Run < 0 || ref.Run >= len(km[ref.Flush].Runs) {
-		return nil, Unit{}, fmt.Errorf("cgfile: no run %+v", ref)
+		return nil, cg.Unit{}, fmt.Errorf("cgfile: no run %+v", ref)
 	}
 	k := &km[ref.Flush]
 	r := &k.Runs[ref.Run]
 	return r, k.KeyUnit(r.Key), nil
 }
 
-func (q *Request) decodeRun(ref RunRef) (*RunData, error) {
+func (q *Request) decodeRun(ref cg.RunRef) (*RunData, error) {
 	r, reg, err := q.runMeta(ref)
 	if err != nil {
 		return nil, err
@@ -143,10 +140,10 @@ func (q *Request) decodeRun(ref RunRef) (*RunData, error) {
 		}
 	}
 	if rb.Val != nil {
-		if r.VCol >= uint8(len(VColPhys)) {
+		if r.VCol >= uint8(len(cg.VColPhys)) {
 			return nil, fmt.Errorf("cgfile: run %+v has values but vcol %d", ref, r.VCol)
 		}
-		if out.Vals, err = q.dec.decodeBuf(sub(rb.Val), rb.Val, rows, VColPhys[r.VCol], out.Dict.Len(), nil); err != nil {
+		if out.Vals, err = q.dec.decodeBuf(sub(rb.Val), rb.Val, rows, cg.VColPhys[r.VCol], out.Dict.Len(), nil); err != nil {
 			return nil, fmt.Errorf("cgfile: run %+v values: %w", ref, err)
 		}
 	}
@@ -161,7 +158,7 @@ func (q *Request) decodeRun(ref RunRef) (*RunData, error) {
 
 // u32s decodes a required INT32 buffer as uint32s.
 func (d *decoder) u32s(data []byte, b *Buf, rows int) ([]uint32, error) {
-	v, err := d.decodeBuf(data, b, rows, PhysInt32, 0, nil)
+	v, err := d.decodeBuf(data, b, rows, cg.PhysInt32, 0, nil)
 	if err != nil {
 		return nil, err
 	}

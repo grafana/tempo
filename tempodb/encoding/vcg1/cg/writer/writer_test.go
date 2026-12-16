@@ -1,4 +1,4 @@
-package cg_test
+package writer_test
 
 import (
 	"bytes"
@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/reader"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/writer"
 )
 
 type bytesRangeReader []byte
@@ -41,7 +43,7 @@ func TestRoundTrip(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	fw, err := cg.NewWriter(&buf, schema, cg.WriterOptions{})
+	fw, err := writer.New(&buf, schema, writer.Options{})
 	require.NoError(t, err)
 
 	const n = 50
@@ -68,7 +70,7 @@ func TestRoundTrip(t *testing.T) {
 	require.NotZero(t, res.FooterLen)
 
 	ctx := context.Background()
-	rd, err := cg.Open(ctx, bytesRangeReader(buf.Bytes()), int64(buf.Len()))
+	rd, err := reader.Open(ctx, bytesRangeReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
 	defer rd.Close()
 

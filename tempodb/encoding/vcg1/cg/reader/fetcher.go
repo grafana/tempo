@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"context"
 	"fmt"
 	"sort"
@@ -8,52 +9,18 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// RangeReader reads len(buf) bytes of the block object at off.
-type RangeReader interface {
-	ReadRange(ctx context.Context, off int64, buf []byte) error
-}
-
 // DefaultWindow is Tempo's read buffer size: parquet-go reads a column chunk through a 1 MiB
 // buffered reader, so backend requests are (at most) 1 MiB windows of the chunk.
 const DefaultWindow = 1 << 20
-
-// Unit is the bytes a range is read and cached through: its group chunk, or the runs of one
-// key in a key-major flush. Windows start at the unit start and step by the window size, so the
-// same bytes are always read by the same backend request, whatever the query (stable cache
-// keys); a unit no larger than the window is one request.
-type Unit struct {
-	Off, End int64
-}
-
-// Range is a byte range a caller needs, tagged with the unit it lies in.
-type Range struct {
-	Off  int64
-	Len  int64
-	Unit Unit
-}
-
-// Stats counts the backend requests of one request.
-type Stats struct {
-	Requests int64
-	Bytes    int64
-	Waves    int64
-}
-
-// Add accumulates o into s.
-func (s *Stats) Add(o Stats) {
-	s.Requests += o.Requests
-	s.Bytes += o.Bytes
-	s.Waves += o.Waves
-}
 
 // Fetcher is a per-request read cache. A range is read through the windows of its unit's grid
 // that hold its bytes; each window is fetched once and kept for the rest of the request. Not
 // safe for concurrent use.
 type Fetcher struct {
-	r       RangeReader
+	r       cg.RangeReader
 	window  int64
 	windows []held // sorted by offset, disjoint
-	Stats   Stats
+	Stats   cg.Stats
 
 	todo []window
 }
@@ -68,7 +35,7 @@ type held struct {
 func (h held) end() int64 { return h.off + int64(len(h.b)) }
 
 // NewFetcher returns a fetcher reading windows of the given size (DefaultWindow if <= 0).
-func NewFetcher(r RangeReader, windowSize int64) *Fetcher {
+func NewFetcher(r cg.RangeReader, windowSize int64) *Fetcher {
 	if windowSize <= 0 {
 		windowSize = DefaultWindow
 	}
@@ -78,7 +45,7 @@ func NewFetcher(r RangeReader, windowSize int64) *Fetcher {
 // fetchConcurrency bounds the backend requests of one wave in flight.
 const fetchConcurrency = 8
 
-func checkRange(r Range) error {
+func checkRange(r cg.Range) error {
 	if r.Off < r.Unit.Off || r.Off+r.Len > r.Unit.End {
 		return fmt.Errorf("cgfile: range [%d,+%d) outside its unit [%d,%d)", r.Off, r.Len, r.Unit.Off, r.Unit.End)
 	}
@@ -92,8 +59,8 @@ func (f *Fetcher) at(off int64) int {
 
 // Fetch reads, as one wave, the windows covering the ranges that the request does not hold
 // yet, up to fetchConcurrency at a time.
-func (f *Fetcher) Fetch(ctx context.Context, ranges []Range) error {
-	rs := make([]Range, 0, len(ranges))
+func (f *Fetcher) Fetch(ctx context.Context, ranges []cg.Range) error {
+	rs := make([]cg.Range, 0, len(ranges))
 	for _, r := range ranges {
 		if r.Len <= 0 {
 			continue
@@ -165,7 +132,7 @@ func (f *Fetcher) ReadExact(ctx context.Context, off int64, n int) ([]byte, erro
 
 // Bytes returns the bytes of a range already fetched. The result aliases the held window
 // unless the range crosses a window boundary (then it is a copy). Callers must not modify it.
-func (f *Fetcher) Bytes(r Range) ([]byte, error) {
+func (f *Fetcher) Bytes(r cg.Range) ([]byte, error) {
 	if r.Len <= 0 {
 		return nil, nil
 	}

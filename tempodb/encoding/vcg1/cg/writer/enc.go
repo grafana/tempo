@@ -8,7 +8,7 @@ import (
 	"github.com/parquet-go/parquet-go/encoding/delta"
 	"github.com/parquet-go/parquet-go/encoding/rle"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 )
 
 func putUvarint(b []byte, v uint64) []byte { return binary.AppendUvarint(b, v) }

@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"context"
 	"fmt"
 	"sort"
@@ -18,15 +19,15 @@ type Request struct {
 	km     [][]KmFlush
 	kmDone []bool
 	cols   map[colKey]*Column
-	runs   map[RunRef]*RunData
+	runs   map[cg.RunRef]*RunData
 
-	ranges []Range
+	ranges []cg.Range
 }
 
 type colKey struct{ t, c int }
 
 // Stats returns the backend requests issued so far.
-func (q *Request) Stats() Stats { return q.fetch.Stats }
+func (q *Request) Stats() cg.Stats { return q.fetch.Stats }
 
 // CountRead adds a read of n bytes made outside the request (the footer, read through a
 // cache) to its stats.
@@ -91,7 +92,7 @@ type PageSel struct {
 
 // Load reads, in ONE wave, the selected pages (with the dictionaries of their chunks) and
 // runs that the request does not hold yet, then decodes them.
-func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) error {
+func (q *Request) Load(ctx context.Context, pages []PageSel, runs []cg.RunRef) error {
 	type dictNeed struct {
 		col   *Column
 		chunk int
@@ -115,10 +116,10 @@ func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) erro
 			if d := ch.Dicts[c.K]; d.Present() && !c.chunks[p.Chunk].loaded && !c.chunks[p.Chunk].wanted {
 				c.chunks[p.Chunk].wanted = true
 				dicts = append(dicts, dictNeed{c, int(p.Chunk)})
-				q.ranges = append(q.ranges, Range{Off: d.Off, Len: int64(d.Len), Unit: ch.Unit()})
+				q.ranges = append(q.ranges, cg.Range{Off: d.Off, Len: int64(d.Len), Unit: ch.Unit()})
 			}
 			b := &p.Bufs[c.K]
-			q.ranges = append(q.ranges, Range{Off: b.Off, Len: int64(b.Len), Unit: ch.Unit()})
+			q.ranges = append(q.ranges, cg.Range{Off: b.Off, Len: int64(b.Len), Unit: ch.Unit()})
 		}
 	}
 	for _, ref := range runs {
@@ -129,7 +130,7 @@ func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) erro
 		if err != nil {
 			return err
 		}
-		q.ranges = append(q.ranges, Range{Off: run.Off, Len: int64(run.Len), Unit: reg})
+		q.ranges = append(q.ranges, cg.Range{Off: run.Off, Len: int64(run.Len), Unit: reg})
 	}
 	if err := q.fetch.Fetch(ctx, q.ranges); err != nil {
 		return err
@@ -166,19 +167,8 @@ func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) erro
 	return nil
 }
 
-// RowSel selects rows of a table: the given columns (nil = every stored column) over the
-// file-row intervals.
-type RowSel struct {
-	T    int
-	Cols []int
-	Ivs  []Interval
-}
-
-// Interval is a half-open file-row interval.
-type Interval struct{ Lo, Hi uint32 }
-
 // LoadRows loads, in one wave, the pages covering the selected rows.
-func (q *Request) LoadRows(ctx context.Context, sels []RowSel) error {
+func (q *Request) LoadRows(ctx context.Context, sels []cg.RowSel) error {
 	var ps []PageSel
 	for _, s := range sels {
 		cols := s.Cols
@@ -198,8 +188,8 @@ func (q *Request) LoadRows(ctx context.Context, sels []RowSel) error {
 	return q.Load(ctx, ps, nil)
 }
 
-func (q *Request) bytes(off int64, n uint32, reg Unit) ([]byte, error) {
-	return q.fetch.Bytes(Range{Off: off, Len: int64(n), Unit: reg})
+func (q *Request) bytes(off int64, n uint32, reg cg.Unit) ([]byte, error) {
+	return q.fetch.Bytes(cg.Range{Off: off, Len: int64(n), Unit: reg})
 }
 
 func (q *Request) loadDict(c *Column, chunk int) error {
@@ -214,7 +204,7 @@ func (q *Request) loadDict(c *Column, chunk int) error {
 		return err
 	}
 	cd := &c.chunks[chunk]
-	if c.Spec.Phys != PhysBytes {
+	if c.Spec.Phys != cg.PhysBytes {
 		cd.ints = plainInt32s(page)
 		if uint32(len(cd.ints)) != d.Entries {
 			return fmt.Errorf("cgfile: %s.%s int dictionary has %d entries, footer says %d", q.F.TableName(c.T), c.Spec.Name, len(cd.ints), d.Entries)
@@ -249,7 +239,7 @@ func (q *Request) decodePage(c *Column, pi int) error {
 	}
 	if v.Dict && cd.remap != nil {
 		for i, x := range v.Codes {
-			if x != NullCode {
+			if x != cg.NullCode {
 				v.Codes[i] = cd.remap[x]
 			}
 		}
@@ -281,16 +271,16 @@ func (q *Request) DropPagesBefore(t int, r uint32) {
 }
 
 // DropRun forgets a decoded run.
-func (q *Request) DropRun(ref RunRef) { delete(q.runs, ref) }
+func (q *Request) DropRun(ref cg.RunRef) { delete(q.runs, ref) }
 
 // SortedBounds returns the rows of table t whose column c, a sorted zoned int column without
 // nulls (owner rows, entry rows), holds a value in want: contiguous, since the column is
 // sorted. It reads, in one wave, at most the two pages where the bounds fall; their zones settle
 // the other pages.
-func (q *Request) SortedBounds(ctx context.Context, t, c int, want Interval) (Interval, error) {
+func (q *Request) SortedBounds(ctx context.Context, t, c int, want cg.Interval) (cg.Interval, error) {
 	col, err := q.Column(t, c)
 	if err != nil || col.Group == nil {
-		return Interval{}, err
+		return cg.Interval{}, err
 	}
 	ps := col.Group.Pages
 	k := col.K
@@ -301,7 +291,7 @@ func (q *Request) SortedBounds(ctx context.Context, t, c int, want Interval) (In
 		if i < len(ps) {
 			r = ps[i].First
 		}
-		return Interval{r, r}, nil
+		return cg.Interval{r, r}, nil
 	}
 	var need []int
 	if ps[i].Bufs[k].Zone.Min < int64(want.Lo) {
@@ -311,7 +301,7 @@ func (q *Request) SortedBounds(ctx context.Context, t, c int, want Interval) (In
 		need = append(need, j-1)
 	}
 	if err := q.Load(ctx, []PageSel{{T: t, C: c, Pages: need}}, nil); err != nil {
-		return Interval{}, err
+		return cg.Interval{}, err
 	}
 	// first row of page pi whose value is >= v
 	bound := func(pi int, v uint32) uint32 {
@@ -319,7 +309,7 @@ func (q *Request) SortedBounds(ctx context.Context, t, c int, want Interval) (In
 		n := sort.Search(vals.N, func(x int) bool { return vals.Ints[x] >= int64(v) })
 		return ps[pi].First + uint32(n)
 	}
-	out := Interval{ps[i].First, ps[j-1].First + ps[j-1].Rows}
+	out := cg.Interval{ps[i].First, ps[j-1].First + ps[j-1].Rows}
 	if ps[i].Bufs[k].Zone.Min < int64(want.Lo) {
 		out.Lo = bound(i, want.Lo)
 	}

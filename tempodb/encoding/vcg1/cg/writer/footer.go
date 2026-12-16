@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"sort"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 )
 
 // Section stream ids (cgfile footer layout).

@@ -1,125 +1,159 @@
 package cg
 
 import (
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
 )
-
-// File format constants.
-const (
-	Magic         = format.Magic
-	TrailerLen    = format.TrailerLen
-	FileVersion   = format.FileVersion
-	FooterVariant = format.FooterVariant
-	NullCode      = format.NullCode
-)
-
-// Physical scalar types.
-type Phys = format.Phys
 
 const (
-	PhysInt32  = format.PhysInt32
-	PhysInt64  = format.PhysInt64
-	PhysDouble = format.PhysDouble
-	PhysBool   = format.PhysBool
-	PhysBytes  = format.PhysBytes
+	// Magic starts the file and ends the trailer.
+	Magic = "TCG1"
+	// TrailerLen is the size of the trailer at the end of the file.
+	TrailerLen = 10
+
+	FileVersion   = 4
+	FooterVariant = 1
+	NumStreams    = 12
+
+	// NullCode is the dictionary code of a null row.
+	NullCode = math.MaxUint32
 )
 
-// Schema column encodings.
+// Trailer is the last TrailerLen bytes of the file.
+type Trailer struct {
+	FooterLen uint32 // compressed footer bytes, right before the trailer
+	Variant   uint8
+	Version   uint8
+}
+
+// ParseTrailer validates and decodes the trailer.
+func ParseTrailer(b []byte) (Trailer, error) {
+	if len(b) != TrailerLen {
+		return Trailer{}, fmt.Errorf("cg: trailer is %d bytes, want %d", len(b), TrailerLen)
+	}
+	if string(b[6:10]) != Magic {
+		return Trailer{}, errors.New("cg: bad trailer magic")
+	}
+	t := Trailer{FooterLen: binary.LittleEndian.Uint32(b[0:4]), Variant: b[4], Version: b[5]}
+	if t.Version != FileVersion {
+		return t, fmt.Errorf("cg: unsupported version %d (want %d)", t.Version, FileVersion)
+	}
+	if t.Variant != FooterVariant {
+		return t, fmt.Errorf("cg: unsupported footer variant %d", t.Variant)
+	}
+	return t, nil
+}
+
+// Phys is the physical type of a scalar column.
+type Phys uint8
+
 const (
-	ColEncDictStr     = format.ColEncDictStr
-	ColEncRawBytes    = format.ColEncRawBytes
-	ColEncDeltaInt    = format.ColEncDeltaInt
-	ColEncPlainInt    = format.ColEncPlainInt
-	ColEncPlainDouble = format.ColEncPlainDouble
-	ColEncPlainBool   = format.ColEncPlainBool
-	ColEncDictInt     = format.ColEncDictInt
+	PhysInt32 Phys = iota
+	PhysInt64
+	PhysDouble
+	PhysBool
+	PhysBytes
 )
 
-// Schema group encodings.
+// Buffer value encodings (buffer flags bits 0-2).
 const (
-	GroupStructured   = format.GroupStructured
-	GroupSemiRowMajor = format.GroupSemiRowMajor
-	GroupSemiKeyMajor = format.GroupSemiKeyMajor
+	EncPlain       = 0
+	EncRLEDict     = 1
+	EncDeltaBinary = 2
+	EncDeltaLength = 3
 )
 
-// Buffer value encodings.
-const (
-	EncPlain       = format.EncPlain
-	EncRLEDict     = format.EncRLEDict
-	EncDeltaBinary = format.EncDeltaBinary
-	EncDeltaLength = format.EncDeltaLength
-)
-
-// Zone map kinds.
-type ZoneKind = format.ZoneKind
+// ZoneKind is the kind of per-page min/max zone map in a buffer descriptor.
+type ZoneKind uint8
 
 const (
-	ZoneNone  = format.ZoneNone
-	ZoneInt   = format.ZoneInt
-	ZoneBytes = format.ZoneBytes
+	ZoneNone ZoneKind = iota
+	ZoneInt
+	ZoneBytes
 )
 
-// Semi-structured value types and column indices.
+// Zone is a buffer's min/max zone map as stored in the footer.
+type Zone struct {
+	Kind       ZoneKind
+	Min, Max   int64
+	BMin, BMax []byte
+}
+
+// Row-major semi-structured entry columns.
 const (
-	AtOwner       = format.AtOwner
-	AtKey         = format.AtKey
-	AtVType       = format.AtVType
-	AtStr         = format.AtStr
-	AtStrRaw      = format.AtStrRaw
-	AtInt         = format.AtInt
-	AtDbl         = format.AtDbl
-	AtBool        = format.AtBool
-	AtUnsupported = format.AtUnsupported
-
-	ElAttrRow = format.ElAttrRow
-	ElStr     = format.ElStr
-	ElStrRaw  = format.ElStrRaw
-	ElInt     = format.ElInt
-	ElDbl     = format.ElDbl
-	ElBool    = format.ElBool
-
-	VTStr         = format.VTStr
-	VTInt         = format.VTInt
-	VTDouble      = format.VTDouble
-	VTBool        = format.VTBool
-	VTStrArr      = format.VTStrArr
-	VTIntArr      = format.VTIntArr
-	VTDoubleArr   = format.VTDoubleArr
-	VTBoolArr     = format.VTBoolArr
-	VTEmptyArr    = format.VTEmptyArr
-	VTUnsupported = format.VTUnsupported
-	VTEmpty       = format.VTEmpty
-
-	VColStr    = format.VColStr
-	VColStrRaw = format.VColStrRaw
-	VColInt    = format.VColInt
-	VColDbl    = format.VColDbl
-	VColBool   = format.VColBool
-	VColNone   = format.VColNone
+	AtOwner = iota
+	AtKey
+	AtVType
+	AtStr
+	AtStrRaw
+	AtInt
+	AtDbl
+	AtBool
+	AtUnsupported
 )
 
-// Schema and metadata types.
-type (
-	Trailer    = format.Trailer
-	Zone       = format.Zone
-	ColSpec    = format.ColSpec
-	FileSchema = format.FileSchema
-	FileTable  = format.FileTable
-	FileCol    = format.FileCol
-	FileGroup  = format.FileGroup
+// Row-major semi-structured array-element columns.
+const (
+	ElAttrRow = iota
+	ElStr
+	ElStrRaw
+	ElInt
+	ElDbl
+	ElBool
 )
 
-var (
-	// SemiEntryCols is the fixed column schema of a row-major semi-structured entry stream.
-	SemiEntryCols = format.SemiEntryCols
-	// SemiElemCols is the fixed column schema of a row-major semi-structured array-element stream.
-	SemiElemCols = format.SemiElemCols
-	// VColPhys is the physical type of each key-major run value column.
-	VColPhys = format.VColPhys
+// Value type ids (row-major vtype and key-major run vtype).
+const (
+	VTStr = iota
+	VTInt
+	VTDouble
+	VTBool
+	VTStrArr
+	VTIntArr
+	VTDoubleArr
+	VTBoolArr
+	VTEmptyArr
+	VTUnsupported
+	VTEmpty
 )
 
-// ParseTrailer validates and decodes the 10-byte CG file trailer.
-func ParseTrailer(b []byte) (Trailer, error) { return format.ParseTrailer(b) }
+// Run value columns (vcol), relative to the key-major value columns.
+const (
+	VColStr    = 0
+	VColStrRaw = 1
+	VColInt    = 2
+	VColDbl    = 3
+	VColBool   = 4
+	VColNone   = 0xff
+)
 
-// DecodeFileSchema decodes a FileSchema from raw bytes.
-func DecodeFileSchema(raw []byte) (*FileSchema, error) { return format.DecodeFileSchema(raw) }
+// VColPhys is the physical type of each run value column.
+var VColPhys = [5]Phys{PhysBytes, PhysBytes, PhysInt64, PhysDouble, PhysBool}
+
+// ColSpec describes one column of a table.
+type ColSpec struct {
+	Name   string
+	Phys   Phys
+	Opt    bool // nullable: buffers may carry def levels
+	Stored bool // false: carry-only or virtual columns
+	Zone   bool // per-page min/max in the footer
+}
+
+func col(name string, p Phys) ColSpec  { return ColSpec{Name: name, Phys: p, Stored: true} }
+func opt(name string, p Phys) ColSpec  { return ColSpec{Name: name, Phys: p, Opt: true, Stored: true} }
+func zone(name string, p Phys) ColSpec { return ColSpec{Name: name, Phys: p, Stored: true, Zone: true} }
+
+// SemiEntryCols is the fixed column schema of a row-major semi-structured entry stream.
+var SemiEntryCols = []ColSpec{
+	zone("owner_row", PhysInt32), col("key", PhysBytes), col("vtype", PhysInt32),
+	opt("str", PhysBytes), opt("str_raw", PhysBytes), opt("int", PhysInt64), opt("dbl", PhysDouble),
+	opt("bool", PhysBool), opt("unsupported", PhysBytes),
+}
+
+// SemiElemCols is the fixed column schema of a row-major semi-structured array-element stream.
+var SemiElemCols = []ColSpec{
+	zone("attr_row", PhysInt32), opt("str", PhysBytes), opt("str_raw", PhysBytes), opt("int", PhysInt64),
+	opt("dbl", PhysDouble), opt("bool", PhysBool),
+}

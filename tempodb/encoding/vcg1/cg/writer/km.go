@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 )
 
 // kmBucket holds the buffered scan-copy entries of one (key, value type), in insertion order

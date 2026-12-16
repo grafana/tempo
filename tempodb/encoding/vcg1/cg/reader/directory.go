@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"fmt"
 	"sort"
 )
@@ -20,7 +21,7 @@ type Buf struct {
 	DefLen uint32
 	Nulls  uint32
 	Flags  uint8
-	Zone   Zone
+	Zone   cg.Zone
 }
 
 func (b *Buf) Encoding() uint8 { return b.Flags & flagEncMask }
@@ -56,7 +57,7 @@ type Chunk struct {
 
 // Unit is the unit the chunk is read through: the chunk itself, so reads align with its start
 // and end.
-func (c *Chunk) Unit() Unit { return Unit{Off: c.Off, End: c.Off + c.Len} }
+func (c *Chunk) Unit() cg.Unit { return cg.Unit{Off: c.Off, End: c.Off + c.Len} }
 
 // Group is a decoded group section: every chunk of a group of a table.
 type Group struct {
@@ -95,7 +96,7 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	}
 	nflush := S[sHead].Uvarint()
 	if nflush > uint64(len(sec)) {
-		return nil, errShort
+		return nil, cg.ErrShort
 	}
 	// Page and buffer counts are bounded by their stream sizes: one flag byte per buffer.
 	nbufs := len(S[sBFlag].B)
@@ -124,7 +125,7 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 		for p := uint64(0); p < npages; p++ {
 			rows := S[sPRows].U32()
 			if len(bufs) < ncol {
-				return nil, errShort
+				return nil, cg.ErrShort
 			}
 			pb := bufs[:ncol:ncol]
 			bufs = bufs[ncol:]
@@ -148,7 +149,7 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	return g, nil
 }
 
-func readBuf(S *[numStreams]cursor, b *Buf, off *int64) {
+func readBuf(S *[cg.NumStreams]cg.Cursor, b *Buf, off *int64) {
 	b.Flags = S[sBFlag].U8()
 	b.Len = S[sBLen].U32()
 	b.Off = *off
@@ -157,19 +158,19 @@ func readBuf(S *[numStreams]cursor, b *Buf, off *int64) {
 		b.DefLen = S[sBNull].U32()
 		b.Nulls = S[sBNull].U32()
 	}
-	switch ZoneKind((b.Flags >> zoneShift) & 3) {
-	case ZoneNone:
-	case ZoneInt:
+	switch cg.ZoneKind((b.Flags >> zoneShift) & 3) {
+	case cg.ZoneNone:
+	case cg.ZoneInt:
 		mn := S[sZone].Svarint()
-		b.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
-	case ZoneBytes:
-		b.Zone = Zone{Kind: ZoneBytes, BMin: S[sZone].Bytes(), BMax: S[sZone].Bytes()}
+		b.Zone = cg.Zone{Kind: cg.ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
+	case cg.ZoneBytes:
+		b.Zone = cg.Zone{Kind: cg.ZoneBytes, BMin: S[sZone].Bytes(), BMax: S[sZone].Bytes()}
 	default:
 		S[sZone].Fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
 	}
 }
 
-func streamsFirstErr(s *[numStreams]cursor) error {
+func streamsFirstErr(s *[cg.NumStreams]cg.Cursor) error {
 	for i := range s {
 		if s[i].Err != nil {
 			return s[i].Err
@@ -187,7 +188,7 @@ type Run struct {
 	Rows  uint32
 	Off   int64
 	Len   uint32
-	Zone  Zone // ZoneInt for int runs, else ZoneNone
+	Zone  cg.Zone // cg.ZoneInt for int runs, else cg.ZoneNone
 }
 
 // KmFlush is one key-major flush: the entries of owner rows [Owner0, Owner0+Owners).
@@ -208,12 +209,12 @@ func (k *KmFlush) KeyRuns(key uint32) (int, int) {
 }
 
 // KeyUnit is the unit every run of key id in the flush is read through (they are adjacent).
-func (k *KmFlush) KeyUnit(key uint32) Unit {
+func (k *KmFlush) KeyUnit(key uint32) cg.Unit {
 	a, b := k.KeyRuns(key)
 	if a == b {
-		return Unit{}
+		return cg.Unit{}
 	}
-	return Unit{Off: k.Runs[a].Off, End: k.Runs[b-1].Off + int64(k.Runs[b-1].Len)}
+	return cg.Unit{Off: k.Runs[a].Off, End: k.Runs[b-1].Off + int64(k.Runs[b-1].Len)}
 }
 
 // DecodeKm parses the key-major section of level l (nil if the level has none).
@@ -235,7 +236,7 @@ func parseKm(sec []byte) ([]KmFlush, error) {
 	}
 	nflush := S[sHead].Uvarint()
 	if nflush > uint64(len(sec)) {
-		return nil, errShort
+		return nil, cg.ErrShort
 	}
 	out := make([]KmFlush, nflush)
 	runs := make([]Run, 0, len(S[sRMisc].B)) // one misc byte per run
@@ -255,7 +256,7 @@ func parseKm(sec []byte) ([]KmFlush, error) {
 			run.Len = S[sBLen].U32()
 			if S[sRMisc].U8() != 0 {
 				mn := S[sZone].Svarint()
-				run.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
+				run.Zone = cg.Zone{Kind: cg.ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
 			}
 			if err := streamsFirstErr(&S); err != nil {
 				return nil, err
