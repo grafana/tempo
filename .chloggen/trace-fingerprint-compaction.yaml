@@ -1,7 +1,7 @@
 # Changelog entry. Generate a copy with `make chlog-new`, then fill in the fields.
 
 # One of: breaking | change | feature | enhancement | bug_fix | security
-change_type: bug_fix
+change_type: feature
 
 # Component or area of the change. Must be one of the components in .chloggen/config.yaml,
 # e.g. distributor, querier, query-frontend, storage, operations.
@@ -15,9 +15,7 @@ note: Recompute v1 trace fingerprints when compaction merges trace fragments, an
 issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
-subtext: |
-  `tempo-cli parquet rewrite --fingerprint=v1` no longer sets the `nocompact` flag on the output block.
-  Before importing these blocks, make sure all compactors recompute fingerprints when merging trace fragments.
+subtext:
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: javiermolinar
