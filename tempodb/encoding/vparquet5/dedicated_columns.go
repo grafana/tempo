@@ -112,53 +112,58 @@ type dedicatedColumn struct {
 	IsBlob bool
 }
 
+func (attrs *DedicatedAttributes) stringValues(index int) []string {
+	switch index {
+	case 0:
+		return attrs.String01
+	case 1:
+		return attrs.String02
+	case 2:
+		return attrs.String03
+	case 3:
+		return attrs.String04
+	case 4:
+		return attrs.String05
+	case 5:
+		return attrs.String06
+	case 6:
+		return attrs.String07
+	case 7:
+		return attrs.String08
+	case 8:
+		return attrs.String09
+	case 9:
+		return attrs.String10
+	case 10:
+		return attrs.String11
+	case 11:
+		return attrs.String12
+	case 12:
+		return attrs.String13
+	case 13:
+		return attrs.String14
+	case 14:
+		return attrs.String15
+	case 15:
+		return attrs.String16
+	case 16:
+		return attrs.String17
+	case 17:
+		return attrs.String18
+	case 18:
+		return attrs.String19
+	case 19:
+		return attrs.String20
+	}
+	return nil
+}
+
 func (dc *dedicatedColumn) readValue(attrs *DedicatedAttributes) *v1.AnyValue {
 	var val *v1.AnyValue
 
 	switch dc.Type {
 	case backend.DedicatedColumnTypeString:
-		switch dc.ColumnIndex {
-		case 0:
-			val = dedicatedColStrToAnyValue(attrs.String01)
-		case 1:
-			val = dedicatedColStrToAnyValue(attrs.String02)
-		case 2:
-			val = dedicatedColStrToAnyValue(attrs.String03)
-		case 3:
-			val = dedicatedColStrToAnyValue(attrs.String04)
-		case 4:
-			val = dedicatedColStrToAnyValue(attrs.String05)
-		case 5:
-			val = dedicatedColStrToAnyValue(attrs.String06)
-		case 6:
-			val = dedicatedColStrToAnyValue(attrs.String07)
-		case 7:
-			val = dedicatedColStrToAnyValue(attrs.String08)
-		case 8:
-			val = dedicatedColStrToAnyValue(attrs.String09)
-		case 9:
-			val = dedicatedColStrToAnyValue(attrs.String10)
-		case 10:
-			val = dedicatedColStrToAnyValue(attrs.String11)
-		case 11:
-			val = dedicatedColStrToAnyValue(attrs.String12)
-		case 12:
-			val = dedicatedColStrToAnyValue(attrs.String13)
-		case 13:
-			val = dedicatedColStrToAnyValue(attrs.String14)
-		case 14:
-			val = dedicatedColStrToAnyValue(attrs.String15)
-		case 15:
-			val = dedicatedColStrToAnyValue(attrs.String16)
-		case 16:
-			val = dedicatedColStrToAnyValue(attrs.String17)
-		case 17:
-			val = dedicatedColStrToAnyValue(attrs.String18)
-		case 18:
-			val = dedicatedColStrToAnyValue(attrs.String19)
-		case 19:
-			val = dedicatedColStrToAnyValue(attrs.String20)
-		}
+		val = dedicatedColStrToAnyValue(attrs.stringValues(dc.ColumnIndex))
 	case backend.DedicatedColumnTypeInt:
 		switch dc.ColumnIndex {
 		case 0:
