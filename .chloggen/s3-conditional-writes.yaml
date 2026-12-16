@@ -8,7 +8,7 @@ change_type: enhancement
 component: overrides
 
 # A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
-note: User-configurable overrides on S3 use conditional writes, so concurrent updates can no longer overwrite each other.
+note: User-configurable overrides on S3 and S3 Express use conditional writes, so concurrent updates can no longer overwrite each other.
 
 # (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
 # .chloggen/README.md.
@@ -16,7 +16,7 @@ issues: []
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  Tempo checks on the first write of overrides whether the S3 backend honours `If-Match`, until it gets a clear answer.
+  Tempo checks on the first write of overrides whether the S3 backend honors `If-Match`, until it gets a clear answer.
   Backends that don't, such as some S3-compatible servers, keep the previous best-effort behavior and log a warning,
   and are checked again at most every 30 minutes.
   Deleting overrides is still best-effort on S3.

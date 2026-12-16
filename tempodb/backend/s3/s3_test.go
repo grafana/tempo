@@ -1076,11 +1076,7 @@ func TestDeleteVersioned_DoesNotDoublePrefix(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult></ListBucketResult>`))
 		case http.MethodDelete:
-			// NewVersionedReaderWriter deletes the object it probes with, since this server accepts
-			// every PUT
-			if strings.HasSuffix(r.URL.Path, "/"+name) {
-				capturedDeletePath = r.URL.Path
-			}
+			capturedDeletePath = r.URL.Path
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusOK)

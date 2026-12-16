@@ -63,13 +63,23 @@ func (rw *readerWriter) needsProbe() bool {
 	}
 }
 
-// ensureProbed probes the backend if needed, once for concurrent requests.
-func (rw *readerWriter) ensureProbed(ctx context.Context, keypath backend.KeyPath) {
-	rw.conditionalWrites.probeMu.Lock()
-	defer rw.conditionalWrites.probeMu.Unlock()
+// ensureProbed probes the backend if needed. Concurrent requests share the probe and its result,
+// and stop waiting when their context is canceled.
+func (rw *readerWriter) ensureProbed(ctx context.Context, keypath backend.KeyPath) error {
+	ch := rw.conditionalWrites.probes.DoChan("probe", func() (any, error) {
+		// a probe may have finished since the caller checked
+		if rw.needsProbe() {
+			// not canceled with ctx, other requests wait for the probe, which probeTimeout bounds
+			rw.probeConditionalWrites(context.WithoutCancel(ctx), keypath)
+		}
+		return nil, nil
+	})
 
-	if rw.needsProbe() {
-		rw.probeConditionalWrites(ctx, keypath)
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -160,24 +170,28 @@ func (t attemptCountingTransport) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 // confirmWrite returns the version of the object if it has the content of body. When a write is
-// applied but its response is lost, minio retries it, and the retry fails its preconditions.
-func (rw *readerWriter) confirmWrite(ctx context.Context, name string, keypath backend.KeyPath, body []byte) (backend.Version, bool) {
+// applied but its response is lost, minio retries it, and the retry fails its preconditions. It
+// returns an error if the object can't be read, then it's unknown if the write was applied.
+func (rw *readerWriter) confirmWrite(ctx context.Context, name string, keypath backend.KeyPath, body []byte) (backend.Version, bool, error) {
 	rc, version, err := rw.ReadVersioned(ctx, name, keypath)
+	if errors.Is(err, backend.ErrDoesNotExist) {
+		return "", false, nil
+	}
 	if err != nil {
-		if !errors.Is(err, backend.ErrDoesNotExist) {
-			level.Warn(rw.logger).Log("msg", "failed to read the object after a failed conditional write", "object", name, "err", err)
-		}
-		return "", false
+		return "", false, fmt.Errorf("error reading the object after a failed conditional write: %w", err)
 	}
 	defer rc.Close()
 
 	stored, err := io.ReadAll(rc)
-	if err != nil || !bytes.Equal(stored, body) {
-		return "", false
+	if err != nil {
+		return "", false, fmt.Errorf("error reading the object after a failed conditional write: %w", err)
+	}
+	if !bytes.Equal(stored, body) {
+		return "", false, nil
 	}
 
 	level.Debug(rw.logger).Log("msg", "conditional write failed but the object has its content, it was applied by an earlier attempt or another request", "object", name)
-	return version, true
+	return version, true, nil
 }
 
 // applyPreconditions makes the write fail unless the object has the version. A version is the ETag

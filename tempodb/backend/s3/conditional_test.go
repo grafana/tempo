@@ -62,6 +62,8 @@ type fakeConditionalS3 struct {
 	stored  int
 	// failGets makes reading objects fail
 	failGets bool
+	// probeDelay delays the response to probes, so requests overlap with them
+	probeDelay time.Duration
 }
 
 func newFakeConditionalS3(t *testing.T, mode conditionalMode) (*fakeConditionalS3, *Config) {
@@ -94,6 +96,22 @@ func (f *fakeConditionalS3) setFailGets(fail bool) {
 	f.failGets = fail
 }
 
+func (f *fakeConditionalS3) setProbeDelay(delay time.Duration) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	f.probeDelay = delay
+}
+
+func (f *fakeConditionalS3) delayProbe(r *http.Request) {
+	if r.Method != http.MethodPut || !strings.Contains(r.URL.Path, probeObjectPrefix) {
+		return
+	}
+	f.mtx.Lock()
+	delay := f.probeDelay
+	f.mtx.Unlock()
+	time.Sleep(delay)
+}
+
 func (f *fakeConditionalS3) reset() {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
@@ -121,6 +139,8 @@ func (f *fakeConditionalS3) object(key string) (fakeObject, bool) {
 }
 
 func (f *fakeConditionalS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.delayProbe(r)
+
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 
@@ -355,6 +375,53 @@ func TestWriteVersionedProbesOnFirstWrite(t *testing.T) {
 	assert.Len(t, writePuts(f), 2)
 }
 
+func TestWriteVersionedSharesUnclearProbe(t *testing.T) {
+	var (
+		ctx     = context.Background()
+		keypath = backend.KeyPath{"overrides", "tenant"}
+	)
+
+	// the probe can't tell, and the writes overlap with it
+	f, cfg := newFakeConditionalS3(t, modeForbidden)
+	f.setProbeDelay(time.Second)
+	rw := newTestVersionedReaderWriter(t, cfg)
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := rw.WriteVersioned(ctx, fmt.Sprintf("overrides-%d.json", i), keypath, strings.NewReader("{}"), 2, backend.VersionNew)
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+
+	assert.Len(t, probePuts(f), 1, "the writes didn't share the probe")
+	assert.Len(t, writePuts(f), 20)
+	assert.Equal(t, conditionalWritesUnknown, rw.support())
+}
+
+func TestWriteVersionedStopsWaitingForProbe(t *testing.T) {
+	f, cfg := newFakeConditionalS3(t, modeHonour)
+	f.setProbeDelay(time.Second)
+	rw := newTestVersionedReaderWriter(t, cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := rw.WriteVersioned(ctx, "overrides.json", backend.KeyPath{"overrides", "tenant"}, strings.NewReader("{}"), 2, backend.VersionNew)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "the write waited for the probe")
+	assert.Empty(t, writePuts(f))
+
+	// the probe isn't canceled with the request
+	assert.Eventually(t, func() bool {
+		return rw.support() == conditionalWritesSupported
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
 func TestWriteVersionedProbesOnce(t *testing.T) {
 	var (
 		ctx     = context.Background()
@@ -529,11 +596,14 @@ func TestWriteVersionedLostResponseReadFails(t *testing.T) {
 	f, cfg := newFakeConditionalS3(t, modeHonour)
 	rw := newProbedReaderWriter(t, f, cfg)
 
-	// the retry of the write fails its preconditions, and the object can't be read back to compare it
+	// the retry of the write fails its preconditions, and the object can't be read back to compare
+	// it, so it's unknown if the write was applied
 	f.setMode(modeLoseResponse)
 	f.setFailGets(true)
 	_, err := rw.WriteVersioned(context.Background(), "overrides.json", backend.KeyPath{"overrides", "tenant"}, strings.NewReader("{}"), 2, backend.VersionNew)
-	require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, backend.ErrVersionDoesNotMatch)
+	assert.ErrorContains(t, err, "AccessDenied")
 	assert.Len(t, f.recorded(http.MethodPut), 2, "minio didn't retry the write")
 	assert.NotEmpty(t, f.recorded(http.MethodGet), "the object wasn't read back")
 }

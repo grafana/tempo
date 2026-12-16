@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/grafana/tempo/v3/tempodb/backend/instrumentation"
 
@@ -54,7 +55,8 @@ type conditionalWrites struct {
 	// checkedAt is when the backend was last found not to support conditional writes, in Unix nanoseconds.
 	checkedAt       atomic.Int64
 	recheckInterval time.Duration
-	probeMu         sync.Mutex
+	// probes shares a probe with the requests that wait for it
+	probes singleflight.Group
 }
 
 var tracer = otel.Tracer("tempodb/backend/s3")
@@ -636,7 +638,9 @@ func (rw *readerWriter) Shutdown() {
 // backend supports it. Otherwise the request is best-effort.
 func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath backend.KeyPath, data io.Reader, size int64, version backend.Version) (backend.Version, error) {
 	if rw.needsProbe() {
-		rw.ensureProbed(ctx, keypath)
+		if err := rw.ensureProbed(ctx, keypath); err != nil {
+			return "", err
+		}
 	}
 	if rw.support() != conditionalWritesSupported {
 		return rw.writeVersionedBestEffort(ctx, name, keypath, data, size, version)
@@ -647,7 +651,6 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 	))
 	defer span.End()
 
-	// the writes are not hedged, a second request could fail with a version mismatch
 	options := getPutObjectOptions(rw)
 	// send the object in a single request, which carries the preconditions
 	options.DisableMultipart = true
@@ -658,9 +661,11 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 	// keep the content, to compare it with the object if the preconditions fail
 	body, err := tempo_io.ReadAllWithEstimate(data, size)
 	if err != nil {
+		span.SetStatus(codes.Error, "error reading object content")
 		return "", fmt.Errorf("error reading object content: %w", err)
 	}
 
+	// putObject doesn't hedge requests, a hedged copy would fail its preconditions
 	putCtx, attempts := withAttemptCounter(derivedCtx)
 	info, err := rw.putObject(putCtx, name, keypath, bytes.NewReader(body), int64(len(body)), options)
 	if err == nil {
@@ -672,8 +677,12 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 	case errors.Is(err, backend.ErrVersionDoesNotMatch):
 		// a retry fails its preconditions if an earlier attempt was applied
 		if attempts.Load() > 1 {
-			if current, ok := rw.confirmWrite(derivedCtx, name, keypath, body); ok {
+			current, ok, confirmErr := rw.confirmWrite(derivedCtx, name, keypath, body)
+			if ok {
 				return current, nil
+			}
+			if confirmErr != nil {
+				err = confirmErr
 			}
 		}
 	case errors.Is(err, errConditionalWritesUnsupported):
