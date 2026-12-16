@@ -181,3 +181,18 @@ func TestFetcherWindows(t *testing.T) {
 	require.NoError(t, NewFetcher(m3, 64).Fetch(context.Background(), []Range{{Off: 15, Len: 3, Unit: a}, {Off: 21, Len: 3, Unit: c}}))
 	require.Equal(t, [][2]int64{{0, 20}, {20, 30}}, m3.sorted(0))
 }
+
+func TestHull(t *testing.T) {
+	ps := []pageSpan{{0, 10, 0, 3}, {10, 20, 3, 7}, {20, 30, 8, 9}}
+	for _, c := range []struct{ lo, hi, a, b, keep uint32 }{
+		{0, 3, 0, 10, 0},   // owner 3 spills into page 1, but [0, 3) stops before it
+		{3, 4, 0, 20, 10},  // owner 3 is on pages 0 and 1
+		{7, 8, 10, 20, 10}, // one page
+		{4, 4, 10, 10, 10}, // empty
+		{10, 12, 30, 30, 30},
+		{0, 100, 0, 30, 20},
+	} {
+		a, b, keep := hull(ps, c.lo, c.hi)
+		require.Equal(t, [3]uint32{c.a, c.b, c.keep}, [3]uint32{a, b, keep}, "[%d,%d)", c.lo, c.hi)
+	}
+}

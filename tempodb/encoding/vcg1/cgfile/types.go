@@ -1,25 +1,39 @@
 package cgfile
 
 import (
+	"context"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile/internal/fetcher"
 )
 
-// I/O contract types re-exported from internal/fetcher.
-type (
-	RangeReader = fetcher.RangeReader
-	Fetcher     = fetcher.Fetcher
-	Unit        = fetcher.Unit
-	Range       = fetcher.Range
-	Stats       = fetcher.Stats
-)
+// DefaultWindow is the default I/O coalescing window size (1 MiB).
+const DefaultWindow = 1 << 20
 
-const DefaultWindow = fetcher.DefaultWindow
+// RangeReader reads len(buf) bytes of a CG file starting at byte offset off.
+type RangeReader interface {
+	ReadRange(ctx context.Context, off int64, buf []byte) error
+}
 
-var NewFetcher = fetcher.NewFetcher
+// Unit is the caching unit a byte range belongs to (a group chunk or one key's runs in a flush).
+type Unit struct {
+	Off, End int64
+}
+
+// Range is a byte range a reader needs, tagged with the Unit it lies in.
+type Range struct {
+	Off  int64
+	Len  int64
+	Unit Unit
+}
+
+// Stats reports the I/O performed by a reader request.
+type Stats struct {
+	Requests int64
+	Bytes    int64
+	Waves    int64
+}
 
 // Trailer is the last TrailerLen bytes of the file.
 type Trailer struct {

@@ -1,4 +1,4 @@
-package fetcher
+package cgfile
 
 import (
 	"context"
@@ -7,37 +7,6 @@ import (
 
 	"golang.org/x/sync/errgroup"
 )
-
-// RangeReader reads len(buf) bytes of the block object at off.
-type RangeReader interface {
-	ReadRange(ctx context.Context, off int64, buf []byte) error
-}
-
-// DefaultWindow is Tempo's read buffer size: parquet-go reads a column chunk through a 1 MiB
-// buffered reader, so backend requests are (at most) 1 MiB windows of the chunk.
-const DefaultWindow = 1 << 20
-
-// Unit is the bytes a range is read and cached through: its group chunk, or the runs of one
-// key in a key-major flush. Windows start at the unit start and step by the window size, so the
-// same bytes are always read by the same backend request, whatever the query (stable cache
-// keys); a unit no larger than the window is one request.
-type Unit struct {
-	Off, End int64
-}
-
-// Range is a byte range a caller needs, tagged with the unit it lies in.
-type Range struct {
-	Off  int64
-	Len  int64
-	Unit Unit
-}
-
-// Stats counts the backend requests of one request.
-type Stats struct {
-	Requests int64
-	Bytes    int64
-	Waves    int64
-}
 
 // Add accumulates o into s.
 func (s *Stats) Add(o Stats) {

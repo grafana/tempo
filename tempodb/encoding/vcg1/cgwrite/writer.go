@@ -7,7 +7,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgwrite/internal/sink"
 )
 
 const (
@@ -70,7 +69,7 @@ type groupKey struct{ t, gi int }
 // fileWriter writes a generic CG file described by a cgfile.FileSchema.
 type fileWriter struct {
 	schema *cg.FileSchema
-	sink   *sink.Sink
+	sink   *sink
 	c      *coder
 
 	pageBytes     int
@@ -130,7 +129,7 @@ func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, e
 
 	fw := &fileWriter{
 		schema:        schema,
-		sink:          sink.New(w, valueOr(opts.PartBytes, PartBytes)),
+		sink:          newSink(w, valueOr(opts.PartBytes, PartBytes)),
 		c:             &coder{zw: ze},
 		pageBytes:     valueOr(opts.PageBytes, PageBytes),
 		attrPageBytes: valueOr(opts.AttrPageBytes, AttrPageBytes),

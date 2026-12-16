@@ -1,4 +1,4 @@
-package cgwrite_test
+package cg_test
 
 import (
 	"bytes"

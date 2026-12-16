@@ -6,5 +6,5 @@
 //   - Contracts: spec.go (wire constants and primitives), schema.go (FileSchema structs),
 //     types.go (Footer, Group, Chunk, Page, Buf, Run, Values, Dict, Column, Reader, Request).
 //   - Implementations: schema_codec.go, wire_cursor.go, wire_footer.go, wire_directory.go,
-//     wire_decode.go, wire_run.go, reader.go, and internal/fetcher.
+//     wire_decode.go, wire_run.go, reader.go, and fetcher.go.
 package cgfile

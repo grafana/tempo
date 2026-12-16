@@ -1,10 +1,10 @@
-package sink
+package cgwrite
 
 import "io"
 
 // Sink buffers writes and flushes them in parts of at least Part bytes (the last part may be
 // smaller), so object-store appends see few, large writes.
-type Sink struct {
+type sink struct {
 	W    io.Writer
 	Buf  []byte
 	Part int
@@ -12,13 +12,13 @@ type Sink struct {
 }
 
 // New returns a Sink writing to w in parts of size part.
-func New(w io.Writer, part int) *Sink {
-	return &Sink{W: w, Part: part}
+func newSink(w io.Writer, part int) *sink {
+	return &sink{W: w, Part: part}
 }
 
 // Write appends b to the buffer, flushing if it reaches Part bytes, and returns the starting
 // file offset of b.
-func (s *Sink) Write(b []byte) (uint64, error) {
+func (s *sink) Write(b []byte) (uint64, error) {
 	off := s.Pos
 	s.Pos += uint64(len(b))
 	s.Buf = append(s.Buf, b...)
@@ -29,7 +29,7 @@ func (s *Sink) Write(b []byte) (uint64, error) {
 }
 
 // Flush writes any buffered bytes to the underlying writer.
-func (s *Sink) Flush() error {
+func (s *sink) Flush() error {
 	if len(s.Buf) == 0 {
 		return nil
 	}

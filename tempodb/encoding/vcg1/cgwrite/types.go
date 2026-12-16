@@ -3,8 +3,7 @@
 // Files are organized into contracts and implementations:
 //
 //   - Contract: types.go (Writer interface, Options, Result, New).
-//   - Implementations: writer.go, wire_enc.go, wire_group.go, wire_km.go, wire_footer.go,
-//     and internal/sink.
+//   - Implementations: writer.go, wire_enc.go, wire_group.go, wire_km.go, wire_footer.go, and wire_sink.go.
 package cgwrite
 
 import (
