@@ -6,7 +6,7 @@
 //   - Implementation: wire_enc.go (buffer/dict encoders), wire_group.go (page/chunk buffering),
 //     wire_km.go (key-major run buffering), wire_footer.go (footer/trailer encoding),
 //     wire_sink.go (part-buffered output sink).
-package cgwrite
+package writer
 
 import (
 	"fmt"
@@ -14,8 +14,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgwrite/internal/sink"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
 )
 
 // Default writer limits.
@@ -101,7 +100,7 @@ type groupKey struct{ t, gi int }
 // Writer writes a generic CG file described by a cgfile.FileSchema.
 type Writer struct {
 	schema *cg.FileSchema
-	sink   *sink.Sink
+	sink   *Sink
 	c      *coder
 
 	pageBytes     int
@@ -161,7 +160,7 @@ func New(w io.Writer, schema *cg.FileSchema, opts Options) (*Writer, error) {
 
 	fw := &Writer{
 		schema:        schema,
-		sink:          sink.New(w, valueOr(opts.PartBytes, PartBytes)),
+		sink:          NewSink(w, valueOr(opts.PartBytes, PartBytes)),
 		c:             &coder{zw: ze},
 		pageBytes:     valueOr(opts.PageBytes, PageBytes),
 		attrPageBytes: valueOr(opts.AttrPageBytes, AttrPageBytes),

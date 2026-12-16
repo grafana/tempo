@@ -1,4 +1,4 @@
-package cgfile
+package reader
 
 import (
 	"context"
@@ -6,21 +6,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile/internal/fetcher"
 )
-
-// Re-exported I/O contract types from internal/fetcher.
-type (
-	RangeReader = fetcher.RangeReader
-	Fetcher     = fetcher.Fetcher
-	Unit        = fetcher.Unit
-	Range       = fetcher.Range
-	Stats       = fetcher.Stats
-)
-
-const DefaultWindow = fetcher.DefaultWindow
-
-var NewFetcher = fetcher.NewFetcher
 
 // Reader is the block-level state of one block.cg object: immutable after Open and safe for
 // concurrent use. All per-request state lives in a Request.

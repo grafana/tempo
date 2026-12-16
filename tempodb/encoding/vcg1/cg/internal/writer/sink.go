@@ -1,4 +1,4 @@
-package sink
+package writer
 
 import "io"
 
@@ -12,7 +12,7 @@ type Sink struct {
 }
 
 // New returns a Sink writing to w in parts of size part.
-func New(w io.Writer, part int) *Sink {
+func NewSink(w io.Writer, part int) *Sink {
 	return &Sink{W: w, Part: part}
 }
 

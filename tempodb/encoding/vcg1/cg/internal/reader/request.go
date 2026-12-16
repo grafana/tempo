@@ -1,4 +1,4 @@
-package cgfile
+package reader
 
 import (
 	"context"

@@ -1,4 +1,4 @@
-package cgfile
+package reader
 
 import (
 	"fmt"
@@ -30,20 +30,20 @@ type RunBody struct {
 
 // ParseRunHeader parses the header at the start of a run's bytes b (run at file offset off).
 func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
-	c := &cursor{b: b}
-	hl := c.uvarint()
-	if c.err != nil || hl > uint64(len(b)-c.p) {
+	c := &cursor{B: b}
+	hl := c.Uvarint()
+	if c.Err != nil || hl > uint64(len(b)-c.P) {
 		return nil, fmt.Errorf("cgfile: run header truncated")
 	}
-	h := &cursor{b: b[c.p : c.p+int(hl)]}
-	o := off + int64(c.p) + int64(hl)
+	h := &cursor{B: b[c.P : c.P+int(hl)]}
+	o := off + int64(c.P) + int64(hl)
 	rb := &RunBody{}
 	runBuf(h, &rb.Owner, &o)
-	if h.u8() != 0 {
-		rb.Dict = DictDesc{Off: o, Len: h.u32(), Entries: h.u32()}
+	if h.U8() != 0 {
+		rb.Dict = DictDesc{Off: o, Len: h.U32(), Entries: h.U32()}
 		o += int64(rb.Dict.Len)
 	}
-	misc := h.u8()
+	misc := h.U8()
 	if misc&1 != 0 {
 		rb.Val = &Buf{}
 		runBuf(h, rb.Val, &o)
@@ -54,11 +54,11 @@ func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
 			runBuf(h, &rb.Links[i], &o)
 		}
 	}
-	if h.err != nil {
-		return nil, fmt.Errorf("cgfile: run header: %w", h.err)
+	if h.Err != nil {
+		return nil, fmt.Errorf("cgfile: run header: %w", h.Err)
 	}
-	if !h.done() {
-		return nil, fmt.Errorf("cgfile: run header has %d trailing bytes", len(h.b)-h.p)
+	if !h.Done() {
+		return nil, fmt.Errorf("cgfile: run header has %d trailing bytes", len(h.B)-h.P)
 	}
 	if o != off+int64(len(b)) {
 		return nil, fmt.Errorf("cgfile: run buffers end at %d, run ends at %d", o, off+int64(len(b)))
@@ -67,13 +67,13 @@ func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
 }
 
 func runBuf(h *cursor, b *Buf, o *int64) {
-	b.Flags = h.u8()
-	b.Len = h.u32()
+	b.Flags = h.U8()
+	b.Len = h.U32()
 	b.Off = *o
 	*o += int64(b.Len)
 	if b.HasNulls() {
-		b.DefLen = h.u32()
-		b.Nulls = h.u32()
+		b.DefLen = h.U32()
+		b.Nulls = h.U32()
 	}
 }
 

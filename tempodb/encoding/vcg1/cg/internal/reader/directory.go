@@ -1,16 +1,8 @@
-package cgfile
+package reader
 
 import (
 	"fmt"
 	"sort"
-)
-
-// Encoding ids of a buffer's value section.
-const (
-	EncPlain       = 0
-	EncRLEDict     = 1
-	EncDeltaBinary = 2
-	EncDeltaLength = 3
 )
 
 // Buffer flag bits.
@@ -20,23 +12,6 @@ const (
 	flagNulls   = 0x10
 	zoneShift   = 5
 )
-
-// ZoneKind is the kind of a page zone.
-type ZoneKind uint8
-
-const (
-	ZoneNone ZoneKind = iota
-	ZoneInt
-	ZoneBytes
-)
-
-// Zone is the min/max of a buffer's non-null values.
-type Zone struct {
-	Kind     ZoneKind
-	Min, Max int64  // ZoneInt
-	BMin     []byte // ZoneBytes
-	BMax     []byte
-}
 
 // Buf locates one buffer: def levels (DefLen bytes, iff Nulls > 0) then the value section.
 type Buf struct {
@@ -118,12 +93,12 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	nflush := S[sHead].uvarint()
+	nflush := S[sHead].Uvarint()
 	if nflush > uint64(len(sec)) {
 		return nil, errShort
 	}
 	// Page and buffer counts are bounded by their stream sizes: one flag byte per buffer.
-	nbufs := len(S[sBFlag].b)
+	nbufs := len(S[sBFlag].B)
 	g := &Group{Chunks: make([]Chunk, nflush)}
 	if ncol > 0 {
 		g.Pages = make([]Page, 0, nbufs/ncol)
@@ -132,22 +107,22 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	dicts := make([]DictDesc, int(nflush)*ncol)
 	var first uint32
 	for fi := range g.Chunks {
-		off := int64(S[sRegion].uvarint())
+		off := int64(S[sRegion].Uvarint())
 		ch := &g.Chunks[fi]
 		ch.Off = off
-		ch.Len = int64(S[sRegion].uvarint())
+		ch.Len = int64(S[sRegion].Uvarint())
 		ch.Dicts = dicts[fi*ncol : (fi+1)*ncol : (fi+1)*ncol]
 		for k := 0; k < ncol; k++ {
-			if S[sDict].u8() != 0 {
-				d := DictDesc{Off: off, Len: S[sDict].u32(), Entries: S[sDict].u32()}
+			if S[sDict].U8() != 0 {
+				d := DictDesc{Off: off, Len: S[sDict].U32(), Entries: S[sDict].U32()}
 				ch.Dicts[k] = d
 				off += int64(d.Len)
 			}
 		}
 		p0 := len(g.Pages)
-		npages := S[sPRows].uvarint()
+		npages := S[sPRows].Uvarint()
 		for p := uint64(0); p < npages; p++ {
-			rows := S[sPRows].u32()
+			rows := S[sPRows].U32()
 			if len(bufs) < ncol {
 				return nil, errShort
 			}
@@ -174,30 +149,30 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 }
 
 func readBuf(S *[numStreams]cursor, b *Buf, off *int64) {
-	b.Flags = S[sBFlag].u8()
-	b.Len = S[sBLen].u32()
+	b.Flags = S[sBFlag].U8()
+	b.Len = S[sBLen].U32()
 	b.Off = *off
 	*off += int64(b.Len)
 	if b.HasNulls() {
-		b.DefLen = S[sBNull].u32()
-		b.Nulls = S[sBNull].u32()
+		b.DefLen = S[sBNull].U32()
+		b.Nulls = S[sBNull].U32()
 	}
 	switch ZoneKind((b.Flags >> zoneShift) & 3) {
 	case ZoneNone:
 	case ZoneInt:
-		mn := S[sZone].svarint()
-		b.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].svarint()}
+		mn := S[sZone].Svarint()
+		b.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
 	case ZoneBytes:
-		b.Zone = Zone{Kind: ZoneBytes, BMin: S[sZone].bytes(), BMax: S[sZone].bytes()}
+		b.Zone = Zone{Kind: ZoneBytes, BMin: S[sZone].Bytes(), BMax: S[sZone].Bytes()}
 	default:
-		S[sZone].fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
+		S[sZone].Fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
 	}
 }
 
 func streamsFirstErr(s *[numStreams]cursor) error {
 	for i := range s {
-		if s[i].err != nil {
-			return s[i].err
+		if s[i].Err != nil {
+			return s[i].Err
 		}
 	}
 	return nil
@@ -258,29 +233,29 @@ func parseKm(sec []byte) ([]KmFlush, error) {
 	if err != nil {
 		return nil, err
 	}
-	nflush := S[sHead].uvarint()
+	nflush := S[sHead].Uvarint()
 	if nflush > uint64(len(sec)) {
 		return nil, errShort
 	}
 	out := make([]KmFlush, nflush)
-	runs := make([]Run, 0, len(S[sRMisc].b)) // one misc byte per run
+	runs := make([]Run, 0, len(S[sRMisc].B)) // one misc byte per run
 	for fi := range out {
 		k := &out[fi]
-		k.Owner0 = S[sHead].u32()
-		k.Owners = S[sHead].u32()
-		off := int64(S[sRegion].uvarint())
+		k.Owner0 = S[sHead].U32()
+		k.Owners = S[sHead].U32()
+		off := int64(S[sRegion].Uvarint())
 		k.Off = off
-		k.Len = int64(S[sRegion].uvarint())
-		nruns := S[sRRows].uvarint()
+		k.Len = int64(S[sRegion].Uvarint())
+		nruns := S[sRRows].Uvarint()
 		var key, first uint32
 		r0 := len(runs)
 		for r := uint64(0); r < nruns; r++ {
-			key += S[sRKey].u32()
-			run := Run{Key: key, VType: S[sRVT].u8(), VCol: S[sRVT].u8(), First: first, Rows: S[sRRows].u32(), Off: off}
-			run.Len = S[sBLen].u32()
-			if S[sRMisc].u8() != 0 {
-				mn := S[sZone].svarint()
-				run.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].svarint()}
+			key += S[sRKey].U32()
+			run := Run{Key: key, VType: S[sRVT].U8(), VCol: S[sRVT].U8(), First: first, Rows: S[sRRows].U32(), Off: off}
+			run.Len = S[sBLen].U32()
+			if S[sRMisc].U8() != 0 {
+				mn := S[sZone].Svarint()
+				run.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
 			}
 			if err := streamsFirstErr(&S); err != nil {
 				return nil, err

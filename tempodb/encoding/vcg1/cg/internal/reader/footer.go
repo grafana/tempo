@@ -1,50 +1,12 @@
-package cgfile
+package reader
 
 import (
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
-
-const (
-	// Magic starts the file and ends the trailer.
-	Magic = "TCG1"
-	// TrailerLen is the size of the trailer at the end of the file.
-	TrailerLen = 10
-
-	fileVersion   = 4
-	footerVariant = 1
-	numStreams    = 12
-)
-
-// Trailer is the last TrailerLen bytes of the file.
-type Trailer struct {
-	FooterLen uint32 // compressed footer bytes, right before the trailer
-	Variant   uint8
-	Version   uint8
-}
-
-// ParseTrailer validates and decodes the trailer.
-func ParseTrailer(b []byte) (Trailer, error) {
-	if len(b) != TrailerLen {
-		return Trailer{}, fmt.Errorf("cgfile: trailer is %d bytes, want %d", len(b), TrailerLen)
-	}
-	if string(b[6:10]) != Magic {
-		return Trailer{}, errors.New("cgfile: bad trailer magic")
-	}
-	t := Trailer{FooterLen: binary.LittleEndian.Uint32(b[0:4]), Variant: b[4], Version: b[5]}
-	if t.Version != fileVersion {
-		return t, fmt.Errorf("cgfile: unsupported version %d (want %d)", t.Version, fileVersion)
-	}
-	if t.Variant != footerVariant {
-		return t, fmt.Errorf("cgfile: unsupported footer variant %d", t.Variant)
-	}
-	return t, nil
-}
 
 // GroupDef is one column group of a table: its column ids in page order.
 type GroupDef struct {
@@ -133,7 +95,7 @@ func DecodeFooter(dec *zstd.Decoder, compressed []byte) (*Footer, error) {
 }
 
 func parseFooter(raw []byte) (*Footer, error) {
-	c := &cursor{b: raw}
+	c := &cursor{B: raw}
 	s, err := decodeFileSchema(c, len(raw))
 	if err != nil {
 		return nil, err
@@ -152,40 +114,40 @@ func parseFooter(raw []byte) (*Footer, error) {
 		}
 	}
 
-	nk := c.uvarint()
-	if c.err == nil && int(nk) != numKM {
+	nk := c.Uvarint()
+	if c.Err == nil && int(nk) != numKM {
 		return nil, fmt.Errorf("cgfile: footer has %d key dictionaries, want %d", nk, numKM)
 	}
 	f.Keys = make([][]string, numKM)
 	for l := range f.Keys {
-		n := c.uvarint()
+		n := c.Uvarint()
 		if n > uint64(len(raw)) {
 			return nil, errShort
 		}
 		keys := make([]string, n)
 		for i := range keys {
-			keys[i] = string(c.bytes())
+			keys[i] = string(c.Bytes())
 		}
 		f.Keys[l] = keys
 	}
 
 	structRows := make([]uint32, nt)
 	for t := 0; t < nt; t++ {
-		structRows[t] = c.u32()
+		structRows[t] = c.U32()
 	}
 
 	sec := make([][][]byte, nt)
 	for t := 0; t < nt; t++ {
 		sec[t] = make([][]byte, len(s.Tables[t].Groups))
 		for gi := range sec[t] {
-			sec[t][gi] = c.bytes()
+			sec[t][gi] = c.Bytes()
 		}
 	}
-	if c.err != nil {
-		return nil, fmt.Errorf("cgfile: footer: %w", c.err)
+	if c.Err != nil {
+		return nil, fmt.Errorf("cgfile: footer: %w", c.Err)
 	}
-	if !c.done() {
-		return nil, fmt.Errorf("cgfile: footer has %d trailing bytes", len(raw)-c.p)
+	if !c.Done() {
+		return nil, fmt.Errorf("cgfile: footer has %d trailing bytes", len(raw)-c.P)
 	}
 
 	// Initialize structured tables 0..nt-1.
@@ -243,9 +205,9 @@ func parseFooter(raw []byte) (*Footer, error) {
 				f.Groups[t] = append(f.Groups[t], GroupDef{Name: fg.Name, Cols: cols})
 				f.gsec[t] = append(f.gsec[t], sec[t][gi])
 			case GroupSemiRowMajor:
-				rc := &cursor{b: sec[t][gi]}
-				ent, el := rc.bytes(), rc.bytes()
-				if rc.err != nil || !rc.done() {
+				rc := &cursor{B: sec[t][gi]}
+				ent, el := rc.Bytes(), rc.Bytes()
+				if rc.Err != nil || !rc.Done() {
 					return nil, fmt.Errorf("cgfile: %s.%s row-major section: entry and element streams expected", tb.Name, fg.Name)
 				}
 				colIdx := -1
@@ -487,23 +449,23 @@ func (f *Footer) KeyID(l int, key string) (uint32, bool) {
 // sectionStreams splits a section into its 12 column-wise streams.
 func sectionStreams(b []byte) ([numStreams]cursor, error) {
 	var s [numStreams]cursor
-	c := &cursor{b: b}
-	if n := c.uvarint(); c.err == nil && n != numStreams {
+	c := &cursor{B: b}
+	if n := c.Uvarint(); c.Err == nil && n != numStreams {
 		return s, fmt.Errorf("cgfile: section has %d streams, want %d", n, numStreams)
 	}
 	var lens [numStreams]uint64
 	for i := range lens {
-		lens[i] = c.uvarint()
+		lens[i] = c.Uvarint()
 	}
-	if c.err != nil {
-		return s, c.err
+	if c.Err != nil {
+		return s, c.Err
 	}
-	p := c.p
+	p := c.P
 	for i, l := range lens {
 		if l > uint64(len(b)-p) {
 			return s, errShort
 		}
-		s[i] = cursor{b: b[p : p+int(l)]}
+		s[i] = cursor{B: b[p : p+int(l)]}
 		p += int(l)
 	}
 	if p != len(b) {
@@ -530,11 +492,11 @@ const (
 
 func streamsErr(s *[numStreams]cursor) error {
 	for i := range s {
-		if s[i].err != nil {
-			return s[i].err
+		if s[i].Err != nil {
+			return s[i].Err
 		}
-		if !s[i].done() {
-			return fmt.Errorf("cgfile: section stream %d has %d trailing bytes", i, len(s[i].b)-s[i].p)
+		if !s[i].Done() {
+			return fmt.Errorf("cgfile: section stream %d has %d trailing bytes", i, len(s[i].B)-s[i].P)
 		}
 	}
 	return nil

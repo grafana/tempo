@@ -2,8 +2,8 @@
 
 This document defines the physical layout of a CG file. [CG_INTRO.md](CG_INTRO.md) explains the
 concepts; [CG_VARIANTS.md](CG_VARIANTS.md) lists every numbered code. The Go reference
-implementation lives in `tempodb/encoding/vcg1/cgfile` (reader) and
-`tempodb/encoding/vcg1/cgwrite` (writer).
+implementation lives in `tempodb/encoding/vcg1/cg` (public contracts at the package root, with
+wire-level format, reader, and writer implementations under `internal/`).
 
 ## 1. Conventions
 

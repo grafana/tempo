@@ -1,4 +1,4 @@
-package cgfile
+package reader
 
 import (
 	"encoding/binary"
@@ -9,9 +9,6 @@ import (
 	"github.com/parquet-go/parquet-go/encoding/delta"
 	"github.com/parquet-go/parquet-go/encoding/rle"
 )
-
-// NullCode is the dictionary code of a null row.
-const NullCode = math.MaxUint32
 
 // Values is one decoded buffer (a page of a column, or a run buffer), one entry per row.
 // Exactly one value representation is set, by physical type:

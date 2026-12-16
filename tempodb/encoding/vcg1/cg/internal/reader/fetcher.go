@@ -1,4 +1,4 @@
-package fetcher
+package reader
 
 import (
 	"context"

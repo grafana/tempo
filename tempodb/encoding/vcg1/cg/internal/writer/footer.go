@@ -1,10 +1,10 @@
-package cgwrite
+package writer
 
 import (
 	"encoding/binary"
 	"sort"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/internal/format"
 )
 
 // Section stream ids (cgfile footer layout).
