@@ -20,8 +20,8 @@ import (
 
 // edgeChecker counts callbacks and checks the edges they receive. Client and
 // server halves carry the key name, so an edge mixed up with another, or
-// recycled while still in use, fails the check. Callbacks for different
-// shards run concurrently, so it only uses atomics.
+// recycled while still in use, fails the check. Callbacks run concurrently,
+// so it only uses atomics.
 type edgeChecker struct {
 	completed atomic.Int64
 	expired   atomic.Int64

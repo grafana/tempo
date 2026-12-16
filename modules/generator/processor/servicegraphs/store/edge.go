@@ -1,8 +1,6 @@
 package store
 
 import (
-	"time"
-
 	v1_trace "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
 )
 
@@ -23,7 +21,9 @@ const (
 // substrings of its fields past the callback.
 type Edge struct {
 	key edgeKey
-	// Intrusive list pointers; mutated only by *Store under Store.mtx.
+	// Intrusive list pointers, mutated by *Store under Store.mtx. Expire
+	// detaches expired edges linked through next, and walks them after
+	// releasing the lock.
 	prev, next *Edge
 
 	// traceID is an edge-owned copy of the raw span trace ID bytes (not hex).
@@ -87,8 +87,9 @@ func (e *Edge) isComplete() bool {
 	return len(e.ClientService) != 0 && len(e.ServerService) != 0
 }
 
-func (e *Edge) isExpired() bool {
-	return time.Now().Unix() >= e.expiration
+// isExpiredAt reports whether the Edge has expired at now, in Unix seconds.
+func (e *Edge) isExpiredAt(now int64) bool {
+	return now >= e.expiration
 }
 
 // IsRoot reports whether the edge key has an empty parent span ID.

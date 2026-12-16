@@ -37,7 +37,8 @@ func TestStoreUpsertEdge(t *testing.T) {
 	assert.Equal(t, 1, s.len())
 
 	// Nothing should be evicted as TTL is set to 1h
-	assert.False(t, s.tryEvictHead())
+	s.Expire()
+	assert.Equal(t, 1, s.len())
 	assert.Equal(t, 0, onCompletedCount)
 	assert.Equal(t, 0, onExpireCount)
 
@@ -65,7 +66,7 @@ func TestStoreUpsertEdge(t *testing.T) {
 	assert.Equal(t, 1, onCompletedCount)
 	assert.Equal(t, 0, onExpireCount)
 
-	assert.True(t, s.tryEvictHead())
+	s.Expire()
 	assert.Equal(t, 0, s.len())
 	assert.Equal(t, 1, onCompletedCount)
 	assert.Equal(t, 1, onExpireCount)
