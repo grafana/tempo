@@ -327,6 +327,9 @@ func (o UnaryOperation) validate() error {
 		if containsEventOrLinkAttr(inner) {
 			return newUnsupportedError("negation of event or link attribute")
 		}
+		if containsNegatedStaticAnd(inner, negated) {
+			return newUnsupportedError("static boolean in negated AND expression")
+		}
 		return nil
 	}
 
@@ -368,6 +371,30 @@ func containsEventOrLinkAttr(e FieldExpression) bool {
 		return containsEventOrLinkAttr(e.LHS) || containsEventOrLinkAttr(e.RHS)
 	case UnaryOperation:
 		return containsEventOrLinkAttr(e.Expression)
+	}
+	return false
+}
+
+// containsNegatedStaticAnd reports whether e (under the given negation parity) contains a
+// negated && with a static operand and a span reference, e.g. `!(span.foo = "bar" && false)`.
+// Under De Morgan's law that becomes an || with a static boolean, and under 3VL a static false
+// can make the negation true even when every referenced attribute is absent. It's blocked for
+// now until we decide to implement it.
+func containsNegatedStaticAnd(e FieldExpression, negated bool) bool {
+	switch e := e.(type) {
+	case *BinaryOperation:
+		if negated && e.Op == OpAnd && e.referencesSpan() {
+			if !e.LHS.referencesSpan() || !e.RHS.referencesSpan() {
+				return true
+			}
+		}
+		if e.Op == OpAnd || e.Op == OpOr {
+			return containsNegatedStaticAnd(e.LHS, negated) || containsNegatedStaticAnd(e.RHS, negated)
+		}
+	case UnaryOperation:
+		if e.Op == OpNot {
+			return containsNegatedStaticAnd(e.Expression, !negated)
+		}
 	}
 	return false
 }

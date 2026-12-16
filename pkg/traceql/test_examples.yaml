@@ -588,11 +588,16 @@ unsupported:
   - '{ 5 >= span.num }'
   - '{ !(2s < duration) }'
   - '{ !("test" != .c || ((true && .b) || 3 < .a)) }'
-  # static boolean in OR expressions - will be valid when supported
+  # static boolean in OR expressions (and negated AND expressions) - will be valid when supported
   - '{ .a || true }'
   - '{ true || .a }'
   - '{ false || .a }'
   - '{ span.foo = "bar" || true }'
+  - '{ !(span.foo = "bar" && false) }'
+  - '{ !(span.foo = "bar" && true) }'
+  - '{ !(false && span.foo = "bar") }'
+  - '{ !((span.foo = "bar" && false) || span.baz = "x") }'
+  - '{ !(!(!(span.foo = "bar" && false))) }'
   # spanset filter after select - will be valid when supported
   - '{} | select(span.foo) | { span.foo = "bar" }'
   - '{ name != "" } | select(span.foo) | { !(span.foo = "bar") }'
