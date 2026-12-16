@@ -538,6 +538,13 @@ metrics_generator:
             min_wal_time: 300000
             max_wal_time: 14400000
             no_lockfile: false
+        direct:
+            max_age: 5m0s
+            max_concurrent_requests: 50
+            max_samples_per_request: 2000
+            min_backoff: 30ms
+            max_backoff: 5s
+            retry_on_rate_limit: false
         remote_write_flush_deadline: 1m0s
         remote_write_add_org_id_header: true
     metrics_ingestion_time_range_slack: 30s

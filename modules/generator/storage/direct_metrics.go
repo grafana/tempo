@@ -7,9 +7,8 @@ import (
 )
 
 const (
-	dropReasonQueueFull = "queue_full"
-	dropReasonTooOld    = "too_old"
-	dropReasonShutdown  = "shutdown"
+	dropReasonTooOld   = "too_old"
+	dropReasonShutdown = "shutdown"
 )
 
 // requestCounts is the amount of data held by one or more remote write requests.
@@ -25,7 +24,7 @@ func (c *requestCounts) add(o requestCounts) {
 	c.histograms += o.histograms
 }
 
-// units is the size used for batching and for bounding the queue.
+// units is the size used for splitting a collection into requests.
 func (c requestCounts) units() int {
 	return c.samples + c.exemplars + c.histograms
 }

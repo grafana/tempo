@@ -62,9 +62,9 @@ type directStorage struct {
 
 // directEndpoint is a single remote write destination.
 type directEndpoint struct {
-	name              string
-	relabelConfigs    []*relabel.Config
-	maxSamplesPerSend int
+	name                 string
+	relabelConfigs       []*relabel.Config
+	maxSamplesPerRequest int
 
 	queue   *directQueue
 	metrics *directMetrics
@@ -99,7 +99,7 @@ func newDirectStorage(cfg *Config, o Overrides, tenant string, reg prometheus.Re
 
 	rwConfigs := generateTenantRemoteWriteConfigs(cfg.RemoteWrite, tenant, headers, cfg.RemoteWriteAddOrgIDHeader, logger, sendNativeHistograms)
 	for i, rwCfg := range rwConfigs {
-		ep, err := newDirectEndpoint(i, rwCfg, reg, logger)
+		ep, err := newDirectEndpoint(i, rwCfg, cfg.Direct, reg, logger)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("failed to create remote write endpoint: %w", err), s.closeEndpoints(0))
 		}
@@ -111,7 +111,7 @@ func newDirectStorage(cfg *Config, o Overrides, tenant string, reg prometheus.Re
 	return s, nil
 }
 
-func newDirectEndpoint(index int, rwCfg *prometheus_config.RemoteWriteConfig, reg prometheus.Registerer, logger *slog.Logger) (*directEndpoint, error) {
+func newDirectEndpoint(index int, rwCfg *prometheus_config.RemoteWriteConfig, cfg DirectConfig, reg prometheus.Registerer, logger *slog.Logger) (*directEndpoint, error) {
 	// Like Prometheus, fall back to a short hash when the endpoint is not named so
 	// that endpoints sharing a URL can still be told apart.
 	name := rwCfg.Name
@@ -120,7 +120,7 @@ func newDirectEndpoint(index int, rwCfg *prometheus_config.RemoteWriteConfig, re
 		name = hex.EncodeToString(sum[:])[:6]
 	}
 
-	client, err := newDirectWriteClient(name, rwCfg)
+	client, err := newDirectWriteClient(name, rwCfg, cfg.RetryOnRateLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -132,11 +132,11 @@ func newDirectEndpoint(index int, rwCfg *prometheus_config.RemoteWriteConfig, re
 	}
 
 	return &directEndpoint{
-		name:              name,
-		relabelConfigs:    rwCfg.WriteRelabelConfigs,
-		maxSamplesPerSend: rwCfg.QueueConfig.MaxSamplesPerSend,
-		queue:             newDirectQueue(rwCfg.QueueConfig, client, metrics, logger.With("remote_name", name)),
-		metrics:           metrics,
+		name:                 name,
+		relabelConfigs:       rwCfg.WriteRelabelConfigs,
+		maxSamplesPerRequest: cfg.MaxSamplesPerRequest,
+		queue:                newDirectQueue(cfg, client, metrics, logger.With("remote_name", name)),
+		metrics:              metrics,
 	}, nil
 }
 
@@ -154,7 +154,7 @@ func (ep *directEndpoint) putBuilder(b *requestBuilder) {
 	ep.builders.Put(b)
 }
 
-func newDirectWriteClient(name string, rwCfg *prometheus_config.RemoteWriteConfig) (remote.WriteClient, error) {
+func newDirectWriteClient(name string, rwCfg *prometheus_config.RemoteWriteConfig, retryOnRateLimit bool) (remote.WriteClient, error) {
 	return remote.NewWriteClient(name, &remote.ClientConfig{
 		URL:              rwCfg.URL,
 		WriteProtoMsg:    rwCfg.ProtobufMessage,
@@ -164,7 +164,7 @@ func newDirectWriteClient(name string, rwCfg *prometheus_config.RemoteWriteConfi
 		AzureADConfig:    rwCfg.AzureADConfig,
 		GoogleIAMConfig:  rwCfg.GoogleIAMConfig,
 		Headers:          rwCfg.Headers,
-		RetryOnRateLimit: rwCfg.QueueConfig.RetryOnRateLimit,
+		RetryOnRateLimit: retryOnRateLimit,
 		RoundRobinDNS:    rwCfg.RoundRobinDNS,
 	})
 }
@@ -300,7 +300,7 @@ func (s *directStorage) updateFromOverrides() {
 
 	clients := make([]remote.WriteClient, 0, len(rwConfigs))
 	for i, rwCfg := range rwConfigs {
-		client, err := newDirectWriteClient(s.endpoints[i].name, rwCfg)
+		client, err := newDirectWriteClient(s.endpoints[i].name, rwCfg, s.cfg.Direct.RetryOnRateLimit)
 		if err != nil {
 			metricStorageRemoteWriteUpdateFailed.WithLabelValues(s.tenantID).Inc()
 			s.logger.Warn("Failed to update remote write configuration. Remote write will continue with previous configuration", "err", err.Error())
@@ -501,7 +501,7 @@ func (a *directAppender) AppendHistogramSTZeroSample(storage.SeriesRef, labels.L
 }
 
 // requestBuilder accumulates series for one endpoint and encodes them into a
-// request every max_samples_per_send samples.
+// request every max_samples_per_request samples.
 type requestBuilder struct {
 	endpoint *directEndpoint
 
@@ -535,7 +535,7 @@ func (b *requestBuilder) addSeries(a *directAppender, l labels.Labels) *prompb.T
 
 	// Seal before adding, not after: exemplars are appended after their series and
 	// have to end up in the same request.
-	if b.counts.units() >= b.endpoint.maxSamplesPerSend {
+	if b.counts.units() >= b.endpoint.maxSamplesPerRequest {
 		b.seal()
 	}
 

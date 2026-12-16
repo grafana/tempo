@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"time"
@@ -32,6 +33,9 @@ type Config struct {
 
 	Wal agentOptions `yaml:"wal"`
 
+	// Direct configures the in-memory queue used when mode is "direct".
+	Direct DirectConfig `yaml:"direct"`
+
 	// How long to wait when flushing sample on shutdown
 	RemoteWriteFlushDeadline time.Duration `yaml:"remote_write_flush_deadline"`
 
@@ -43,6 +47,53 @@ type Config struct {
 	RemoteWrite []prometheus_config.RemoteWriteConfig `yaml:"remote_write,omitempty"`
 }
 
+// DirectConfig configures the in-memory remote write queue of the "direct" mode.
+// It applies to every remote write endpoint and takes the place of the endpoints'
+// queue_config, which is made for the WAL based queue and is not read in direct
+// mode.
+type DirectConfig struct {
+	// MaxAge is how long data is kept while it can't be sent. Data older than this
+	// is dropped, whether it is still queued or being retried. This is the only
+	// bound on the size of the queue.
+	MaxAge time.Duration `yaml:"max_age"`
+
+	// MaxConcurrentRequests is the number of requests that are in flight at once,
+	// per tenant and endpoint.
+	MaxConcurrentRequests int `yaml:"max_concurrent_requests"`
+
+	// MaxSamplesPerRequest is the number of samples, exemplars and native
+	// histograms after which a request is sent.
+	MaxSamplesPerRequest int `yaml:"max_samples_per_request"`
+
+	// MinBackoff and MaxBackoff bound the wait between retries of a request. The
+	// wait doubles on every retry.
+	MinBackoff time.Duration `yaml:"min_backoff"`
+	MaxBackoff time.Duration `yaml:"max_backoff"`
+
+	// RetryOnRateLimit retries requests that are answered with HTTP 429 instead of
+	// dropping them.
+	RetryOnRateLimit bool `yaml:"retry_on_rate_limit"`
+}
+
+func (cfg *DirectConfig) validate() error {
+	if cfg.MaxAge <= 0 {
+		return errors.New("max_age must be greater than 0")
+	}
+	if cfg.MaxConcurrentRequests <= 0 {
+		return errors.New("max_concurrent_requests must be greater than 0")
+	}
+	if cfg.MaxSamplesPerRequest <= 0 {
+		return errors.New("max_samples_per_request must be greater than 0")
+	}
+	if cfg.MinBackoff <= 0 {
+		return errors.New("min_backoff must be greater than 0")
+	}
+	if cfg.MaxBackoff < cfg.MinBackoff {
+		return errors.New("max_backoff must not be less than min_backoff")
+	}
+	return nil
+}
+
 // Validate initializes and validates the remote write configurations. This must
 // be called once at startup before any tenant storage instances are created, so
 // that NameValidationScheme is set on all write relabel configs. Without this,
@@ -52,6 +103,12 @@ func (cfg *Config) Validate() error {
 	case "", ModeWAL, ModeDirect:
 	default:
 		return fmt.Errorf("invalid storage mode %q, must be %q or %q", cfg.Mode, ModeWAL, ModeDirect)
+	}
+
+	if cfg.Mode == ModeDirect {
+		if err := cfg.Direct.validate(); err != nil {
+			return fmt.Errorf("invalid direct storage config: %w", err)
+		}
 	}
 
 	for i := range cfg.RemoteWrite {
@@ -68,10 +125,32 @@ func (cfg *Config) Validate() error {
 	return nil
 }
 
+// IgnoresQueueConfig reports if a remote write endpoint sets a queue_config that
+// is not read because the storage mode is "direct".
+func (cfg *Config) IgnoresQueueConfig() bool {
+	if cfg.Mode != ModeDirect {
+		return false
+	}
+	for i := range cfg.RemoteWrite {
+		if cfg.RemoteWrite[i].QueueConfig != prometheus_config.DefaultQueueConfig {
+			return true
+		}
+	}
+	return false
+}
+
 func (cfg *Config) RegisterFlagsAndApplyDefaults(string, *flag.FlagSet) {
 	cfg.Mode = ModeWAL
 
 	cfg.Wal = agentDefaultOptions()
+
+	cfg.Direct = DirectConfig{
+		MaxAge:                5 * time.Minute,
+		MaxConcurrentRequests: 50,
+		MaxSamplesPerRequest:  2000,
+		MinBackoff:            30 * time.Millisecond,
+		MaxBackoff:            5 * time.Second,
+	}
 
 	cfg.RemoteWriteFlushDeadline = time.Minute
 

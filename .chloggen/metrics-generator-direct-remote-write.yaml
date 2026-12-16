@@ -17,8 +17,10 @@ issues: []
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
   The option and the direct mode are experimental and might change or be removed. The default mode is still `wal`.
-  In direct mode, data that fails to send is retried from a bounded in-memory queue
-  and unsent data is lost if the process crashes. Only remote write protocol 1.0 is supported in direct mode.
+  In direct mode, data that fails to send is retried from an in-memory queue until it is older than
+  `metrics_generator.storage.direct.max_age` (5m by default), and unsent data is lost if the process crashes.
+  The queue is configured with the new `metrics_generator.storage.direct` block; the `queue_config` of the
+  remote write endpoints is not used. Only remote write protocol 1.0 is supported in direct mode.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: csmarchbanks

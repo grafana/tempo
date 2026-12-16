@@ -964,12 +964,35 @@ metrics_generator:
         # How generated metrics are handed to remote write.
         # "wal" appends metrics to a Prometheus Agent WAL on disk, which is then remote written.
         # "direct" remote writes metrics from memory without writing them to disk first.
-        # In direct mode, `path` and `wal` aren't used, only remote write protocol 1.0 is
-        # supported, and data that fails to send is retried from an in-memory queue. The queue
-        # holds up to `capacity * max_shards` samples per endpoint (from the endpoint's
-        # `queue_config`) and drops the oldest collections when it's full. Set
-        # `queue_config.sample_age_limit` to stop retrying data once it's too old to be useful.
+        # In direct mode, `path`, `wal` and the `queue_config` of the remote write endpoints
+        # aren't used, only remote write protocol 1.0 is supported, and data that fails to send
+        # is retried from an in-memory queue. Configure the queue with `direct`.
         [mode: <string> | default = "wal"]
+
+        # EXPERIMENTAL: these options might change or be removed.
+        # Configuration of the in-memory queue used in "direct" mode. It applies to every
+        # remote write endpoint, and each tenant and endpoint has its own queue.
+        direct:
+
+            # How long data is kept while it can't be sent. Data older than this is dropped,
+            # whether it's still queued or being retried. This is the only bound on the size
+            # of the queue, so it also decides how much memory the queue uses while an
+            # endpoint is unavailable.
+            [max_age: <duration> | default = 5m]
+
+            # Number of requests in flight at once, per tenant and endpoint.
+            [max_concurrent_requests: <int> | default = 50]
+
+            # Number of samples, exemplars and native histograms after which a request is sent.
+            [max_samples_per_request: <int> | default = 2000]
+
+            # Minimum and maximum wait between retries of a request. The wait doubles on
+            # every retry.
+            [min_backoff: <duration> | default = 30ms]
+            [max_backoff: <duration> | default = 5s]
+
+            # Retry requests that are answered with HTTP 429 instead of dropping them.
+            [retry_on_rate_limit: <bool> | default = false]
 
         # Path to store the WAL. Each tenant will be stored in its own subdirectory.
         # Not used when mode is "direct".

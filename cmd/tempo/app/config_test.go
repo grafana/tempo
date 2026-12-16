@@ -4,6 +4,9 @@ import (
 	"testing"
 	"time"
 
+	generator_storage "github.com/grafana/tempo/v3/modules/generator/storage"
+	prometheus_config "github.com/prometheus/prometheus/config"
+
 	"github.com/grafana/tempo/v3/modules/blockbuilder"
 	"github.com/grafana/tempo/v3/modules/frontend"
 	"github.com/grafana/tempo/v3/modules/livestore"
@@ -86,6 +89,18 @@ func TestConfig_CheckConfig(t *testing.T) {
 				warnBackendSchedulerPruneAgeLessThanBlocklistPoll,
 				warnPartitionAssigmentCollision,
 			},
+		},
+		{
+			name: "queue_config in direct metrics-generator storage mode",
+			config: func() *Config {
+				cfg := NewDefaultConfig()
+				rwCfg := prometheus_config.DefaultRemoteWriteConfig
+				rwCfg.QueueConfig.MaxShards = 10
+				cfg.Generator.Storage.Mode = generator_storage.ModeDirect
+				cfg.Generator.Storage.RemoteWrite = []prometheus_config.RemoteWriteConfig{rwCfg}
+				return cfg
+			}(),
+			expect: []ConfigWarning{warnGeneratorQueueConfigIgnored},
 		},
 		{
 			name: "hit local backend warnings",

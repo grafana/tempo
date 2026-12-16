@@ -119,18 +119,25 @@ func (s *directTestServer) receivedSeries() []prompb.TimeSeries {
 func (s *directTestServer) remoteWriteConfig() config.RemoteWriteConfig {
 	rwCfg := config.DefaultRemoteWriteConfig
 	rwCfg.URL = &prometheus_common_config.URL{URL: urlMustParse(s.server.URL + "/receive")}
-	rwCfg.QueueConfig.MinBackoff = model.Duration(5 * time.Millisecond)
-	rwCfg.QueueConfig.MaxBackoff = model.Duration(20 * time.Millisecond)
 	return rwCfg
 }
 
 func newTestDirectStorage(t *testing.T, o Overrides, rwCfgs ...config.RemoteWriteConfig) *directStorage {
+	return newTestDirectStorageWithConfig(t, o, func(*DirectConfig) {}, rwCfgs...)
+}
+
+func newTestDirectStorageWithConfig(t *testing.T, o Overrides, configure func(*DirectConfig), rwCfgs ...config.RemoteWriteConfig) *directStorage {
 	var cfg Config
 	cfg.RegisterFlagsAndApplyDefaults("", nil)
 	cfg.Mode = ModeDirect
 	// Kept short: tests that leave the endpoint down wait this long on cleanup.
 	cfg.RemoteWriteFlushDeadline = 250 * time.Millisecond
 	cfg.RemoteWrite = rwCfgs
+	// Tests append with small fixed timestamps, which must not count as too old.
+	cfg.Direct.MaxAge = 100 * 365 * 24 * time.Hour
+	cfg.Direct.MinBackoff = 5 * time.Millisecond
+	cfg.Direct.MaxBackoff = 20 * time.Millisecond
+	configure(&cfg.Direct)
 	require.NoError(t, cfg.Validate())
 
 	s, err := New(&cfg, o, "test-tenant", prometheus.NewRegistry(), nil)
@@ -238,9 +245,9 @@ func TestDirectStorage_exemplarWithoutPrecedingAppend(t *testing.T) {
 
 func TestDirectStorage_splitsRequests(t *testing.T) {
 	server := newDirectTestServer(t)
-	rwCfg := server.remoteWriteConfig()
-	rwCfg.QueueConfig.MaxSamplesPerSend = 2
-	s := newTestDirectStorage(t, &mockOverrides{}, rwCfg)
+	s := newTestDirectStorageWithConfig(t, &mockOverrides{}, func(cfg *DirectConfig) {
+		cfg.MaxSamplesPerRequest = 2
+	}, server.remoteWriteConfig())
 
 	app := s.Appender(context.Background())
 	for i := range 5 {
@@ -309,15 +316,15 @@ func TestDirectStorage_dropsNonRecoverableErrors(t *testing.T) {
 	}{
 		{name: "bad request", status: http.StatusBadRequest},
 		{name: "rate limited", status: http.StatusTooManyRequests},
-		{name: "rate limited with retry_on_http_429", status: http.StatusTooManyRequests, retryOn429: true, expectRetries: true},
+		{name: "rate limited with retry_on_rate_limit", status: http.StatusTooManyRequests, retryOn429: true, expectRetries: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := newDirectTestServer(t)
 			server.setStatus(tt.status)
-			rwCfg := server.remoteWriteConfig()
-			rwCfg.QueueConfig.RetryOnRateLimit = tt.retryOn429
-			s := newTestDirectStorage(t, &mockOverrides{}, rwCfg)
+			s := newTestDirectStorageWithConfig(t, &mockOverrides{}, func(cfg *DirectConfig) {
+				cfg.RetryOnRateLimit = tt.retryOn429
+			}, server.remoteWriteConfig())
 			m := s.endpoints[0].metrics
 
 			appendSample(t, s, "first", 1000, 1)
@@ -342,52 +349,56 @@ func TestDirectStorage_dropsNonRecoverableErrors(t *testing.T) {
 	}
 }
 
-func TestDirectStorage_dropsOldestWhenQueueIsFull(t *testing.T) {
+func TestDirectStorage_dropsQueuedCollectionsOlderThanMaxAge(t *testing.T) {
 	server := newDirectTestServer(t)
 	server.setStatus(http.StatusServiceUnavailable)
-	rwCfg := server.remoteWriteConfig()
-	// Room for two queued samples.
-	rwCfg.QueueConfig.Capacity = 2
-	rwCfg.QueueConfig.MaxShards = 1
-	rwCfg.QueueConfig.MinShards = 1
-	rwCfg.QueueConfig.MaxSamplesPerSend = 1
-	s := newTestDirectStorage(t, &mockOverrides{}, rwCfg)
+	s := newTestDirectStorageWithConfig(t, &mockOverrides{}, func(cfg *DirectConfig) {
+		cfg.MaxAge = time.Minute
+	}, server.remoteWriteConfig())
 	m := s.endpoints[0].metrics
 
-	// The first collection is taken off the queue and retried, it does not count
-	// towards the bound.
-	appendSample(t, s, "in_flight", 1000, 1)
+	now := time.Now()
+
+	// The first collection is taken off the queue and retried.
+	appendSample(t, s, "in_flight", now.UnixMilli(), 1)
 	require.Eventually(t, func() bool { return server.attemptCount() >= 1 }, 5*time.Second, 5*time.Millisecond)
 
-	for i := range 4 {
-		appendSample(t, s, fmt.Sprintf("queued_%d", i), int64(2000+i), 1)
-	}
+	// Not too old yet, so it waits behind the collection that is being retried.
+	appendSample(t, s, "queued_old", now.Add(-50*time.Second).UnixMilli(), 1)
+	requireMetric(t, 2.0, m.pending[0])
 
-	requireMetric(t, 2.0, m.dropped[0].WithLabelValues(dropReasonQueueFull))
-	requireMetric(t, 3.0, m.pending[0])
+	q := s.endpoints[0].queue
+	q.mtx.Lock()
+	q.now = func() time.Time { return now.Add(20 * time.Second) }
+	q.mtx.Unlock()
+
+	// The next collection finds that the queued one aged out and drops it. The
+	// queue holds no more than max_age worth of collections.
+	appendSample(t, s, "queued_new", now.Add(20*time.Second).UnixMilli(), 1)
+	requireMetric(t, 1.0, m.dropped[0].WithLabelValues(dropReasonTooOld))
+	requireMetric(t, 2.0, m.pending[0])
 
 	server.setStatus(http.StatusOK)
-	require.Eventually(t, func() bool { return len(server.receivedSeries()) == 3 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(server.receivedSeries()) == 2 }, 5*time.Second, 10*time.Millisecond)
 
 	var names []string
 	for _, ts := range server.receivedSeries() {
 		names = append(names, seriesName(ts))
 	}
-	// The oldest queued collections were dropped, the newest ones kept.
-	assert.Equal(t, []string{"in_flight", "queued_2", "queued_3"}, names)
+	assert.Equal(t, []string{"in_flight", "queued_new"}, names)
 }
 
-func TestDirectStorage_sampleAgeLimit(t *testing.T) {
+func TestDirectStorage_maxAge(t *testing.T) {
 	server := newDirectTestServer(t)
 	server.setStatus(http.StatusServiceUnavailable)
-	rwCfg := server.remoteWriteConfig()
-	rwCfg.QueueConfig.SampleAgeLimit = model.Duration(time.Minute)
-	s := newTestDirectStorage(t, &mockOverrides{}, rwCfg)
+	s := newTestDirectStorageWithConfig(t, &mockOverrides{}, func(cfg *DirectConfig) {
+		cfg.MaxAge = time.Minute
+	}, server.remoteWriteConfig())
 	m := s.endpoints[0].metrics
 
 	now := time.Now()
 
-	// Too old before the first attempt, never sent.
+	// Too old when it is queued, never sent.
 	appendSample(t, s, "old", now.Add(-2*time.Minute).UnixMilli(), 1)
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(m.dropped[0].WithLabelValues(dropReasonTooOld)) == 1
@@ -654,12 +665,15 @@ func BenchmarkAppender(b *testing.B) {
 			require.NoError(b, err)
 			defer s.Close()
 
+			// Recent, so that direct mode does not drop the data as too old.
+			startMs := time.Now().UnixMilli()
+
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range b.N {
 				app := s.Appender(context.Background())
 				// Timestamps have to increase, the WAL rejects anything else.
-				timeMs := int64(i+1) * 1000
+				timeMs := startMs + int64(i)*1000
 				for _, l := range lbls {
 					if _, err := app.Append(0, l, timeMs, float64(i)); err != nil {
 						b.Fatal(err)
@@ -679,9 +693,9 @@ func BenchmarkAppender(b *testing.B) {
 // arrive in order.
 func TestDirectStorage_keepsSamplesOfSeriesTogether(t *testing.T) {
 	server := newDirectTestServer(t)
-	rwCfg := server.remoteWriteConfig()
-	rwCfg.QueueConfig.MaxSamplesPerSend = 1
-	s := newTestDirectStorage(t, &mockOverrides{}, rwCfg)
+	s := newTestDirectStorageWithConfig(t, &mockOverrides{}, func(cfg *DirectConfig) {
+		cfg.MaxSamplesPerRequest = 1
+	}, server.remoteWriteConfig())
 
 	app := s.Appender(context.Background())
 	for _, name := range []string{"a", "b"} {

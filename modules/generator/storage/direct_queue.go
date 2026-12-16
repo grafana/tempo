@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	prometheus_config "github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/storage/remote"
 )
 
@@ -26,6 +25,15 @@ type directRequest struct {
 // concurrently.
 type directCollection []*directRequest
 
+// newestTimestampMs is the highest timestamp of any sample in the collection.
+func (c directCollection) newestTimestampMs() int64 {
+	var newest int64
+	for _, r := range c {
+		newest = max(newest, r.newestTimestampMs)
+	}
+	return newest
+}
+
 func (c directCollection) counts() requestCounts {
 	var total requestCounts
 	for _, r := range c {
@@ -40,24 +48,23 @@ func (c directCollection) counts() requestCounts {
 // Collections are sent one at a time: the next collection only starts once every
 // request of the previous one has been sent or dropped, so a series is never sent
 // out of order. Requests that fail with a recoverable error are retried until they
-// succeed, they exceed the sample age limit, or the queue is stopped.
+// succeed, they are older than max_age, or the queue is stopped.
 //
 // While the endpoint is unavailable new collections keep queueing. The queue is
-// bounded by maxPendingUnits: over that the oldest queued collections are dropped,
-// keeping the newest data.
+// bounded by max_age alone: a queued collection that is older than that is dropped
+// when the next collection arrives, or when the sender gets to it, so the queue
+// holds about max_age worth of collections. How much memory that is depends on the
+// size of the tenant's collections and on its collection interval.
 type directQueue struct {
 	logger  *slog.Logger
 	metrics *directMetrics
-	cfg     prometheus_config.QueueConfig
+	cfg     DirectConfig
 
 	client atomic.Pointer[remote.WriteClient]
 
-	mtx          sync.Mutex
-	pending      []directCollection
-	pendingUnits int
-	closed       bool
-
-	maxPendingUnits int
+	mtx     sync.Mutex
+	pending []directCollection
+	closed  bool
 
 	// wake signals the sender that the queue changed.
 	wake chan struct{}
@@ -70,21 +77,18 @@ type directQueue struct {
 	now func() time.Time
 }
 
-func newDirectQueue(cfg prometheus_config.QueueConfig, client remote.WriteClient, metrics *directMetrics, logger *slog.Logger) *directQueue {
+func newDirectQueue(cfg DirectConfig, client remote.WriteClient, metrics *directMetrics, logger *slog.Logger) *directQueue {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	q := &directQueue{
 		logger:  logger,
 		metrics: metrics,
 		cfg:     cfg,
-		// Same bound as the Prometheus queue manager: capacity per shard times the
-		// maximum number of shards.
-		maxPendingUnits: max(cfg.Capacity*cfg.MaxShards, cfg.MaxSamplesPerSend),
-		wake:            make(chan struct{}, 1),
-		ctx:             ctx,
-		cancel:          cancel,
-		done:            make(chan struct{}),
-		now:             time.Now,
+		wake:    make(chan struct{}, 1),
+		ctx:     ctx,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		now:     time.Now,
 	}
 	q.setClient(client)
 
@@ -112,23 +116,22 @@ func (q *directQueue) enqueue(c directCollection) bool {
 	}
 
 	q.pending = append(q.pending, c)
-	q.pendingUnits += counts.units()
 	q.metrics.enqueued(counts)
 
-	// Make room by dropping the oldest collections. The newest one is always kept.
+	// Drop the queued collections that aged out while waiting for their turn. This
+	// is what bounds the queue while the endpoint is slow or unavailable.
 	var dropped requestCounts
-	for q.pendingUnits > q.maxPendingUnits && len(q.pending) > 1 {
-		oldest := q.pending[0].counts()
+	oldestMs := q.now().Add(-q.cfg.MaxAge).UnixMilli()
+	for len(q.pending) > 0 && q.pending[0].newestTimestampMs() < oldestMs {
+		dropped.add(q.pending[0].counts())
 		q.pending[0] = nil
 		q.pending = q.pending[1:]
-		q.pendingUnits -= oldest.units()
-		dropped.add(oldest)
 	}
 	q.mtx.Unlock()
 
 	if dropped.units() > 0 {
-		q.metrics.droppedRequest(dropped, dropReasonQueueFull)
-		q.logger.Warn("remote write queue is full, dropped the oldest collections",
+		q.metrics.droppedRequest(dropped, dropReasonTooOld)
+		q.logger.Warn("dropped queued collections that are older than max_age",
 			"samples", dropped.samples, "exemplars", dropped.exemplars, "histograms", dropped.histograms)
 	}
 
@@ -187,7 +190,6 @@ func (q *directQueue) dequeue() (directCollection, bool) {
 				abandoned.add(c.counts())
 			}
 			q.pending = nil
-			q.pendingUnits = 0
 			q.mtx.Unlock()
 
 			if abandoned.units() > 0 {
@@ -199,7 +201,6 @@ func (q *directQueue) dequeue() (directCollection, bool) {
 			c := q.pending[0]
 			q.pending[0] = nil
 			q.pending = q.pending[1:]
-			q.pendingUnits -= c.counts().units()
 			q.mtx.Unlock()
 			return c, true
 		}
@@ -217,10 +218,11 @@ func (q *directQueue) dequeue() (directCollection, bool) {
 	}
 }
 
-// sendCollection sends all requests of a collection, at most max_shards at a time,
-// and returns once each of them is sent or dropped.
+// sendCollection sends all requests of a collection, at most
+// max_concurrent_requests at a time, and returns once each of them is sent or
+// dropped.
 func (q *directQueue) sendCollection(c directCollection) {
-	sem := make(chan struct{}, max(1, min(len(c), q.cfg.MaxShards)))
+	sem := make(chan struct{}, max(1, min(len(c), q.cfg.MaxConcurrentRequests)))
 
 	var wg sync.WaitGroup
 	for _, r := range c {
@@ -245,8 +247,7 @@ func (q *directQueue) currentTime() time.Time {
 
 // send sends a single request, retrying recoverable errors with backoff.
 func (q *directQueue) send(r *directRequest) {
-	backoff := time.Duration(q.cfg.MinBackoff)
-	ageLimit := time.Duration(q.cfg.SampleAgeLimit)
+	backoff := q.cfg.MinBackoff
 
 	for attempt := 0; ; attempt++ {
 		if q.ctx.Err() != nil {
@@ -254,9 +255,9 @@ func (q *directQueue) send(r *directRequest) {
 			return
 		}
 
-		// All samples of a collection share a timestamp, so the age limit is applied
-		// to the request as a whole instead of filtering individual samples.
-		if ageLimit > 0 && q.currentTime().Sub(time.UnixMilli(r.newestTimestampMs)) > ageLimit {
+		// All samples of a collection share a timestamp, so max_age is applied to the
+		// request as a whole instead of filtering individual samples.
+		if q.currentTime().Sub(time.UnixMilli(r.newestTimestampMs)) > q.cfg.MaxAge {
 			q.metrics.droppedRequest(r.counts, dropReasonTooOld)
 			return
 		}
@@ -291,6 +292,6 @@ func (q *directQueue) send(r *directRequest) {
 			timer.Stop()
 		}
 
-		backoff = min(backoff*2, time.Duration(q.cfg.MaxBackoff))
+		backoff = min(backoff*2, q.cfg.MaxBackoff)
 	}
 }
