@@ -182,9 +182,10 @@ func TestVersionedConditionalWrites(t *testing.T) {
 
 	testVersioned(t, fakeConfig(server))
 
-	// the first write of testVersioned probed the bucket, which refused the probe and the second
-	// write, and honoured the first
-	assert.Equal(t, 1, bucket.conditionalPuts())
+	// the first write of testVersioned probed the bucket. Of the probe, the bucket honoured the
+	// If-None-Match request that created the probe object and refused the others. It honoured the
+	// first write of testVersioned and refused the second.
+	assert.Equal(t, 2, bucket.conditionalPuts())
 }
 
 // TestVersionedConflictWithNewSession tests that a session created during a conditional write

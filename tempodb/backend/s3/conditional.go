@@ -83,8 +83,8 @@ func (rw *readerWriter) ensureProbed(ctx context.Context, keypath backend.KeyPat
 	}
 }
 
-// probeConditionalWrites checks if the backend honors the If-Match header of PutObject, with an
-// object next to the objects at keypath. If it can't tell, the support stays unknown, or stays
+// probeConditionalWrites checks if the backend honors the If-Match and If-None-Match headers of
+// PutObject, with an object next to the objects at keypath. If it can't tell, the support stays unknown, or stays
 // unsupported until the next recheck.
 func (rw *readerWriter) probeConditionalWrites(ctx context.Context, keypath backend.KeyPath) {
 	result, msg, err := rw.sendProbe(ctx, keypath)
@@ -110,34 +110,86 @@ func (rw *readerWriter) probeConditionalWrites(ctx context.Context, keypath back
 	}
 }
 
-// sendProbe writes a probe object with an If-Match header of an ETag no object has, and returns
-// whether the backend honored it with a message for the logs.
+// sendProbe checks the preconditions WriteVersioned sends with a probe object, and returns whether
+// the backend honored them with a message for the logs. It writes the object with an If-Match
+// header of an ETag no object has, which must fail. Then it creates the object with an If-None-Match
+// header, and writes it again with the same header, which must fail.
 func (rw *readerWriter) sendProbe(ctx context.Context, keypath backend.KeyPath) (conditionalWriteSupport, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
 	name := backend.ObjectFileName(backend.KeyPathWithPrefix(keypath, rw.cfg.Prefix), probeObjectPrefix+uuid.NewString())
 
-	opts := getPutObjectOptions(rw)
-	opts.DisableMultipart = true
-	opts.SetMatchETag(strings.ReplaceAll(uuid.NewString(), "-", ""))
-
-	const body = "probe"
-	_, err := rw.core.Client.PutObject(ctx, rw.cfg.Bucket, name, strings.NewReader(body), int64(len(body)), opts)
-
-	resp, isResponse := errorResponse(err)
-	switch {
-	case isResponse && isPreconditionFailure(resp):
-		return conditionalWritesSupported, "s3 backend supports conditional writes", nil
-	case err == nil:
+	// mayExist is set once a request may have created the object, deleting a missing object succeeds
+	mayExist := false
+	defer func() {
+		if !mayExist {
+			return
+		}
+		// the probe may have timed out
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeTimeout)
+		defer cancel()
 		if err := rw.core.RemoveObject(ctx, rw.cfg.Bucket, name, minio.RemoveObjectOptions{}); err != nil {
 			level.Warn(rw.logger).Log("msg", "failed to delete the conditional write probe object", "object", name, "err", err)
 		}
-		return conditionalWritesUnsupported, "s3 backend ignores conditional write headers, versioned writes are best-effort", nil
+	}()
+
+	put := func(precondition func(*minio.PutObjectOptions)) error {
+		opts := getPutObjectOptions(rw)
+		opts.DisableMultipart = true
+		precondition(&opts)
+
+		const body = "probe"
+		_, err := rw.core.Client.PutObject(ctx, rw.cfg.Bucket, name, strings.NewReader(body), int64(len(body)), opts)
+		if err == nil {
+			mayExist = true
+		}
+		return err
+	}
+	ifMatch := func(opts *minio.PutObjectOptions) {
+		opts.SetMatchETag(strings.ReplaceAll(uuid.NewString(), "-", ""))
+	}
+	ifNoneMatch := func(opts *minio.PutObjectOptions) {
+		opts.SetMatchETagExcept("*")
+	}
+
+	const unknown = "could not determine if the s3 backend supports conditional writes, versioned writes are best-effort"
+
+	// the object doesn't exist
+	err := put(ifMatch)
+	resp, isResponse := errorResponse(err)
+	switch {
+	case err == nil:
+		return conditionalWritesUnsupported, "s3 backend ignores If-Match headers, versioned writes are best-effort", nil
 	case isResponse && isNotImplemented(resp):
-		return conditionalWritesUnsupported, "s3 backend rejects conditional write headers, versioned writes are best-effort", err
+		return conditionalWritesUnsupported, "s3 backend rejects If-Match headers, versioned writes are best-effort", err
+	case !isResponse || !isPreconditionFailure(resp):
+		return conditionalWritesUnknown, unknown, err
+	}
+
+	// the object doesn't exist, so it's created. If the response is lost, the retry fails.
+	mayExist = true
+	err = put(ifNoneMatch)
+	resp, isResponse = errorResponse(err)
+	switch {
+	case isResponse && isNotImplemented(resp):
+		return conditionalWritesUnsupported, "s3 backend rejects If-None-Match headers, versioned writes are best-effort", err
+	case err != nil:
+		return conditionalWritesUnknown, unknown, err
+	}
+
+	// the object exists
+	err = put(ifNoneMatch)
+	resp, isResponse = errorResponse(err)
+	switch {
+	case err == nil:
+		return conditionalWritesUnsupported, "s3 backend ignores If-None-Match headers, versioned writes are best-effort", nil
+	case isResponse && resp.StatusCode == http.StatusPreconditionFailed:
+		return conditionalWritesSupported, "s3 backend supports conditional writes", nil
+	case isResponse && isNotImplemented(resp):
+		return conditionalWritesUnsupported, "s3 backend rejects If-None-Match headers, versioned writes are best-effort", err
 	default:
-		return conditionalWritesUnknown, "could not determine if the s3 backend supports conditional writes, versioned writes are best-effort", err
+		return conditionalWritesUnknown, unknown, err
 	}
 }
 

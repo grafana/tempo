@@ -64,6 +64,8 @@ type fakeConditionalS3 struct {
 	failGets bool
 	// probeDelay delays the response to probes, so requests overlap with them
 	probeDelay time.Duration
+	// noneMatchMode, if set, is how requests with an If-None-Match header are treated, instead of mode
+	noneMatchMode *conditionalMode
 }
 
 func newFakeConditionalS3(t *testing.T, mode conditionalMode) (*fakeConditionalS3, *Config) {
@@ -94,6 +96,12 @@ func (f *fakeConditionalS3) setFailGets(fail bool) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	f.failGets = fail
+}
+
+func (f *fakeConditionalS3) setNoneMatchMode(mode conditionalMode) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	f.noneMatchMode = &mode
 }
 
 func (f *fakeConditionalS3) setProbeDelay(delay time.Duration) {
@@ -181,19 +189,23 @@ func (f *fakeConditionalS3) put(w http.ResponseWriter, r *http.Request, key stri
 
 	ifMatch, ifNoneMatch := r.Header.Get("If-Match"), r.Header.Get("If-None-Match")
 	if ifMatch != "" || ifNoneMatch != "" {
+		mode := f.mode
+		if ifNoneMatch != "" && f.noneMatchMode != nil {
+			mode = *f.noneMatchMode
+		}
 		current, exists := f.objects[key]
-		evaluate := f.mode == modeHonour || f.mode == modeLoseResponse
+		evaluate := mode == modeHonour || mode == modeLoseResponse
 		switch {
-		case f.mode == modeNotImplemented:
+		case mode == modeNotImplemented:
 			writeFakeError(w, http.StatusNotImplemented, "NotImplemented")
 			return
-		case f.mode == modeBadRequest:
+		case mode == modeBadRequest:
 			writeFakeError(w, http.StatusBadRequest, "InvalidArgument")
 			return
-		case f.mode == modeForbidden:
+		case mode == modeForbidden:
 			writeFakeError(w, http.StatusForbidden, "AccessDenied")
 			return
-		case f.mode == modeConflict:
+		case mode == modeConflict:
 			writeFakeError(w, http.StatusConflict, "ConditionalRequestConflict")
 			return
 		case evaluate && ifNoneMatch == "*" && exists:
@@ -280,14 +292,15 @@ func isProbe(req recordedRequest) bool {
 	return strings.Contains(req.key, probeObjectPrefix)
 }
 
-func probePuts(f *fakeConditionalS3) []recordedRequest {
-	var out []recordedRequest
+// probes returns the number of probes, each with its own probe object.
+func probes(f *fakeConditionalS3) int {
+	keys := map[string]struct{}{}
 	for _, put := range f.recorded(http.MethodPut) {
 		if isProbe(put) {
-			out = append(out, put)
+			keys[put.key] = struct{}{}
 		}
 	}
-	return out
+	return len(keys)
 }
 
 func writePuts(f *fakeConditionalS3) []recordedRequest {
@@ -301,22 +314,94 @@ func writePuts(f *fakeConditionalS3) []recordedRequest {
 }
 
 func TestProbeConditionalWrites(t *testing.T) {
+	const (
+		ifMatch     = "If-Match"
+		ifNoneMatch = "If-None-Match"
+	)
+
 	tests := []struct {
-		name          string
-		mode          conditionalMode
+		name string
+		mode conditionalMode
+		// noneMatchMode is how the backend treats If-None-Match, if it differs from mode
+		noneMatchMode *conditionalMode
 		expected      conditionalWriteSupport
+		// expectedPuts is the precondition header of each request of the probe
+		expectedPuts  []string
 		expectDeletes int
 	}{
-		{name: "backend honours the precondition", mode: modeHonour, expected: conditionalWritesSupported},
-		{name: "backend ignores the precondition", mode: modeIgnore, expected: conditionalWritesUnsupported, expectDeletes: 1},
-		{name: "backend returns not implemented", mode: modeNotImplemented, expected: conditionalWritesUnsupported},
-		{name: "backend returns bad request", mode: modeBadRequest, expected: conditionalWritesUnknown},
-		{name: "unexpected error", mode: modeForbidden, expected: conditionalWritesUnknown},
+		{
+			name:          "backend honours both preconditions",
+			mode:          modeHonour,
+			expected:      conditionalWritesSupported,
+			expectedPuts:  []string{ifMatch, ifNoneMatch, ifNoneMatch},
+			expectDeletes: 1,
+		},
+		{
+			name:          "backend ignores If-Match",
+			mode:          modeIgnore,
+			expected:      conditionalWritesUnsupported,
+			expectedPuts:  []string{ifMatch},
+			expectDeletes: 1,
+		},
+		{
+			name:         "backend rejects If-Match with not implemented",
+			mode:         modeNotImplemented,
+			expected:     conditionalWritesUnsupported,
+			expectedPuts: []string{ifMatch},
+		},
+		{
+			name:         "backend rejects If-Match with bad request",
+			mode:         modeBadRequest,
+			expected:     conditionalWritesUnknown,
+			expectedPuts: []string{ifMatch},
+		},
+		{
+			name:         "unexpected error for If-Match",
+			mode:         modeForbidden,
+			expected:     conditionalWritesUnknown,
+			expectedPuts: []string{ifMatch},
+		},
+		{
+			name:          "backend honours If-Match but ignores If-None-Match",
+			mode:          modeHonour,
+			noneMatchMode: ptrTo(modeIgnore),
+			expected:      conditionalWritesUnsupported,
+			expectedPuts:  []string{ifMatch, ifNoneMatch, ifNoneMatch},
+			expectDeletes: 1,
+		},
+		{
+			name:          "backend honours If-Match but rejects If-None-Match with not implemented",
+			mode:          modeHonour,
+			noneMatchMode: ptrTo(modeNotImplemented),
+			expected:      conditionalWritesUnsupported,
+			expectedPuts:  []string{ifMatch, ifNoneMatch},
+			expectDeletes: 1,
+		},
+		{
+			name:          "backend honours If-Match but rejects If-None-Match with bad request",
+			mode:          modeHonour,
+			noneMatchMode: ptrTo(modeBadRequest),
+			expected:      conditionalWritesUnknown,
+			expectedPuts:  []string{ifMatch, ifNoneMatch},
+			expectDeletes: 1,
+		},
+		{
+			// the request that creates the probe object is applied but its response is lost, the
+			// retry fails because the object exists
+			name:          "response of the request that creates the object is lost",
+			mode:          modeLoseResponse,
+			expected:      conditionalWritesUnknown,
+			expectedPuts:  []string{ifMatch, ifNoneMatch, ifNoneMatch},
+			expectDeletes: 1,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cfg := newFakeConditionalS3(t, tc.mode)
+			if tc.noneMatchMode != nil {
+				f.setNoneMatchMode(*tc.noneMatchMode)
+			}
 			rw := newTestVersionedReaderWriter(t, cfg)
 			f.reset()
 
@@ -324,18 +409,31 @@ func TestProbeConditionalWrites(t *testing.T) {
 			assert.Equal(t, tc.expected, rw.support())
 
 			puts := f.recorded(http.MethodPut)
-			require.Len(t, puts, 1)
+			require.Len(t, puts, len(tc.expectedPuts))
 			prefix := conditionalPrefix + "/overrides/tenant/" + probeObjectPrefix
 			assert.True(t, strings.HasPrefix(puts[0].key, prefix), "probe key %q is not next to the written object", puts[0].key)
-			assert.Regexp(t, `^"[0-9a-f]{32}"$`, puts[0].header.Get("If-Match"))
-			assert.Empty(t, puts[0].header.Get("If-None-Match"))
+			for i, header := range tc.expectedPuts {
+				assert.Equal(t, puts[0].key, puts[i].key, "the probe uses a single object")
+				switch header {
+				case ifMatch:
+					assert.Regexp(t, `^"[0-9a-f]{32}"$`, puts[i].header.Get(ifMatch), "request %d", i)
+					assert.Empty(t, puts[i].header.Get(ifNoneMatch), "request %d", i)
+				case ifNoneMatch:
+					assert.Equal(t, "*", puts[i].header.Get(ifNoneMatch), "request %d", i)
+					assert.Empty(t, puts[i].header.Get(ifMatch), "request %d", i)
+				}
+			}
 
-			// the probe object only exists when the backend ignored the precondition, and is cleaned up
+			// the probe object is deleted once a request of the probe may have created it
 			assert.Len(t, f.recorded(http.MethodDelete), tc.expectDeletes)
 			_, exists := f.object(puts[0].key)
 			assert.False(t, exists, "probe object was left behind")
 		})
 	}
+}
+
+func ptrTo[T any](v T) *T {
+	return &v
 }
 
 func TestNewVersionedReaderWriterDoesNotProbe(t *testing.T) {
@@ -364,14 +462,17 @@ func TestWriteVersionedProbesOnFirstWrite(t *testing.T) {
 	assert.Equal(t, conditionalWritesSupported, rw.support())
 
 	puts := f.recorded(http.MethodPut)
-	require.Len(t, puts, 2)
+	require.NotEmpty(t, puts)
 	assert.True(t, strings.HasPrefix(puts[0].key, conditionalPrefix+"/overrides/tenant/"+probeObjectPrefix), "first request is not the probe: %q", puts[0].key)
-	assert.Equal(t, key, puts[1].key)
-	assert.Equal(t, "*", puts[1].header.Get("If-None-Match"))
+	assert.Equal(t, 1, probes(f))
+	writes := writePuts(f)
+	require.Len(t, writes, 1)
+	assert.Equal(t, key, writes[0].key)
+	assert.Equal(t, "*", writes[0].header.Get("If-None-Match"))
 
 	_, err = rw.WriteVersioned(ctx, name, keypath, strings.NewReader(`{"a":1}`), 7, v1)
 	require.NoError(t, err)
-	assert.Len(t, probePuts(f), 1, "the backend is only probed once")
+	assert.Equal(t, 1, probes(f), "the backend is only probed once")
 	assert.Len(t, writePuts(f), 2)
 }
 
@@ -397,7 +498,7 @@ func TestWriteVersionedSharesUnclearProbe(t *testing.T) {
 	}
 	wg.Wait()
 
-	assert.Len(t, probePuts(f), 1, "the writes didn't share the probe")
+	assert.Equal(t, 1, probes(f), "the writes didn't share the probe")
 	assert.Len(t, writePuts(f), 20)
 	assert.Equal(t, conditionalWritesUnknown, rw.support())
 }
@@ -442,7 +543,7 @@ func TestWriteVersionedProbesOnce(t *testing.T) {
 	}
 	wg.Wait()
 
-	assert.Len(t, probePuts(f), 1)
+	assert.Equal(t, 1, probes(f))
 	assert.Len(t, writePuts(f), 20)
 	assert.Equal(t, conditionalWritesSupported, rw.support())
 }
@@ -648,7 +749,7 @@ func TestWriteVersionedFallsBackWhenProbeFails(t *testing.T) {
 			require.ErrorIs(t, err, backend.ErrVersionDoesNotMatch)
 
 			assert.Equal(t, tc.expected, rw.support())
-			assert.Len(t, probePuts(f), tc.expectProbes)
+			assert.Equal(t, tc.expectProbes, probes(f))
 			for _, put := range writePuts(f) {
 				assert.Empty(t, put.header.Get("If-Match"))
 				assert.Empty(t, put.header.Get("If-None-Match"))
@@ -678,7 +779,7 @@ func TestWriteVersionedFallsBackWhenRejected(t *testing.T) {
 	// the next request uses the fallback, without probing the backend again
 	v1, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.NoError(t, err)
-	assert.Empty(t, probePuts(f))
+	assert.Zero(t, probes(f))
 
 	stored, ok := f.object(key)
 	require.True(t, ok)
@@ -692,10 +793,10 @@ func TestWriteVersionedFallsBackWhenRejected(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, conditionalWritesSupported, rw.support())
 
-	puts := f.recorded(http.MethodPut)
-	require.Len(t, puts, 2)
-	assert.True(t, isProbe(puts[0]))
-	assert.Equal(t, `"`+string(v1)+`"`, puts[1].header.Get("If-Match"))
+	assert.Equal(t, 1, probes(f))
+	writes := writePuts(f)
+	require.Len(t, writes, 1)
+	assert.Equal(t, `"`+string(v1)+`"`, writes[0].header.Get("If-Match"))
 }
 
 func TestWriteVersionedRechecksUnsupported(t *testing.T) {
@@ -711,7 +812,7 @@ func TestWriteVersionedRechecksUnsupported(t *testing.T) {
 	version, err := rw.WriteVersioned(ctx, name, keypath, strings.NewReader("{}"), 2, backend.VersionNew)
 	require.NoError(t, err)
 	require.Equal(t, conditionalWritesUnsupported, rw.support())
-	require.Len(t, probePuts(f), 1)
+	require.Equal(t, 1, probes(f))
 
 	write := func(body string) {
 		t.Helper()
@@ -722,7 +823,7 @@ func TestWriteVersionedRechecksUnsupported(t *testing.T) {
 	// the backend isn't probed again within the interval
 	f.setMode(modeHonour)
 	write(`{"a":1}`)
-	assert.Len(t, probePuts(f), 1)
+	assert.Equal(t, 1, probes(f))
 	assert.Equal(t, conditionalWritesUnsupported, rw.support())
 
 	// a recheck that can't tell keeps the backend unsupported until the next recheck
@@ -730,19 +831,19 @@ func TestWriteVersionedRechecksUnsupported(t *testing.T) {
 	f.setMode(modeForbidden)
 	checkedAt := rw.conditionalWrites.checkedAt.Load()
 	write(`{"b":2}`)
-	assert.Len(t, probePuts(f), 2)
+	assert.Equal(t, 2, probes(f))
 	assert.Equal(t, conditionalWritesUnsupported, rw.support())
 	assert.Greater(t, rw.conditionalWrites.checkedAt.Load(), checkedAt)
 
 	rw.conditionalWrites.recheckInterval = time.Hour
 	f.setMode(modeHonour)
 	write(`{"c":3}`)
-	assert.Len(t, probePuts(f), 2)
+	assert.Equal(t, 2, probes(f))
 
 	// a recheck finds the backend supports conditional writes
 	rw.conditionalWrites.recheckInterval = 0
 	write(`{"d":4}`)
-	assert.Len(t, probePuts(f), 3)
+	assert.Equal(t, 3, probes(f))
 	assert.Equal(t, conditionalWritesSupported, rw.support())
 	puts := writePuts(f)
 	assert.NotEmpty(t, puts[len(puts)-1].header.Get("If-Match"))
