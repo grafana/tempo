@@ -248,6 +248,42 @@ var queryRangeTestCases = []struct {
 		expectedL2: rateOverIntervals(2, 0, 0, 0, 0),
 	},
 	{
+		name:       "rate_with_event_nil_check", // only odd spans omit event.attr_b
+		req:        requestWithDefaultRange(`{ event.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_event_and_nil_check",
+		req:        requestWithDefaultRange(`{ event:name = "event_a" && event.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_event_or_nil_check",
+		req:        requestWithDefaultRange(`{ event:name = "event_a" && (event.attr_a != "A" || event.attr_b = nil || event.attr_b = false) } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_link_nil_check", // only odd spans omit link.attr_b
+		req:        requestWithDefaultRange(`{ link.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_link_and_nil_check",
+		req:        requestWithDefaultRange(`{ link.attr_a = "A" && link.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_link_or_nil_check",
+		req:        requestWithDefaultRange(`{ link.attr_a = "A" && (link.attr_a != "A" || link.attr_b = nil || link.attr_b = "other") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
 		name: "rate_with_rootservice_filter",
 		req:  requestWithDefaultRange(`{ rootServiceName="even" } | rate()`),
 		expectedL1: []*tempopb.TimeSeries{
@@ -2924,10 +2960,28 @@ func TestTempoDBQueryRange(t *testing.T) {
 		// Duration is i seconds
 		sp.EndTimeUnixNano = sp.StartTimeUnixNano + uint64(i*int(time.Second))
 
-		// Service name
+		// Deterministic events and links, attributes set per even and odd.
+		sp.Events = []*v1.Span_Event{{
+			Name:         "event_a",
+			TimeUnixNano: sp.StartTimeUnixNano,
+			Attributes: []*common_v1.KeyValue{
+				tempopb.MakeKeyValueStringPtr("attr_a", "A"),
+			},
+		}}
+		sp.Links = []*v1.Span_Link{{
+			TraceId: tid,
+			SpanId:  sp.SpanId,
+			Attributes: []*common_v1.KeyValue{
+				tempopb.MakeKeyValueStringPtr("attr_a", "A"),
+			},
+		}}
+
+		// Service name, plus deterministic events and links (even spans set attr_b, odd spans omit it)
 		var svcName string
 		if i%2 == 0 {
 			svcName = "even"
+			sp.Events[0].Attributes = append(sp.Events[0].Attributes, boolKV("attr_b"))
+			sp.Links[0].Attributes = append(sp.Links[0].Attributes, tempopb.MakeKeyValueStringPtr("attr_b", "B"))
 		} else {
 			svcName = "odd"
 		}

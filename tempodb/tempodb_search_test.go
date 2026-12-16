@@ -361,11 +361,20 @@ func traceQLNilRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.TraceSea
 
 	searchesThatMatch = append(searchesThatMatch, []*tempopb.SearchRequest{
 		{Query: "{ resource.service.name = `MyService` && instrumentation.foobar=nil }"},
+		{Query: "{ event:name = `event name` && event.foobar=nil }"},
+		{Query: "{ event:name = `event name` && (event.exception.message != `random error` || event.foobar=nil) }"},
+		{Query: "{ link.relation = `child-of` && link.foobar=nil }"},
+		{Query: "{ link.relation = `child-of` && (link.relation != `child-of` || link.foobar=nil) }"},
 	}...)
 
 	searchesThatDontMatch := []*tempopb.SearchRequest{
 		{Query: "{ resource.service.name = `MyService` && resource.bat=nil }"},
 		{Query: "{ span:name = `RootSpan` && span.foo=nil }"},
+		{Query: "{ event:name = `event name` && event.exception.message=nil }"},
+		{Query: "{ event:name = `event name` && event.event-dedicated.01=nil }"},
+		{Query: "{ event:name = `event name` && (event.exception.message != `random error` || event.exception.message=nil) }"},
+		{Query: "{ link.relation = `child-of` && link.relation=nil }"},
+		{Query: "{ link.relation = `child-of` && (link.relation != `child-of` || link.relation=nil) }"},
 	}
 
 	for _, req := range searchesThatMatch {

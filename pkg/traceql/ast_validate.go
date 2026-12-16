@@ -271,6 +271,15 @@ func (o *BinaryOperation) validate() error {
 		}
 	}
 
+	// Comparing a static-boolean && can evaluate to true even when every referenced attribute
+	// is absent (e.g. `{ (span.foo = "bar" && false) = false }`, `{ !((span.foo = "bar" && false) = true) }`).
+	switch o.Op {
+	case OpEqual, OpNotEqual, OpIn, OpNotIn:
+		if containsStaticAnd(o.LHS) || containsStaticAnd(o.RHS) {
+			return newUnsupportedError("static boolean in AND comparison")
+		}
+	}
+
 	// this condition may not be possible to hit since it's not parseable.
 	// however, if we did somehow end up this situation, it would be good to return
 	// a reasonable error
@@ -350,8 +359,6 @@ func (o UnaryOperation) validate() error {
 				return fmt.Errorf("%s=nil is not valid because resource.service.name cannot be nil", attr.String())
 			case attr.Scope == AttributeScopeNone:
 				return newUnsupportedError("unscoped attribute nil check")
-			case attr.isEventOrLink():
-				return newUnsupportedError("event or link attribute nil check")
 			}
 		}
 	}
@@ -375,6 +382,23 @@ func containsEventOrLinkAttr(e FieldExpression) bool {
 	return false
 }
 
+func isStaticAnd(e *BinaryOperation) bool {
+	return e.Op == OpAnd && e.referencesSpan() && (!e.LHS.referencesSpan() || !e.RHS.referencesSpan())
+}
+
+func containsStaticAnd(e FieldExpression) bool {
+	switch e := e.(type) {
+	case *BinaryOperation:
+		if isStaticAnd(e) {
+			return true
+		}
+		return containsStaticAnd(e.LHS) || containsStaticAnd(e.RHS)
+	case UnaryOperation:
+		return containsStaticAnd(e.Expression)
+	}
+	return false
+}
+
 // containsNegatedStaticAnd reports whether e (under the given negation parity) contains a
 // negated && with a static operand and a span reference, e.g. `!(span.foo = "bar" && false)`.
 // Under De Morgan's law that becomes an || with a static boolean, and under 3VL a static false
@@ -383,10 +407,8 @@ func containsEventOrLinkAttr(e FieldExpression) bool {
 func containsNegatedStaticAnd(e FieldExpression, negated bool) bool {
 	switch e := e.(type) {
 	case *BinaryOperation:
-		if negated && e.Op == OpAnd && e.referencesSpan() {
-			if !e.LHS.referencesSpan() || !e.RHS.referencesSpan() {
-				return true
-			}
+		if negated && isStaticAnd(e) {
+			return true
 		}
 		if e.Op == OpAnd || e.Op == OpOr {
 			return containsNegatedStaticAnd(e.LHS, negated) || containsNegatedStaticAnd(e.RHS, negated)

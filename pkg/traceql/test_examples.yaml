@@ -331,6 +331,8 @@ valid:
   - '{ !(span.foo != nil) }'
   - '{ !(span.foo = nil) }'
   - '{ !(!(span.foo = nil)) }'
+  - '{ event.exception.message = nil }'
+  - '{ link.rel = nil }'
   - '{ !(!(span.a > 1 || span.b > 1)) }'
   - '{ !(!(span.a = span.b || span.c = span.d)) }'
   - '{ !(.foo = nil) }'
@@ -588,7 +590,9 @@ unsupported:
   - '{ 5 >= span.num }'
   - '{ !(2s < duration) }'
   - '{ !("test" != .c || ((true && .b) || 3 < .a)) }'
-  # static boolean in OR expressions (and negated AND expressions) - will be valid when supported
+  # static boolean in OR expressions, negated AND expressions, and AND comparisons - will be valid when supported
+  # blocked because static true/false can match spans missing every referenced attribute, so fetch would need
+  # to push down a match-all predicate (such as StartTime) and currently does not
   - '{ .a || true }'
   - '{ true || .a }'
   - '{ false || .a }'
@@ -598,13 +602,17 @@ unsupported:
   - '{ !(false && span.foo = "bar") }'
   - '{ !((span.foo = "bar" && false) || span.baz = "x") }'
   - '{ !(!(!(span.foo = "bar" && false))) }'
+  - '{ !((span.foo = "bar" && false) = true) }'
+  - '{ (span.foo = "bar" && false) = false }'
+  - '{ false = (span.foo = "bar" && false) }'
+  - '{ (span.foo = "bar" && false) != true }'
+  - '{ (span.foo = "bar" && false) = (span.baz = "qux" && false) }'
+  - '{ ((span.foo = "bar" && false) || span.baz = "x") = false }'
   # spanset filter after select - will be valid when supported
   - '{} | select(span.foo) | { span.foo = "bar" }'
   - '{ name != "" } | select(span.foo) | { !(span.foo = "bar") }'
   - '{ name != "" } | select(span.foo) | { span.foo = nil }'
-  # event and link negations (!) and nil checks - will be valid when supported
-  - '{ event.exception.message = nil }'
-  - '{ link.rel = nil }'
+  # event and link negations (!) - will be valid when supported
   - '{ !(event.exception.message = "boom") }'
   - '{ !(event:name = "exception") }'
   - '{ !(event:name =~ "exc.*") }'
