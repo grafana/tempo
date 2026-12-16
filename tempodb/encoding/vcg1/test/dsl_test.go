@@ -261,10 +261,10 @@ func (rw *rowWriter) row(table string, vals ...any) {
 }
 
 func (rw *rowWriter) semi(row int, key string, val any) {
-	rw.semiLinks(row, [2]int32{}, key, val)
+	rw.semiLinks(row, nil, key, val)
 }
 
-func (rw *rowWriter) semiLinks(owner int, links [2]int32, key string, val any) {
+func (rw *rowWriter) semiLinks(owner int, links []int32, key string, val any) {
 	const semiIdx = 0
 	rw.t.Helper()
 	var err error
@@ -298,7 +298,7 @@ func (rw *rowWriter) semiLinks(owner int, links [2]int32, key string, val any) {
 func (rw *rowWriter) semiNone(owner int, key string, vtype uint8) {
 	const semiIdx = 0
 	rw.t.Helper()
-	require.NoError(rw.t, rw.w.AddSemi(semiIdx, uint32(owner), [2]int32{}, key, cgwrite.SemiNone(vtype)))
+	require.NoError(rw.t, rw.w.AddSemi(semiIdx, uint32(owner), nil, key, cgwrite.SemiNone(vtype)))
 }
 
 func opt[T any](ok bool, v T) any {

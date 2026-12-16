@@ -13,7 +13,7 @@ type kmBucket struct {
 	key   uint32 // level key id (insertion order; remapped to the sorted id in the footer)
 	vtype uint8
 	owner []int32
-	links [2][]int32
+	links [][]int32
 	data  []byte
 	offs  []uint32 // strings: len+1 offsets
 	ints  []int64
@@ -46,6 +46,8 @@ type kmLevel struct {
 	buckets map[uint64]*kmBucket
 	bytes   int    // exact bytes of the buffered entries
 	owner0  uint32 // first owner row of the pending flush
+	maxRow  uint32 // 1 + highest row seen in the pending flush
+	hasRow  bool
 	entries uint32 // entries written (rows of the km table)
 	flushes []kmFlush
 	nruns   int
@@ -69,16 +71,26 @@ func (k *kmLevel) key(s string) uint32 {
 const bucketOverhead = 256
 
 // bucket returns the bucket of (key, vtype) with the entry's owner and links appended.
-func (k *kmLevel) bucket(key uint32, vt uint8, owner int32, links [2]int32) *kmBucket {
+func (k *kmLevel) bucket(key uint32, vt uint8, owner int32, links []int32) *kmBucket {
 	id := uint64(key)<<8 | uint64(vt)
 	b := k.buckets[id]
 	if b == nil {
-		b = &kmBucket{key: key, vtype: vt}
+		b = &kmBucket{key: key, vtype: vt, links: make([][]int32, k.nlinks)}
 		if vt == cg.VTStr {
 			b.offs = []uint32{0}
 		}
 		k.buckets[id] = b
 		k.bytes += bucketOverhead
+	}
+	if urow := uint32(owner); !k.hasRow {
+		k.owner0, k.maxRow, k.hasRow = urow, urow+1, true
+	} else {
+		if urow < k.owner0 {
+			k.owner0 = urow
+		}
+		if urow+1 > k.maxRow {
+			k.maxRow = urow + 1
+		}
 	}
 	b.owner = append(b.owner, owner)
 	for i := 0; i < k.nlinks; i++ {
@@ -89,40 +101,43 @@ func (k *kmLevel) bucket(key uint32, vt uint8, owner int32, links [2]int32) *kmB
 	return b
 }
 
-func (k *kmLevel) addStr(key uint32, owner int32, links [2]int32, v string) {
+func (k *kmLevel) addStr(key uint32, owner int32, links []int32, v string) {
 	b := k.bucket(key, cg.VTStr, owner, links)
 	b.data = append(b.data, v...)
 	b.offs = append(b.offs, uint32(len(b.data)))
 	k.bytes += 4 + len(v)
 }
 
-func (k *kmLevel) addInt(key uint32, owner int32, links [2]int32, v int64) {
+func (k *kmLevel) addInt(key uint32, owner int32, links []int32, v int64) {
 	b := k.bucket(key, cg.VTInt, owner, links)
 	b.ints = append(b.ints, v)
 	k.bytes += 8
 }
 
-func (k *kmLevel) addDbl(key uint32, owner int32, links [2]int32, v float64) {
+func (k *kmLevel) addDbl(key uint32, owner int32, links []int32, v float64) {
 	b := k.bucket(key, cg.VTDouble, owner, links)
 	b.dbls = append(b.dbls, v)
 	k.bytes += 8
 }
 
-func (k *kmLevel) addBool(key uint32, owner int32, links [2]int32, v bool) {
+func (k *kmLevel) addBool(key uint32, owner int32, links []int32, v bool) {
 	b := k.bucket(key, cg.VTBool, owner, links)
 	b.bools = append(b.bools, v)
 	k.bytes++
 }
 
 // addNone adds a value-less entry (EmptyArr, Unsupported, Empty).
-func (k *kmLevel) addNone(key uint32, vt uint8, owner int32, links [2]int32) {
+func (k *kmLevel) addNone(key uint32, vt uint8, owner int32, links []int32) {
 	k.bucket(key, vt, owner, links)
 }
 
-// flush writes the buffered entries as one flush covering owner rows [owner0, ownerEnd).
+// flush writes the buffered entries as one flush covering owner rows [owner0, max(ownerEnd, maxRow)).
 func (k *kmLevel) flush(w *fileWriter, ownerEnd uint32) error {
 	if len(k.buckets) == 0 {
 		return nil
+	}
+	if k.maxRow > ownerEnd {
+		ownerEnd = k.maxRow
 	}
 	bs := make([]*kmBucket, 0, len(k.buckets))
 	for _, b := range k.buckets {
@@ -150,6 +165,8 @@ func (k *kmLevel) flush(w *fileWriter, ownerEnd uint32) error {
 	k.buckets = map[uint64]*kmBucket{}
 	k.bytes = 0
 	k.owner0 = ownerEnd
+	k.maxRow = ownerEnd
+	k.hasRow = false
 	return nil
 }
 
@@ -159,7 +176,7 @@ func (w *fileWriter) writeRun(b *kmBucket, nlinks int) (kmRun, error) {
 	region := w.region[:0]
 	r := kmRun{key: b.key, vtype: b.vtype, vcol: cg.VColNone, rows: uint32(len(b.owner))}
 	var owner, val buf
-	var links [2]buf
+	links := make([]buf, nlinks)
 	hasVal := false
 	var dict dictMeta
 

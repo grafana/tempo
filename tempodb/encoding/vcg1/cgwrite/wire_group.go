@@ -283,6 +283,9 @@ func newTableW(t int, specs []cg.ColSpec, encs []enc, groups []group) *tableW {
 
 func (tw *tableW) i32(c int, v int32) {
 	cb := tw.col[c]
+	if cb.spec.Opt {
+		cb.valid = append(cb.valid, true)
+	}
 	cb.i32 = append(cb.i32, v)
 	tw.gof[c].acc += 4
 }

@@ -14,7 +14,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgwrite"
 )
 
-func TestReaderOptionsCacheEvictionAndAnchors(t *testing.T) {
+func TestReaderOptionsAndCacheEviction(t *testing.T) {
 	s := parseSchema(t, `
 		table records (
 			id    i64   plain zone,
@@ -79,6 +79,7 @@ func TestReaderOptionsCacheEvictionAndAnchors(t *testing.T) {
 
 	require.NoError(t, q.LoadRows(ctx, []cg.RowSel{{T: 0, Cols: []int{0, 1}, Ivs: []cg.Interval{{Lo: 0, Hi: n}}}}))
 	q.DropPagesBefore(0, p0.Rows)
+	require.Nil(t, colID.Values(0))
 
 	latID, ok := f.KeyID(0, "lat")
 	require.True(t, ok)
@@ -126,7 +127,7 @@ func (f errRRFunc) ReadRange(ctx context.Context, off int64, dst []byte) error {
 	return f(ctx, off, dst)
 }
 
-func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
+func TestMultiTableAndErrorPaths(t *testing.T) {
 	s := parseSchema(t, `
 		table parent (
 			ts          i64 delta zone,
@@ -249,7 +250,7 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	_, err = fwClosed.Close()
 	require.Error(t, err)
 	require.Error(t, fwClosed.EndRow(0))
-	require.Error(t, fwClosed.AddSemi(0, 0, [2]int32{}, "k", cgwrite.SemiStr([]byte("v"))))
+	require.Error(t, fwClosed.AddSemi(0, 0, nil, "k", cgwrite.SemiStr([]byte("v"))))
 
 	// Sticky sink error: after a flush failure, subsequent writes/Close continue returning the error.
 	fwSticky, err := cgwrite.New(&failWriter{limit: 8}, s, cgwrite.Options{PageBytes: 32, ChunkBytes: 64, PartBytes: 8})
@@ -301,7 +302,7 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	f := writeAndOpen(t, s, cgwrite.Options{PageBytes: 64, ChunkBytes: 256}, func(w *rowWriter) {
 		for i := 0; i < 40; i++ {
 			w.row("t", i*10, fmt.Sprintf("v-%d", i%5))
-			w.semiLinks(i, [2]int32{int32(i), 0}, "k", "val")
+			w.semiLinks(i, []int32{int32(i)}, "k", "val")
 		}
 	})
 
@@ -414,31 +415,31 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 			if werr = fwS.EndRow(0); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "s", cgwrite.SemiStr([]byte("v"))); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "s", cgwrite.SemiStr([]byte("v"))); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "i", cgwrite.SemiInt(int64(i))); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "i", cgwrite.SemiInt(int64(i))); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "d", cgwrite.SemiDouble(float64(i))); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "d", cgwrite.SemiDouble(float64(i))); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "b", cgwrite.SemiBool(true)); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "b", cgwrite.SemiBool(true)); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "n", cgwrite.SemiNone(cg.VTEmpty)); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "n", cgwrite.SemiNone(cg.VTEmpty)); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "a", cgwrite.SemiStrArray([][]byte{[]byte("x"), []byte("y")})); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "a", cgwrite.SemiStrArray([][]byte{[]byte("x"), []byte("y")})); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "ia", cgwrite.SemiIntArray([]int64{1, 2})); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "ia", cgwrite.SemiIntArray([]int64{1, 2})); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "da", cgwrite.SemiDoubleArray([]float64{1.5})); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), nil, "da", cgwrite.SemiDoubleArray([]float64{1.5})); werr != nil {
 				break
 			}
-			werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "ba", cgwrite.SemiBoolArray([]bool{true, false}))
+			werr = fwS.AddSemi(0, uint32(i), nil, "ba", cgwrite.SemiBoolArray([]bool{true, false}))
 		}
 		if werr == nil {
 			_, werr = fwS.Close()

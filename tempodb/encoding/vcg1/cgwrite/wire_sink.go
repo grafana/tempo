@@ -43,7 +43,10 @@ func (s *sink) Flush() error {
 	if len(s.Buf) == 0 {
 		return nil
 	}
-	_, err := s.W.Write(s.Buf)
+	n, err := s.W.Write(s.Buf)
+	if err == nil && n != len(s.Buf) {
+		err = io.ErrShortWrite
+	}
 	s.Buf = s.Buf[:0]
 	if err != nil {
 		s.err = err

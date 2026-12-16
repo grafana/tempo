@@ -11,8 +11,12 @@ import (
 func WithWindow(n int64) Option { return func(r *Reader) { r.window = n } }
 
 // WithDecoder makes the Reader use a caller-owned zstd decoder (not closed by Close).
+// A nil decoder is ignored.
 func WithDecoder(d *zstd.Decoder) Option {
 	return func(r *Reader) {
+		if d == nil {
+			return
+		}
 		if r.zstd != nil && !r.shared {
 			r.zstd.Close()
 		}
@@ -57,13 +61,16 @@ func Open(ctx context.Context, rr RangeReader, size int64, opts ...Option) (*Rea
 	if int64(t.FooterLen) > size-TrailerLen-int64(len(Magic)) {
 		return nil, fmt.Errorf("cgfile: footer of %d bytes does not fit in %d", t.FooterLen, size)
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(DefaultMaxDecodedBytes))
-	if err != nil {
-		return nil, err
-	}
-	r := &Reader{rr: rr, size: size, trailer: t, window: DefaultWindow, zstd: dec}
+	r := &Reader{rr: rr, size: size, trailer: t, window: DefaultWindow}
 	for _, o := range opts {
 		o(r)
+	}
+	if r.zstd == nil {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(DefaultMaxDecodedBytes))
+		if err != nil {
+			return nil, err
+		}
+		r.zstd = dec
 	}
 	return r, nil
 }
@@ -141,8 +148,13 @@ func (q *Request) CountRead(n int) {
 	q.fetch.Stats.Bytes += int64(n)
 }
 
-// Rows is the row count of table t.
-func (q *Request) Rows(t int) uint32 { return q.F.Rows[t] }
+// Rows is the row count of table t (0 if t is out of range).
+func (q *Request) Rows(t int) uint32 {
+	if t < 0 || t >= len(q.F.Rows) {
+		return 0
+	}
+	return q.F.Rows[t]
+}
 
 // Group returns group gi of table t, decoded once per request.
 func (q *Request) Group(t, gi int) (*Group, error) {
@@ -196,6 +208,7 @@ func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) erro
 		chunk int
 	}
 	var dicts []dictNeed
+	seenDicts := map[dictNeed]struct{}{}
 	q.ranges = q.ranges[:0]
 	for _, s := range pages {
 		c, err := q.Column(s.T, s.C)
@@ -206,15 +219,21 @@ func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) erro
 			continue
 		}
 		for _, pi := range s.Pages {
+			if pi < 0 || pi >= len(c.pages) {
+				return fmt.Errorf("cgfile: %s.%s: page %d out of range [0,%d)", q.F.TableName(c.T), c.Spec.Name, pi, len(c.pages))
+			}
 			if c.pages[pi] != nil {
 				continue
 			}
 			p := &c.Group.Pages[pi]
 			ch := &c.Group.Chunks[p.Chunk]
-			if d := ch.Dicts[c.K]; d.Present() && !c.chunks[p.Chunk].loaded && !c.chunks[p.Chunk].wanted {
-				c.chunks[p.Chunk].wanted = true
-				dicts = append(dicts, dictNeed{c, int(p.Chunk)})
-				q.ranges = append(q.ranges, Range{Off: d.Off, Len: int64(d.Len), Unit: ch.Unit()})
+			if d := ch.Dicts[c.K]; d.Present() && !c.chunks[p.Chunk].loaded {
+				dn := dictNeed{c, int(p.Chunk)}
+				if _, seen := seenDicts[dn]; !seen {
+					seenDicts[dn] = struct{}{}
+					dicts = append(dicts, dn)
+					q.ranges = append(q.ranges, Range{Off: d.Off, Len: int64(d.Len), Unit: ch.Unit()})
+				}
 			}
 			b := &p.Bufs[c.K]
 			q.ranges = append(q.ranges, Range{Off: b.Off, Len: int64(b.Len), Unit: ch.Unit()})
@@ -230,11 +249,15 @@ func (q *Request) Load(ctx context.Context, pages []PageSel, runs []RunRef) erro
 		}
 		q.ranges = append(q.ranges, Range{Off: run.Off, Len: int64(run.Len), Unit: reg})
 	}
+	for _, r := range q.ranges {
+		if r.Off < 0 || r.Len < 0 || r.Off+r.Len > q.rd.size || r.Unit.End > q.rd.size {
+			return fmt.Errorf("cgfile: range [%d,%d) exceeds file size %d", r.Off, r.Off+r.Len, q.rd.size)
+		}
+	}
 	if err := q.fetch.Fetch(ctx, q.ranges); err != nil {
 		return err
 	}
 	for _, d := range dicts {
-		d.col.chunks[d.chunk].wanted = false
 		if err := q.loadDict(d.col, d.chunk); err != nil {
 			return err
 		}

@@ -109,7 +109,7 @@ A semi-structured column stored row-major is two streams of structured chunks:
 
 | stream | row space | columns (index: name, physical type, encoding, nullable) |
 |---|---|---|
-| entries | one row per entry, numbered across the file | 0 row `I32` delta (zoned), 1 key `Bytes` dict, 2 vtype `I32` dict-int, 3 str `Bytes` dict ?, 4 str_raw `Bytes` delta-length ?, 5 int `I64` plain ?, 6 dbl `F64` plain ?, 7 bool `Bool` plain ?, 8 unsupported `Bytes` delta-length ? |
+| entries | one row per entry, numbered across the file | 0 row `I32` delta (zoned), 1 key `Bytes` dict, 2 vtype `I32` plain, 3 str `Bytes` dict ?, 4 str_raw `Bytes` delta-length ?, 5 int `I64` delta ?, 6 dbl `F64` plain ?, 7 bool `Bool` plain ?, 8 unsupported `Bytes` delta-length ? |
 | elements | one row per array element, numbered across the file | 0 entry `I32` delta (zoned), 1 str ?, 2 str_raw ?, 3 int ?, 4 dbl ?, 5 bool ? |
 
 `?` = nullable. An entry's `row` is the row ID of the table it belongs to. Its value is in the one

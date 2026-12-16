@@ -234,7 +234,6 @@ type Column struct {
 
 type chunkDict struct {
 	loaded bool
-	wanted bool
 	remap  []uint32 // chunk code -> merged code; nil = identity
 	ints   []int64  // INT32 dictionary values
 }

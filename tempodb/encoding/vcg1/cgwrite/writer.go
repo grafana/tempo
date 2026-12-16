@@ -68,6 +68,14 @@ var (
 
 type groupKey struct{ t, gi int }
 
+type semiColKey struct{ t, c int }
+
+type semiSlot struct {
+	entries *tableW
+	elems   *tableW
+	km      *kmLevel
+}
+
 // fileWriter writes a generic CG file described by a cgfile.FileSchema.
 type fileWriter struct {
 	schema *cg.FileSchema
@@ -82,6 +90,7 @@ type fileWriter struct {
 	tables []*tableW
 	rows   []uint32 // 0..len(schema.Tables)-1 are structured tables; rest are semi entry/elem tables
 
+	semiSlots   []semiSlot // one per FileCol{Semi: true} in schema order
 	semiEntries []*tableW
 	semiElems   []*tableW
 	semiByGroup map[groupKey]int
@@ -152,10 +161,15 @@ func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, e
 		return nil, err
 	}
 
+	semiColIdx := map[semiColKey]int{}
 	for ti, tb := range schema.Tables {
 		specs := make([]cg.ColSpec, len(tb.Cols))
 		encs := make([]enc, len(tb.Cols))
 		for ci, fc := range tb.Cols {
+			if fc.Semi {
+				semiColIdx[semiColKey{ti, ci}] = len(fw.semiSlots)
+				fw.semiSlots = append(fw.semiSlots, semiSlot{})
+			}
 			specs[ci] = cg.ColSpec{
 				Name:   fc.Name,
 				Phys:   fc.Phys,
@@ -202,13 +216,31 @@ func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, e
 				entT := len(fw.rows)
 				elT := entT + 1
 				fw.rows = append(fw.rows, 0, 0)
-				fw.semiEntries = append(fw.semiEntries, newTableW(entT, cg.SemiEntryCols, semiEntryEncs, []group{{name: fg.Name, cols: entCols, cutWith: -1, pageBytes: pb}}))
-				fw.semiElems = append(fw.semiElems, newTableW(elT, cg.SemiElemCols, semiElemEncs, []group{{name: fg.Name, cols: elCols, cutWith: -1, pageBytes: pb}}))
+				entW := newTableW(entT, cg.SemiEntryCols, semiEntryEncs, []group{{name: fg.Name, cols: entCols, cutWith: -1, pageBytes: pb}})
+				elW := newTableW(elT, cg.SemiElemCols, semiElemEncs, []group{{name: fg.Name, cols: elCols, cutWith: -1, pageBytes: pb}})
+				fw.semiEntries = append(fw.semiEntries, entW)
+				fw.semiElems = append(fw.semiElems, elW)
+				if len(fg.Cols) > 0 {
+					if slot, ok := semiColIdx[semiColKey{ti, fg.Cols[0]}]; ok {
+						fw.semiSlots[slot].entries = entW
+						fw.semiSlots[slot].elems = elW
+					}
+				}
 			case cg.GroupSemiKeyMajor:
+				if len(fg.Carry) > 127 {
+					c.close()
+					return nil, fmt.Errorf("cgwrite: group %q has %d carry columns (max 127)", fg.Name, len(fg.Carry))
+				}
 				ki := len(fw.km)
 				fw.kmByGroup[groupKey{ti, gi}] = ki
-				fw.km = append(fw.km, newKmLevel(ki, len(fg.Carry)))
+				kml := newKmLevel(ki, len(fg.Carry))
+				fw.km = append(fw.km, kml)
 				fw.kmOwnerTable = append(fw.kmOwnerTable, ti)
+				if len(fg.Cols) > 0 {
+					if slot, ok := semiColIdx[semiColKey{ti, fg.Cols[0]}]; ok {
+						fw.semiSlots[slot].km = kml
+					}
+				}
 			}
 		}
 		fw.tables[ti] = newTableW(ti, specs, encs, sgroups)
@@ -234,32 +266,47 @@ func (w *fileWriter) EndRow(t int) error {
 
 // AddSemi appends one semi-structured key-value entry to semi-structured column semiIdx
 // (writing to both row-major and key-major copies if present).
-func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry [2]int32, key string, val SemiValue) error {
+func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry []int32, key string, val SemiValue) error {
 	if w.closed {
 		return errWriterClosed
 	}
-	// Normalize empty typed arrays to VTEmptyArr.
+	if semiIdx < 0 || semiIdx >= len(w.semiSlots) {
+		return fmt.Errorf("cgwrite: semi column index %d out of range [0,%d)", semiIdx, len(w.semiSlots))
+	}
+	if val.Type > cg.VTEmpty {
+		return fmt.Errorf("cgwrite: unknown semi value type %d", val.Type)
+	}
+	slot := w.semiSlots[semiIdx]
+	if slot.km != nil && len(carry) != slot.km.nlinks {
+		return fmt.Errorf("cgwrite: semi column %d expects %d carry values, got %d", semiIdx, slot.km.nlinks, len(carry))
+	}
+
+	// Normalize nil or empty typed arrays to VTEmptyArr safely (never panics on nil arr).
 	switch val.Type {
 	case cg.VTStrArr:
-		if len(val.arr.([][]byte)) == 0 {
+		vs, ok := val.arr.([][]byte)
+		if !ok || len(vs) == 0 {
 			val = SemiNone(cg.VTEmptyArr)
 		}
 	case cg.VTIntArr:
-		if len(val.arr.([]int64)) == 0 {
+		vs, ok := val.arr.([]int64)
+		if !ok || len(vs) == 0 {
 			val = SemiNone(cg.VTEmptyArr)
 		}
 	case cg.VTDoubleArr:
-		if len(val.arr.([]float64)) == 0 {
+		vs, ok := val.arr.([]float64)
+		if !ok || len(vs) == 0 {
 			val = SemiNone(cg.VTEmptyArr)
 		}
 	case cg.VTBoolArr:
-		if len(val.arr.([]bool)) == 0 {
+		vs, ok := val.arr.([]bool)
+		if !ok || len(vs) == 0 {
 			val = SemiNone(cg.VTEmptyArr)
 		}
 	}
 
-	if semiIdx < len(w.semiEntries) {
-		et := w.semiEntries[semiIdx]
+	if slot.entries != nil {
+		et := slot.entries
 		attrRow := int32(w.rows[et.t])
 		et.i32(cg.AtRow, int32(row))
 		et.bytes(cg.AtKey, []byte(key))
@@ -285,20 +332,24 @@ func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry [2]int32, key string
 		} else {
 			et.null(cg.AtBool)
 		}
-		et.null(cg.AtUnsupported)
+		if val.Type == cg.VTUnsupported {
+			et.bytes(cg.AtUnsupported, val.str)
+		} else {
+			et.null(cg.AtUnsupported)
+		}
 		if err := et.endRow(w); err != nil {
 			return err
 		}
 
-		if el := w.semiElems[semiIdx]; val.Type >= cg.VTStrArr && val.Type <= cg.VTBoolArr {
-			if err := w.appendSemiElems(el, attrRow, val); err != nil {
+		if slot.elems != nil && val.Type >= cg.VTStrArr && val.Type <= cg.VTBoolArr {
+			if err := w.appendSemiElems(slot.elems, attrRow, val); err != nil {
 				return err
 			}
 		}
 	}
 
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
+	if slot.km != nil {
+		k := slot.km
 		kid := k.key(key)
 		switch val.Type {
 		case cg.VTStr:

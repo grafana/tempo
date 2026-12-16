@@ -50,10 +50,16 @@ type SemiValue struct {
 	arr  any
 }
 
-func SemiStr(v []byte) SemiValue     { return SemiValue{Type: cg.VTStr, str: v} }
-func SemiInt(v int64) SemiValue      { return SemiValue{Type: cg.VTInt, num: uint64(v)} }
+// SemiStr constructs a string SemiValue.
+func SemiStr(v []byte) SemiValue { return SemiValue{Type: cg.VTStr, str: v} }
+
+// SemiInt constructs an int64 SemiValue.
+func SemiInt(v int64) SemiValue { return SemiValue{Type: cg.VTInt, num: uint64(v)} }
+
+// SemiDouble constructs a float64 SemiValue.
 func SemiDouble(v float64) SemiValue { return SemiValue{Type: cg.VTDouble, num: math.Float64bits(v)} }
 
+// SemiBool constructs a boolean SemiValue.
 func SemiBool(v bool) SemiValue {
 	var n uint64
 	if v {
@@ -61,25 +67,50 @@ func SemiBool(v bool) SemiValue {
 	}
 	return SemiValue{Type: cg.VTBool, num: n}
 }
-func SemiNone(vtype uint8) SemiValue        { return SemiValue{Type: vtype} }
-func SemiStrArray(v [][]byte) SemiValue     { return SemiValue{Type: cg.VTStrArr, arr: v} }
-func SemiIntArray(v []int64) SemiValue      { return SemiValue{Type: cg.VTIntArr, arr: v} }
+
+// SemiNone constructs a value-less SemiValue (VTEmpty, VTEmptyArr, or VTUnsupported).
+func SemiNone(vtype uint8) SemiValue { return SemiValue{Type: vtype} }
+
+// SemiUnsupported constructs a VTUnsupported SemiValue carrying raw bytes.
+func SemiUnsupported(v []byte) SemiValue { return SemiValue{Type: cg.VTUnsupported, str: v} }
+
+// SemiStrArray constructs a string-array SemiValue.
+func SemiStrArray(v [][]byte) SemiValue { return SemiValue{Type: cg.VTStrArr, arr: v} }
+
+// SemiIntArray constructs an int64-array SemiValue.
+func SemiIntArray(v []int64) SemiValue { return SemiValue{Type: cg.VTIntArr, arr: v} }
+
+// SemiDoubleArray constructs a float64-array SemiValue.
 func SemiDoubleArray(v []float64) SemiValue { return SemiValue{Type: cg.VTDoubleArr, arr: v} }
-func SemiBoolArray(v []bool) SemiValue      { return SemiValue{Type: cg.VTBoolArr, arr: v} }
+
+// SemiBoolArray constructs a boolean-array SemiValue.
+func SemiBoolArray(v []bool) SemiValue { return SemiValue{Type: cg.VTBoolArr, arr: v} }
 
 // Writer is the contract for writing a generic CG file described by a cgfile.FileSchema.
 type Writer interface {
+	// AppendI32 appends an INT32 value to structured table t, column c.
 	AppendI32(t, c int, v int32)
+	// AppendI64 appends an INT64 value to structured table t, column c.
 	AppendI64(t, c int, v int64)
+	// AppendF64 appends a DOUBLE value to structured table t, column c.
 	AppendF64(t, c int, v float64)
+	// AppendBool appends a BOOLEAN value to structured table t, column c.
 	AppendBool(t, c int, v bool)
+	// AppendBytes appends a BYTE_ARRAY value to structured table t, column c.
 	AppendBytes(t, c int, v []byte)
+	// AppendNull appends a null value to nullable structured table t, column c.
 	AppendNull(t, c int)
+	// EndRow finishes one row of structured table t, cutting any full pages.
 	EndRow(t int) error
 
-	AddSemi(semiIdx int, row uint32, carry [2]int32, key string, val SemiValue) error
+	// AddSemi appends a semi-structured key-value entry for semi-structured column semiIdx
+	// (ordered by appearance of FileCol{Semi: true} across FileSchema.Tables). carry must
+	// match the length of the column's key-major FileGroup.Carry (or nil when unused).
+	AddSemi(semiIdx int, row uint32, carry []int32, key string, val SemiValue) error
 
+	// MemBytes estimates the writer's currently buffered in-memory bytes.
 	MemBytes() int
+	// Close flushes all pending pages, chunks, key-major runs, and writes the footer and trailer.
 	Close() (Result, error)
 }
 

@@ -28,6 +28,9 @@ func (v *Values) Bytes(i int, d *Dict) []byte {
 		return nil
 	}
 	if v.Dict {
+		if d == nil {
+			return nil
+		}
 		return d.Get(v.Codes[i])
 	}
 	return v.Raw(i)
@@ -334,18 +337,23 @@ func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys Phys,
 
 // plainByteArrays splits a PLAIN BYTE_ARRAY dictionary page (u32 LE length + bytes each).
 func plainByteArrays(page []byte, want uint32) ([][]byte, error) {
-	out := make([][]byte, 0, want)
+	capHint := min(int(want), len(page)/4)
+	if capHint < 0 {
+		capHint = 0
+	}
+	out := make([][]byte, 0, capHint)
 	for p := 0; p < len(page); {
 		if p+4 > len(page) {
 			return nil, errShort
 		}
-		n := int(binary.LittleEndian.Uint32(page[p:]))
+		n := binary.LittleEndian.Uint32(page[p:])
 		p += 4
-		if n > len(page)-p {
+		if uint64(n) > uint64(len(page)-p) {
 			return nil, errShort
 		}
-		out = append(out, page[p:p+n:p+n])
-		p += n
+		ni := int(n)
+		out = append(out, page[p:p+ni:p+ni])
+		p += ni
 	}
 	if uint32(len(out)) != want {
 		return nil, fmt.Errorf("cgfile: dictionary has %d entries, footer says %d", len(out), want)

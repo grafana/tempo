@@ -2,6 +2,7 @@ package cgfile
 
 import (
 	"fmt"
+	"math"
 	"sort"
 )
 
@@ -55,28 +56,33 @@ func (f *Footer) DecodeGroup(t, gi int) (*Group, error) {
 }
 
 func parseGroup(sec []byte, ncol int) (*Group, error) {
+	if ncol <= 0 {
+		return nil, fmt.Errorf("cgfile: group has %d columns", ncol)
+	}
 	S, err := sectionStreams(sec)
 	if err != nil {
 		return nil, err
 	}
 	nflush := S[sHead].uvarint()
-	if nflush > uint64(len(sec)) {
+	if nflush > uint64(len(S[sDict].b))/uint64(ncol) {
 		return nil, errShort
 	}
 	// Page and buffer counts are bounded by their stream sizes: one flag byte per buffer.
 	nbufs := len(S[sBFlag].b)
-	g := &Group{Chunks: make([]Chunk, nflush)}
-	if ncol > 0 {
-		g.Pages = make([]Page, 0, nbufs/ncol)
-	}
+	g := &Group{Chunks: make([]Chunk, nflush), Pages: make([]Page, 0, nbufs/ncol)}
 	bufs := make([]Buf, nbufs)
 	dicts := make([]DictDesc, int(nflush)*ncol)
 	var first uint32
 	for fi := range g.Chunks {
-		off := int64(S[sRegion].uvarint())
+		rawOff := S[sRegion].uvarint()
+		rawLen := S[sRegion].uvarint()
+		if rawOff > math.MaxInt64 || rawLen > math.MaxInt64 || rawOff > uint64(math.MaxInt64)-rawLen {
+			return nil, fmt.Errorf("chunk %d: invalid offset/length", fi)
+		}
+		off := int64(rawOff)
 		ch := &g.Chunks[fi]
 		ch.Off = off
-		ch.Len = int64(S[sRegion].uvarint())
+		ch.Len = int64(rawLen)
 		ch.Dicts = dicts[fi*ncol : (fi+1)*ncol : (fi+1)*ncol]
 		for k := 0; k < ncol; k++ {
 			if S[sDict].u8() != 0 {
@@ -87,6 +93,9 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 		}
 		p0 := len(g.Pages)
 		npages := S[sPRows].uvarint()
+		if npages > uint64(len(S[sPRows].b)) {
+			return nil, errShort
+		}
 		for p := uint64(0); p < npages; p++ {
 			rows := S[sPRows].u32()
 			if len(bufs) < ncol {
@@ -190,10 +199,18 @@ func parseKm(sec []byte) ([]KmFlush, error) {
 		k := &out[fi]
 		k.Row0 = S[sHead].u32()
 		k.Rows = S[sHead].u32()
-		off := int64(S[sRegion].uvarint())
+		rawOff := S[sRegion].uvarint()
+		rawLen := S[sRegion].uvarint()
+		if rawOff > math.MaxInt64 || rawLen > math.MaxInt64 || rawOff > uint64(math.MaxInt64)-rawLen {
+			return nil, fmt.Errorf("flush %d: invalid offset/length", fi)
+		}
+		off := int64(rawOff)
 		k.Off = off
-		k.Len = int64(S[sRegion].uvarint())
+		k.Len = int64(rawLen)
 		nruns := S[sRRows].uvarint()
+		if nruns > uint64(len(S[sRMisc].b)) {
+			return nil, errShort
+		}
 		var key, first uint32
 		r0 := len(runs)
 		for r := uint64(0); r < nruns; r++ {

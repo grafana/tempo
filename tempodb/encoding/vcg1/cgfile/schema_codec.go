@@ -95,6 +95,9 @@ func decodeFileSchema(c *cursor, bound int) (*FileSchema, error) {
 					return nil, fmt.Errorf("cgfile: schema column %s.%s: bad phys %d", t.Name, col.Name, p)
 				}
 				col.Phys, col.Enc = p, c.u8()
+				if col.Enc > ColEncDictInt && c.err == nil {
+					return nil, fmt.Errorf("cgfile: schema column %s.%s: bad encoding %d", t.Name, col.Name, col.Enc)
+				}
 				f := c.u8()
 				if f&^3 != 0 && c.err == nil {
 					return nil, fmt.Errorf("cgfile: schema column %s.%s: unknown flags 0x%x", t.Name, col.Name, f)
@@ -113,6 +116,9 @@ func decodeFileSchema(c *cursor, bound int) (*FileSchema, error) {
 			g := &t.Groups[gi]
 			g.Name = string(c.bytes())
 			g.Cols = make([]int, n())
+			if len(g.Cols) == 0 && c.err == nil {
+				return nil, fmt.Errorf("cgfile: schema group %s.%s: no columns", t.Name, g.Name)
+			}
 			for i := range g.Cols {
 				g.Cols[i] = n()
 			}

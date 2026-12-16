@@ -154,7 +154,7 @@ func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
 	f := writeAndOpen(t, s, cgwrite.Options{KmBytes: 1024, AttrPageBytes: 1024}, func(w *rowWriter) {
 		for i := 0; i < n; i++ {
 			w.row("parents", i*3, 3)
-			links := [2]int32{int32(i * 3), 3}
+			links := []int32{int32(i * 3), 3}
 			w.semiLinks(i, links, "region", fmt.Sprintf("eu-%d", i%4))
 			w.semiLinks(i, links, "tier", i%3)
 		}

@@ -53,7 +53,7 @@ func Example() {
 		if err := w.EndRow(0); err != nil {
 			panic(err)
 		}
-		if err := w.AddSemi(0, uint32(i), [2]int32{}, "env", cgwrite.SemiStr([]byte(r.env))); err != nil {
+		if err := w.AddSemi(0, uint32(i), nil, "env", cgwrite.SemiStr([]byte(r.env))); err != nil {
 			panic(err)
 		}
 	}
