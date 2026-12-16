@@ -981,7 +981,7 @@ metrics_generator:
             [max_age: <duration> | default = 5m]
 
             # Number of requests in flight at once, per tenant and endpoint.
-            [max_concurrent_requests: <int> | default = 50]
+            [max_concurrent_requests: <int> | default = 200]
 
             # Number of samples, exemplars and native histograms after which a request is sent.
             [max_samples_per_request: <int> | default = 2000]

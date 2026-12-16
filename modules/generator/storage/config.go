@@ -146,7 +146,7 @@ func (cfg *Config) RegisterFlagsAndApplyDefaults(string, *flag.FlagSet) {
 
 	cfg.Direct = DirectConfig{
 		MaxAge:                5 * time.Minute,
-		MaxConcurrentRequests: 50,
+		MaxConcurrentRequests: 200,
 		MaxSamplesPerRequest:  2000,
 		MinBackoff:            30 * time.Millisecond,
 		MaxBackoff:            5 * time.Second,

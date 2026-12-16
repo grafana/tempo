@@ -540,7 +540,7 @@ metrics_generator:
             no_lockfile: false
         direct:
             max_age: 5m0s
-            max_concurrent_requests: 50
+            max_concurrent_requests: 200
             max_samples_per_request: 2000
             min_backoff: 30ms
             max_backoff: 5s
