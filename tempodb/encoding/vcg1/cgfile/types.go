@@ -9,6 +9,9 @@ import (
 // DefaultWindow is the default I/O coalescing window size (1 MiB).
 const DefaultWindow = 1 << 20
 
+// DefaultMaxDecodedBytes caps zstd decompression memory for Reader-owned decoders (128 MiB).
+const DefaultMaxDecodedBytes = 128 << 20
+
 // RangeReader reads len(buf) bytes of a CG file starting at byte offset off.
 type RangeReader interface {
 	ReadRange(ctx context.Context, off int64, buf []byte) error

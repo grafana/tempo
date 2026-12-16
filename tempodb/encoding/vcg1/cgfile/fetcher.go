@@ -74,20 +74,20 @@ func (f *Fetcher) Fetch(ctx context.Context, ranges []Range) error {
 	}
 	sort.Slice(rs, func(i, j int) bool { return rs[i].Off < rs[j].Off })
 	f.todo = f.todo[:0]
+	seen := make(map[int64]struct{}, len(rs))
 	for _, r := range rs {
 		u := r.Unit
 		for p, end := r.Off, r.Off+r.Len; p < end; {
 			s := u.Off + (p-u.Off)/f.window*f.window
 			e := min(s+f.window, u.End)
 			p = e
-			// ranges are in offset order and units are disjoint: only the last planned window can
-			// be this one
-			if n := len(f.todo); n > 0 && f.todo[n-1].off == s {
+			if _, ok := seen[s]; ok {
 				continue
 			}
 			if i := f.at(s); i < len(f.windows) && f.windows[i].off == s {
 				continue
 			}
+			seen[s] = struct{}{}
 			f.todo = append(f.todo, window{s, e})
 		}
 	}

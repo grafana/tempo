@@ -181,6 +181,28 @@ func TestFetcherWindows(t *testing.T) {
 	a, c := Unit{Off: 0, End: 20}, Unit{Off: 20, End: 50}
 	require.NoError(t, NewFetcher(m3, 64).Fetch(context.Background(), []Range{{Off: 15, Len: 3, Unit: a}, {Off: 21, Len: 3, Unit: c}}))
 	require.Equal(t, [][2]int64{{0, 20}, {20, 30}}, m3.sorted(0))
+
+	// nested ranges [0,350) and [10,30) in one unit with 100-byte window must issue 4 reads (not 5)
+	// and keep f.windows strictly disjoint.
+	big := make([]byte, 400)
+	for i := range big {
+		big[i] = byte(i)
+	}
+	m4 := &memReader{b: big}
+	f4 := NewFetcher(m4, 100)
+	u4 := Unit{Off: 0, End: 400}
+	require.NoError(t, f4.Fetch(context.Background(), []Range{
+		{Off: 0, Len: 350, Unit: u4},
+		{Off: 10, Len: 20, Unit: u4},
+	}))
+	require.Equal(t, int64(4), f4.Stats.Requests)
+	require.Len(t, f4.windows, 4)
+	for i := 1; i < len(f4.windows); i++ {
+		require.LessOrEqual(t, f4.windows[i-1].end(), f4.windows[i].off)
+	}
+	got, err := f4.Bytes(Range{Off: 10, Len: 20, Unit: u4})
+	require.NoError(t, err)
+	require.Equal(t, big[10:30], got)
 }
 
 func TestCursorEOFAndFail(t *testing.T) {
@@ -448,6 +470,17 @@ func TestDecodeAndWireErrors(t *testing.T) {
 	for n := 0; n < len(validF); n++ {
 		_, _ = parseFooter(validF[:n])
 	}
+
+	// Oversized / negative row counts must be rejected before allocating.
+	_, err = d.decodeBuf(nil, &Buf{Flags: EncPlain | flagRaw}, -1, PhysInt32, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf(nil, &Buf{Flags: EncPlain | flagRaw}, maxBufRows+1, PhysInt32, 0, nil)
+	require.Error(t, err)
+
+	// Negative INT32 in u32s must be rejected (no silent wrap to uint32).
+	negBytes := []byte{0xff, 0xff, 0xff, 0xff} // int32(-1) little-endian
+	_, err = d.u32s(negBytes, &Buf{Len: 4, Flags: EncPlain | flagRaw}, 1)
+	require.Error(t, err)
 
 	// WithDecoder replacing an already-owned zstd decoder.
 	ownedDec, err := zstd.NewReader(nil)

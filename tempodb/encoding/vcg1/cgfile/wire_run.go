@@ -143,6 +143,9 @@ func (d *decoder) u32s(data []byte, b *Buf, rows int) ([]uint32, error) {
 	}
 	out := make([]uint32, rows)
 	for i, x := range v.Ints {
+		if x < 0 {
+			return nil, fmt.Errorf("cgfile: negative row/carry id %d", x)
+		}
 		out[i] = uint32(x)
 	}
 	return out, nil

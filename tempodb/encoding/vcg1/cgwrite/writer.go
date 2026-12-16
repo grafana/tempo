@@ -1,6 +1,7 @@
 package cgwrite
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -92,7 +93,10 @@ type fileWriter struct {
 	region []byte
 	hdr    []byte
 	pre    []byte
+	closed bool
 }
+
+var errWriterClosed = errors.New("cgwrite: writer is closed")
 
 func width(p cg.Phys) int {
 	switch p {
@@ -222,12 +226,18 @@ func (w *fileWriter) AppendNull(t, c int)            { w.tables[t].null(c) }
 
 // EndRow finishes one row of structured table t, cutting any full pages.
 func (w *fileWriter) EndRow(t int) error {
+	if w.closed {
+		return errWriterClosed
+	}
 	return w.tables[t].endRow(w)
 }
 
 // AddSemi appends one semi-structured key-value entry to semi-structured column semiIdx
 // (writing to both row-major and key-major copies if present).
 func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry [2]int32, key string, val SemiValue) error {
+	if w.closed {
+		return errWriterClosed
+	}
 	// Normalize empty typed arrays to VTEmptyArr.
 	switch val.Type {
 	case cg.VTStrArr:
@@ -417,6 +427,10 @@ func (w *fileWriter) maybeFlushKm() error {
 
 // Close flushes all pending pages, chunks, key-major runs, and writes the footer and trailer.
 func (w *fileWriter) Close() (Result, error) {
+	if w.closed {
+		return Result{}, errWriterClosed
+	}
+	w.closed = true
 	defer w.c.close()
 
 	for _, tw := range w.tables {

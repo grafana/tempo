@@ -13,6 +13,9 @@ import (
 // NullCode is the dictionary code of a null row.
 const NullCode = math.MaxUint32
 
+// maxBufRows bounds per-page/per-run allocations against corrupt or hostile footer row counts.
+const maxBufRows = 16 << 20
+
 // IsNull reports whether entry i is null.
 func (v *Values) IsNull(i int) bool { return v.Valid != nil && !v.Valid[i] }
 
@@ -69,6 +72,9 @@ func (d *decoder) dictPage(b []byte) ([]byte, error) {
 // decodeBuf decodes one buffer of rows entries. dictLen bounds dictionary codes; dictInts
 // materializes an INT32 dictionary.
 func (d *decoder) decodeBuf(data []byte, b *Buf, rows int, phys Phys, dictLen int, dictInts []int64) (*Values, error) {
+	if rows < 0 || rows > maxBufRows {
+		return nil, fmt.Errorf("cgfile: invalid row count %d (max %d)", rows, maxBufRows)
+	}
 	if len(data) != int(b.Len) {
 		return nil, fmt.Errorf("cgfile: buffer has %d bytes, want %d", len(data), b.Len)
 	}
@@ -258,11 +264,11 @@ func (d *decoder) decodeDoubles(v *Values, vs []byte, enc uint8, nn int) error {
 }
 
 func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys Phys, dictInts []int64) error {
-	v.Ints = make([]int64, v.N)
 	if nn == 0 {
+		v.Ints = make([]int64, v.N)
 		return nil
 	}
-	// dense non-null values
+	// dense non-null values (validated before allocating v.Ints)
 	var src func(j int) int64
 	switch enc {
 	case EncPlain:
@@ -309,6 +315,7 @@ func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys Phys,
 	default:
 		return fmt.Errorf("cgfile: int buffer with encoding %d", enc)
 	}
+	v.Ints = make([]int64, v.N)
 	if v.Valid == nil {
 		for i := range v.Ints {
 			v.Ints[i] = src(i)

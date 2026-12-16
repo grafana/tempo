@@ -241,6 +241,29 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	_, err = cRd.NewRequest(ctx)
 	require.Error(t, err)
 
+	// Writer double-Close and post-Close / post-error safety.
+	fwClosed, err := cgwrite.New(&bytes.Buffer{}, s, cgwrite.Options{})
+	require.NoError(t, err)
+	_, err = fwClosed.Close()
+	require.NoError(t, err)
+	_, err = fwClosed.Close()
+	require.Error(t, err)
+	require.Error(t, fwClosed.EndRow(0))
+	require.Error(t, fwClosed.AddSemi(0, 0, [2]int32{}, "k", cgwrite.SemiStr([]byte("v"))))
+
+	// Sticky sink error: after a flush failure, subsequent writes/Close continue returning the error.
+	fwSticky, err := cgwrite.New(&failWriter{limit: 8}, s, cgwrite.Options{PageBytes: 32, ChunkBytes: 64, PartBytes: 8})
+	require.NoError(t, err)
+	var stickyErr error
+	for i := 0; i < 30 && stickyErr == nil; i++ {
+		fwSticky.AppendI64(0, 0, int64(i))
+		fwSticky.AppendI32(0, 1, int32(i))
+		stickyErr = fwSticky.EndRow(0)
+	}
+	require.Error(t, stickyErr)
+	_, err = fwSticky.Close()
+	require.Error(t, err)
+
 	// Sweep failWriter limits to hit Close() error branches.
 	smallRaw, _ := writeFile(t, s, cgwrite.Options{PageBytes: 64, ChunkBytes: 256, PartBytes: 8}, func(w *rowWriter) {
 		for i := 0; i < 20; i++ {

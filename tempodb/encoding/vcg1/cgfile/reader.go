@@ -32,7 +32,7 @@ func OpenKnown(rr RangeReader, size int64, footerLen uint32, opts ...Option) (*R
 		o(r)
 	}
 	if r.zstd == nil {
-		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(DefaultMaxDecodedBytes))
 		if err != nil {
 			return nil, err
 		}
@@ -57,7 +57,7 @@ func Open(ctx context.Context, rr RangeReader, size int64, opts ...Option) (*Rea
 	if int64(t.FooterLen) > size-TrailerLen-int64(len(Magic)) {
 		return nil, fmt.Errorf("cgfile: footer of %d bytes does not fit in %d", t.FooterLen, size)
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(DefaultMaxDecodedBytes))
 	if err != nil {
 		return nil, err
 	}
