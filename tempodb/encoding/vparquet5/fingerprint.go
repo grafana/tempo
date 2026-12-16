@@ -18,6 +18,8 @@ func newTraceSimilarity(r tracefingerprint.Result) TraceSimilarity {
 	return TraceSimilarity{Signature: r.Fingerprint, ShingleCount: r.ShingleCount}
 }
 
+const similaritySize = tracefingerprint.Size + 4 // signature and uint32 shingle count
+
 // estimatedSimilarityBytes returns how much the Similarity columns add to the
 // size estimate of a trace written with cfg. A computed fingerprint is random
 // and does not compress, so it counts at full size rather than the 1 byte per
@@ -26,7 +28,7 @@ func estimatedSimilarityBytes(cfg *common.BlockConfig) int {
 	if !cfg.ComputeTraceFingerprints {
 		return 0
 	}
-	return tracefingerprint.Size + 4 // the uint32 shingle count
+	return similaritySize
 }
 
 // traceFingerprinter computes the Similarity columns when CreateBlock is

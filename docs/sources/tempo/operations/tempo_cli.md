@@ -848,9 +848,11 @@ Options:
   Needs a vParquet5 block.
   The file must not exist, and it can't be in the input or output block directory.
 
-{{< admonition type="note" >}}
-A block written with `--fingerprint v1` is flagged `nocompact`,
-because compaction doesn't recompute fingerprints when it merges traces.
+{{< admonition type="warning" >}}
+The CLI doesn't set `nocompact` on blocks rewritten with `--fingerprint v1`.
+Before you import these blocks into a cluster,
+make sure all compactors recompute fingerprints when they merge trace fragments.
+Older compactors can keep one fragment's fingerprint for the merged trace.
 {{< /admonition >}}
 
 The fingerprint report records the rewrite time and memory use,

@@ -380,6 +380,7 @@ func TestParquetRewriteFingerprints(t *testing.T) {
 		dir := filepath.Join(out, inMeta.TenantID, inMeta.BlockID.String())
 		meta, err := readBlockMeta(dir)
 		require.NoError(t, err)
+		require.NoFileExists(t, filepath.Join(dir, backend.NoCompactFileName), "fingerprint=%q", fingerprint)
 		data, err := os.ReadFile(reportPath)
 		require.NoError(t, err)
 		var report fingerprintReport
@@ -411,11 +412,12 @@ func TestParquetRewriteFingerprints(t *testing.T) {
 		require.Positive(t, report.Shingles.Max)
 	}
 
+	rewrite(t, input, "")
+
 	signedDir, signedMeta, signed := rewrite(t, input, "v1")
 	require.Equal(t, "v1", signedMeta.Options[vparquet5.TraceSignatureVersionOption])
 	require.Equal(t, "v1", signed.FingerprintVersion)
 	require.Positive(t, signed.SimilarityColumnBytes)
-	require.FileExists(t, filepath.Join(signedDir, backend.NoCompactFileName))
 	checkMeasured(t, signed, computed)
 
 	cmd := parquetRewrite{In: signedDir, Out: t.TempDir()}
@@ -431,11 +433,10 @@ func TestParquetRewriteFingerprints(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, signedData, after, "the input must be intact")
 
-	unsignedDir, unsignedMeta, unsigned := rewrite(t, signedDir, "none")
+	_, unsignedMeta, unsigned := rewrite(t, signedDir, "none")
 	require.NotContains(t, unsignedMeta.Options, vparquet5.TraceSignatureVersionOption)
 	require.Empty(t, unsigned.FingerprintVersion)
 	require.Zero(t, unsigned.SimilarityColumnBytes)
-	require.NoFileExists(t, filepath.Join(unsignedDir, backend.NoCompactFileName))
 	checkMeasured(t, unsigned, 0)
 	require.Equal(t, signed.Shingles, unsigned.Shingles)
 

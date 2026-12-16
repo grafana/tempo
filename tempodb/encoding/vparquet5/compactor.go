@@ -50,6 +50,15 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		}
 	}
 
+	sch, _, _ := SchemaWithDynamicChanges(TraceSchemaConfig{
+		DedicatedColumns: inputs[0].DedicatedColumns,
+		Options:          inputs[0].Options,
+	})
+	fingerprints, err := newCompactionFingerprinter(sch, inputs[0])
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		compactionLevel uint32
 		totalRecords    int64
@@ -84,14 +93,8 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		bookmarks = append(bookmarks, newBookmark(iter))
 	}
 
-	var (
-		replicationFactor   = inputs[0].ReplicationFactor
-		nextCompactionLevel = compactionLevel + 1
-		sch, _, _           = SchemaWithDynamicChanges(TraceSchemaConfig{
-			DedicatedColumns: inputs[0].DedicatedColumns,
-			Options:          inputs[0].Options,
-		})
-	)
+	replicationFactor := inputs[0].ReplicationFactor
+	nextCompactionLevel := compactionLevel + 1
 
 	// Dedupe rows and also call the metrics callback.
 	combine := func(rows []parquet.Row) (parquet.Row, error) {
@@ -101,6 +104,15 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 
 		if len(rows) == 1 {
 			return rows[0], nil
+		}
+
+		// Ignore stored fingerprints when comparing traces. The zero count tells
+		// AddRaw to recompute even if we keep only the first row.
+		if err := fingerprints.clear(rows); err != nil {
+			for _, row := range rows {
+				pool.Put(row)
+			}
+			return nil, err
 		}
 
 		isEqual := true
@@ -118,7 +130,7 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		if c.opts.MaxBytesPerTrace > 0 {
 			sum := 0
 			for _, row := range rows {
-				sum += estimateProtoSizeFromParquetRow(row)
+				sum += fingerprints.estimateProtoSize(row)
 			}
 			if sum > c.opts.MaxBytesPerTrace {
 				// Trace too large to compact
@@ -190,12 +202,13 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 			}
 
 			currentBlock, _ = newStreamingBlock(ctx, &c.opts.BlockConfig, newMeta, r, w, tempo_io.NewBufferedWriter)
+			currentBlock.rawFingerprints = fingerprints
 			currentBlock.meta.CompactionLevel = nextCompactionLevel
 			newCompactedBlocks = append(newCompactedBlocks, currentBlock.meta)
 		}
 
 		// Flush existing block data if the next trace can't fit
-		if currentBlock.EstimatedBufferedBytes() > 0 && currentBlock.EstimatedBufferedBytes()+estimateMarshalledSizeFromParquetRow(lowestObject) > c.opts.BlockConfig.RowGroupSizeBytes {
+		if currentBlock.EstimatedBufferedBytes() > 0 && currentBlock.EstimatedBufferedBytes()+currentBlock.estimateRawSize(lowestObject) > c.opts.BlockConfig.RowGroupSizeBytes {
 			err = c.appendBlock(ctx, currentBlock, l)
 			if err != nil {
 				return nil, fmt.Errorf("error writing partial block: %w", err)
@@ -203,13 +216,14 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		}
 
 		if c.opts.TraceWritten != nil {
-			c.opts.TraceWritten(int(compactionLevel), estimateProtoSizeFromParquetRow(lowestObject))
+			c.opts.TraceWritten(int(compactionLevel), fingerprints.estimateProtoSize(lowestObject))
 		}
 
 		// Write trace.
 		// Note - not specifying trace start/end here, we set the overall block start/stop
 		// times from the input metas.
 		err = currentBlock.AddRaw(lowestID, lowestObject, 0, 0)
+		pool.Put(lowestObject)
 		if err != nil {
 			return nil, err
 		}
@@ -221,8 +235,6 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 				return nil, fmt.Errorf("error writing partial block: %w", err)
 			}
 		}
-
-		pool.Put(lowestObject)
 
 		// ship block to backend if done
 		if currentBlock.meta.TotalObjects >= recordsPerBlock {
