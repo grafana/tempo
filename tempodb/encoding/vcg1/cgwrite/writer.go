@@ -122,7 +122,7 @@ func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, e
 	if lvl == 0 {
 		lvl = zstd.SpeedDefault
 	}
-	ze, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(lvl), zstd.WithEncoderConcurrency(1))
+	c, err := newCoder(lvl)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +130,7 @@ func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, e
 	fw := &fileWriter{
 		schema:        schema,
 		sink:          newSink(w, valueOr(opts.PartBytes, PartBytes)),
-		c:             &coder{zw: ze},
+		c:             c,
 		pageBytes:     valueOr(opts.PageBytes, PageBytes),
 		attrPageBytes: valueOr(opts.AttrPageBytes, AttrPageBytes),
 		chunkBytes:    valueOr(opts.ChunkBytes, ChunkBytes),
@@ -143,7 +143,7 @@ func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, e
 
 	// Write the 4-byte file magic.
 	if _, err := fw.sink.Write([]byte(cg.Magic)); err != nil {
-		ze.Close()
+		c.close()
 		return nil, err
 	}
 
@@ -275,6 +275,149 @@ func (w *fileWriter) AddSemiInt(semiIdx int, owner uint32, links [2]int32, key s
 	return nil
 }
 
+// AddSemiDouble appends a float64 entry to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiDouble(semiIdx int, owner uint32, links [2]int32, key string, val float64) error {
+	if semiIdx < len(w.semiEntries) {
+		et := w.semiEntries[semiIdx]
+		et.i32(cg.AtOwner, int32(owner))
+		et.bytes(cg.AtKey, []byte(key))
+		et.i32(cg.AtVType, cg.VTDouble)
+		et.null(cg.AtStr)
+		et.null(cg.AtStrRaw)
+		et.null(cg.AtInt)
+		et.f64(cg.AtDbl, val)
+		et.null(cg.AtBool)
+		et.null(cg.AtUnsupported)
+		if err := et.endRow(w); err != nil {
+			return err
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		k.addDbl(k.key(key), int32(owner), links, val)
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+// AddSemiBool appends a boolean entry to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiBool(semiIdx int, owner uint32, links [2]int32, key string, val bool) error {
+	if semiIdx < len(w.semiEntries) {
+		et := w.semiEntries[semiIdx]
+		et.i32(cg.AtOwner, int32(owner))
+		et.bytes(cg.AtKey, []byte(key))
+		et.i32(cg.AtVType, cg.VTBool)
+		et.null(cg.AtStr)
+		et.null(cg.AtStrRaw)
+		et.null(cg.AtInt)
+		et.null(cg.AtDbl)
+		et.bool(cg.AtBool, val)
+		et.null(cg.AtUnsupported)
+		if err := et.endRow(w); err != nil {
+			return err
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		k.addBool(k.key(key), int32(owner), links, val)
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+// AddSemiNone appends a value-less entry (e.g. VTEmptyArr, VTEmpty) to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiNone(semiIdx int, owner uint32, links [2]int32, key string, vtype uint8) error {
+	if semiIdx < len(w.semiEntries) {
+		et := w.semiEntries[semiIdx]
+		et.i32(cg.AtOwner, int32(owner))
+		et.bytes(cg.AtKey, []byte(key))
+		et.i32(cg.AtVType, int32(vtype))
+		et.null(cg.AtStr)
+		et.null(cg.AtStrRaw)
+		et.null(cg.AtInt)
+		et.null(cg.AtDbl)
+		et.null(cg.AtBool)
+		et.null(cg.AtUnsupported)
+		if err := et.endRow(w); err != nil {
+			return err
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		k.addNone(k.key(key), vtype, int32(owner), links)
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+// AddSemiStrArray appends a string-array entry and its elements to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiStrArray(semiIdx int, owner uint32, links [2]int32, key string, vals [][]byte) error {
+	if len(vals) == 0 {
+		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
+	}
+	if semiIdx < len(w.semiEntries) {
+		et := w.semiEntries[semiIdx]
+		attrRow := int32(w.rows[et.t])
+		et.i32(cg.AtOwner, int32(owner))
+		et.bytes(cg.AtKey, []byte(key))
+		et.i32(cg.AtVType, cg.VTStrArr)
+		et.null(cg.AtStr)
+		et.null(cg.AtStrRaw)
+		et.null(cg.AtInt)
+		et.null(cg.AtDbl)
+		et.null(cg.AtBool)
+		et.null(cg.AtUnsupported)
+		if err := et.endRow(w); err != nil {
+			return err
+		}
+		el := w.semiElems[semiIdx]
+		for _, v := range vals {
+			el.i32(cg.ElAttrRow, attrRow)
+			el.bytes(cg.ElStr, v)
+			el.null(cg.ElStrRaw)
+			el.null(cg.ElInt)
+			el.null(cg.ElDbl)
+			el.null(cg.ElBool)
+			if err := el.endRow(w); err != nil {
+				return err
+			}
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		kid := k.key(key)
+		for _, v := range vals {
+			k.addStr(kid, int32(owner), links, string(v))
+		}
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+// MemBytes estimates the writer's currently buffered in-memory bytes.
+func (w *fileWriter) MemBytes() int {
+	n := 0
+	for _, tw := range w.tables {
+		for _, g := range tw.groups {
+			n += g.memBytes()
+		}
+	}
+	for _, et := range w.semiEntries {
+		for _, g := range et.groups {
+			n += g.memBytes()
+		}
+	}
+	for _, el := range w.semiElems {
+		for _, g := range el.groups {
+			n += g.memBytes()
+		}
+	}
+	for _, k := range w.km {
+		n += k.bytes
+	}
+	return n
+}
+
 func (w *fileWriter) maybeFlushKm() error {
 	tot, maxI, maxB := 0, -1, 0
 	for i, k := range w.km {
@@ -291,7 +434,7 @@ func (w *fileWriter) maybeFlushKm() error {
 
 // Close flushes all pending pages, chunks, key-major runs, and writes the footer and trailer.
 func (w *fileWriter) Close() (Result, error) {
-	defer w.c.zw.Close()
+	defer w.c.close()
 
 	for _, tw := range w.tables {
 		if err := tw.finish(w); err != nil {

@@ -2,6 +2,7 @@ package cgfile
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -195,4 +196,287 @@ func TestHull(t *testing.T) {
 		a, b, keep := hull(ps, c.lo, c.hi)
 		require.Equal(t, [3]uint32{c.a, c.b, c.keep}, [3]uint32{a, b, keep}, "[%d,%d)", c.lo, c.hi)
 	}
+}
+
+func TestCursorEOFAndFail(t *testing.T) {
+	// Empty cursor triggers errShort on every reader method.
+	c := &cursor{}
+	require.Equal(t, uint64(0), c.uvarint())
+	require.ErrorIs(t, c.err, errShort)
+	// Subsequent calls short-circuit when err is already set.
+	require.Equal(t, uint64(0), c.uvarint())
+	require.Equal(t, uint32(0), c.u32())
+	require.Equal(t, byte(0), c.u8())
+	require.Nil(t, c.bytes())
+
+	c2 := &cursor{b: []byte{0xff}}
+	require.Equal(t, uint32(0), c2.u32())
+	require.ErrorIs(t, c2.err, errShort)
+
+	c3 := &cursor{}
+	require.Equal(t, byte(0), c3.u8())
+	require.ErrorIs(t, c3.err, errShort)
+
+	// Truncated bytes payload.
+	c4 := &cursor{b: []byte{5, 'a', 'b'}}
+	require.Nil(t, c4.bytes())
+	require.ErrorIs(t, c4.err, errShort)
+
+	// Unterminated varint (>10 bytes) + u32 overflow (> MaxUint32).
+	c5 := &cursor{b: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}
+	require.Equal(t, uint64(0), c5.uvarint())
+	require.Error(t, c5.err)
+	c5b := &cursor{b: putUvarint(nil, 1<<33)}
+	require.Equal(t, uint32(0), c5b.u32())
+	require.Error(t, c5b.err)
+
+	// fail sets first error only.
+	c6 := &cursor{}
+	e1, e2 := errors.New("first"), errors.New("second")
+	c6.fail(e1)
+	c6.fail(e2)
+	require.ErrorIs(t, c6.err, e1)
+}
+
+func TestSchemaCodecErrors(t *testing.T) {
+	// Truncated schema at every prefix length must return an error.
+	s := &FileSchema{
+		Tables: []FileTable{{
+			Name: "t",
+			Cols: []FileCol{
+				{Name: "a", Phys: PhysInt64, Enc: ColEncDeltaInt, Nullable: true, Zone: true},
+				{Name: "p", Semi: true},
+			},
+			Groups: []FileGroup{
+				{Name: "g", Cols: []int{0}, Enc: GroupStructured, PageBytes: 1024, ChunkBytes: 4096, Flush: -1, CutWith: -1},
+				{Name: "km", Cols: []int{1}, Enc: GroupSemiKeyMajor, Carry: []int{0}, PageBytes: -1, ChunkBytes: -1, Flush: 512, CutWith: -1},
+			},
+		}},
+	}
+	full := s.Append(nil)
+	for n := 0; n < len(full); n++ {
+		_, err := DecodeFileSchema(full[:n])
+		require.Error(t, err, "prefix len %d should fail", n)
+	}
+	// Trailing garbage.
+	_, err := DecodeFileSchema(append(append([]byte(nil), full...), 0x99))
+	require.Error(t, err)
+
+	// Invalid Phys, GroupEnc, out-of-range Cols / Carry, unknown column flags, and bad column kind.
+	for _, bad := range []*FileSchema{
+		{Tables: []FileTable{{Name: "t", Cols: []FileCol{{Name: "a", Phys: Phys(99)}}}}},
+		{Tables: []FileTable{{Name: "t", Cols: []FileCol{{Name: "a", Phys: PhysInt64}}, Groups: []FileGroup{{Name: "g", Cols: []int{99}, Enc: GroupStructured, PageBytes: -1, ChunkBytes: -1, Flush: -1, CutWith: -1}}}}},
+		{Tables: []FileTable{{Name: "t", Cols: []FileCol{{Name: "a", Phys: PhysInt64}}, Groups: []FileGroup{{Name: "g", Cols: []int{0}, Enc: 99, PageBytes: -1, ChunkBytes: -1, Flush: -1, CutWith: -1}}}}},
+		{Tables: []FileTable{{Name: "t", Cols: []FileCol{{Name: "a", Semi: true}}, Groups: []FileGroup{{Name: "g", Cols: []int{0}, Enc: GroupSemiKeyMajor, Carry: []int{99}, PageBytes: -1, ChunkBytes: -1, Flush: -1, CutWith: -1}}}}},
+	} {
+		_, err := DecodeFileSchema(bad.Append(nil))
+		require.Error(t, err)
+	}
+	// Unknown column flags (0x04) and bad column kind (0x02).
+	_, err = DecodeFileSchema([]byte{1, 1, 't', 1, 1, 'a', 0, byte(PhysInt64), 0, 0x04, 0})
+	require.Error(t, err)
+	_, err = DecodeFileSchema([]byte{1, 1, 't', 1, 1, 'a', 0x02, 0})
+	require.Error(t, err)
+
+	// KmFlush.KeyUnit when key has no runs.
+	var emptyKm KmFlush
+	require.Equal(t, Unit{}, emptyKm.KeyUnit(42))
+}
+
+type errRangeReader struct{ err error }
+
+func (e errRangeReader) ReadRange(context.Context, int64, []byte) error { return e.err }
+
+func TestDecodeAndWireErrors(t *testing.T) {
+	d := testDecoder(t)
+
+	// Bad zstd payload.
+	_, err := d.decodeBuf([]byte{0xde, 0xad, 0xbe, 0xef}, &Buf{Len: 4, Flags: EncPlain}, 1, PhysInt32, 0, nil)
+	require.Error(t, err)
+
+	// Unknown encoding id.
+	_, err = d.decodeBuf([]byte{1, 2, 3, 4}, &Buf{Len: 4, Flags: 0x07 | flagRaw}, 1, PhysInt32, 0, nil)
+	require.Error(t, err)
+
+	// Unknown physical type for PLAIN.
+	_, err = d.decodeBuf([]byte{1, 2, 3, 4}, &Buf{Len: 4, Flags: EncPlain | flagRaw}, 1, Phys(99), 0, nil)
+	require.Error(t, err)
+
+	// Truncated PLAIN buffers for each physical type.
+	for _, phys := range []Phys{PhysInt32, PhysInt64, PhysDouble, PhysBool, PhysBytes} {
+		_, err = d.decodeBuf([]byte{1}, &Buf{Len: 1, Flags: EncPlain | flagRaw}, 16, phys, 0, nil)
+		require.Error(t, err)
+	}
+
+	// Truncated def-level prefix.
+	_, err = d.decodeBuf([]byte{1}, &Buf{Len: 1, DefLen: 5, Nulls: 1, Flags: EncPlain | flagRaw | flagNulls}, 2, PhysInt32, 0, nil)
+	require.Error(t, err)
+
+	// DecodeFooter on corrupt zstd and truncated footer body.
+	_, err = DecodeFooter(d.zstd, []byte{0x01, 0x02})
+	require.Error(t, err)
+	_, err = parseFooter([]byte{0x01})
+	require.Error(t, err)
+
+	// ParseRunHeader errors.
+	_, err = ParseRunHeader(nil, 0)
+	require.Error(t, err)
+	_, err = ParseRunHeader([]byte{10, 1, 2}, 0)
+	require.Error(t, err)
+
+	// parseGroup / parseKm on truncated sections.
+	_, err = parseGroup([]byte{1}, 1)
+	require.Error(t, err)
+	_, err = parseKm([]byte{1})
+	require.Error(t, err)
+
+	// Fetcher errors: invalid range, backend error, uncached Bytes().
+	f := NewFetcher(errRangeReader{err: errors.New("boom")}, 0)
+	require.Error(t, f.Fetch(context.Background(), []Range{{Off: -1, Len: 4, Unit: Unit{0, 10}}}))
+	require.Error(t, f.Fetch(context.Background(), []Range{{Off: 0, Len: 20, Unit: Unit{0, 10}}}))
+	require.Error(t, f.Fetch(context.Background(), []Range{{Off: 0, Len: 4, Unit: Unit{0, 10}}}))
+	_, err = f.Bytes(Range{Off: 0, Len: 4, Unit: Unit{0, 10}})
+	require.Error(t, err)
+	// Empty Fetch is a no-op.
+	require.NoError(t, f.Fetch(context.Background(), nil))
+
+	// Additional wire_decode error branches: dict, RLE, delta-binary, delta-length, def-levels.
+	_, err = d.dictPage([]byte{0xde, 0xad})
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0xff}, &Buf{Len: 1, Flags: EncRLEDict | flagRaw}, 4, PhysBytes, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0xff}, &Buf{Len: 1, Flags: EncDeltaBinary | flagRaw}, 4, PhysInt64, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0xff}, &Buf{Len: 1, Flags: EncDeltaLength | flagRaw}, 4, PhysBytes, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{1, 2, 3, 4}, &Buf{Len: 4, DefLen: 1, Nulls: 1, Flags: EncPlain | flagRaw | flagNulls}, 4, PhysInt32, 0, nil)
+	require.Error(t, err)
+
+	// ParseTrailer bad footer variant.
+	_, err = ParseTrailer([]byte{0, 0, 0, 0, 99, 4, 'T', 'C', 'G', '1'})
+	require.Error(t, err)
+
+	// parseGroup / parseKm with bad stream count / truncated stream bodies.
+	for _, bad := range [][]byte{
+		{},
+		{0x00},
+		{0x01, 0x01},
+		{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+	} {
+		_, _ = parseGroup(bad, 1)
+		_, _ = parseKm(bad)
+	}
+
+	// ParseRunHeader with truncated inner header fields.
+	for _, h := range [][]byte{
+		{0x01, 0x00},
+		{0x02, 0x00, 0x00},
+		{0x04, 0x00, 0x00, 0x00, 0x00},
+	} {
+		_, _ = ParseRunHeader(h, 0)
+	}
+
+	// wire_decode: rows == 0, Nulls > rows, bad encoding for each physical type, bad RLE/dict sizes.
+	v0, err := d.decodeBuf(nil, &Buf{Flags: EncPlain | flagRaw}, 0, PhysInt32, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, 0, v0.N)
+	_, err = d.decodeBuf([]byte{0}, &Buf{Len: 1, Nulls: 5, Flags: EncPlain | flagRaw | flagNulls}, 2, PhysInt32, 0, nil)
+	require.Error(t, err)
+	// Invalid encoding per physical type.
+	_, err = d.decodeBuf([]byte{0, 0}, &Buf{Len: 2, Flags: EncDeltaBinary | flagRaw}, 2, PhysBytes, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0, 0}, &Buf{Len: 2, Flags: EncDeltaBinary | flagRaw}, 2, PhysBool, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0, 0}, &Buf{Len: 2, Flags: EncDeltaBinary | flagRaw}, 2, PhysDouble, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0, 0}, &Buf{Len: 2, Flags: EncDeltaLength | flagRaw}, 2, PhysInt64, 0, nil)
+	require.Error(t, err)
+	_, err = d.decodeBuf([]byte{0, 0}, &Buf{Len: 2, Flags: EncRLEDict | flagRaw}, 2, PhysInt64, 0, nil)
+	require.Error(t, err)
+	// Out-of-range dict index in RLE_DICTIONARY.
+	_, err = d.decodeBuf([]byte{1, 0x02, 0x05}, &Buf{Len: 3, Flags: EncRLEDict | flagRaw}, 1, PhysBytes, 1, nil)
+	require.Error(t, err)
+	// Delta-binary on PhysInt32 & PhysInt64 truncated.
+	_, err = d.decodeBuf([]byte{0x01}, &Buf{Len: 1, Flags: EncDeltaBinary | flagRaw}, 2, PhysInt32, 0, nil)
+	require.Error(t, err)
+
+	// parseFooter error paths: bad version, truncated at various points, bad stream counts.
+	for _, bad := range [][]byte{
+		{},
+		{0x00, 0x00},
+		{0x01, 0x00, 0x00, 0x00},
+		{0x01, 0x01, 0x01, 't', 0x00, 0x00, 0x01, 0x00},
+	} {
+		_, _ = parseFooter(bad)
+	}
+
+	// Corrupt group/km sections on a Footer to hit DecodeGroup/DecodeKm/semiZones/BuildAnchors errors.
+	badF := &Footer{
+		Schema:     &FileSchema{Tables: []FileTable{{Name: "t", Cols: []FileCol{{Name: "c", Phys: PhysInt64, Zone: true}}}}},
+		Groups:     [][]GroupDef{{{Name: "g", Cols: []int{0}}}},
+		Keys:       [][]string{{"k"}},
+		Rows:       []uint32{1},
+		Semi:       []SemiInfo{{OwnerTable: 0, Col: 0, EntriesTable: 0, ElemsTable: 0, KeyMapIndex: 0}},
+		tableNames: []string{"t"},
+		cols:       [][]ColSpec{{col("c", PhysInt64)}},
+		loc:        [][]colLoc{{{gi: 0, k: 0}}},
+		gsec:       [][][]byte{{{0x01, 0x99}}},
+		ksec:       [][]byte{{0x01, 0x99}},
+	}
+	_, err = badF.DecodeGroup(0, 0)
+	require.Error(t, err)
+	_, err = badF.DecodeKm(0)
+	require.Error(t, err)
+	_, err = badF.BuildAnchors(0, 0, []int{0})
+	require.Error(t, err)
+	_, _, _, err = badF.SemiEntryRange(0, 0, 1)
+	require.Error(t, err)
+	_, _, _, err = badF.SemiElemRange(0, 0, 1)
+	require.Error(t, err)
+
+	// readBuf with invalid ZoneKind (3 << zoneShift).
+	var st [numStreams]cursor
+	st[sBFlag] = cursor{b: []byte{3 << zoneShift}}
+	var b Buf
+	var off int64
+	readBuf(&st, &b, &off)
+	require.Error(t, streamsFirstErr(&st))
+
+	// ParseRunHeader with valid header length but truncated link/val/dict sections.
+	_, err = ParseRunHeader([]byte{0x03, 0x01, 0x01, 0x01}, 0)
+	require.Error(t, err)
+	_, err = ParseRunHeader([]byte{0x05, 0x01, 0x01, 0x00, 0x01, 0x01}, 0)
+	require.Error(t, err)
+
+	// sectionStreams error paths: bad stream count and truncated stream lengths.
+	_, err = sectionStreams([]byte{0x01, 0x05})
+	require.Error(t, err)
+	_, err = sectionStreams([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05})
+	require.Error(t, err)
+
+	// Truncate a valid footer at every prefix to cover all parseFooter EOF/truncation paths.
+	var validF []byte
+	validF = (&FileSchema{Tables: []FileTable{{
+		Name:   "t",
+		Cols:   []FileCol{{Name: "c", Phys: PhysInt64, Enc: ColEncDeltaInt}, {Name: "a", Semi: true}},
+		Groups: []FileGroup{{Name: "g", Cols: []int{0}, Enc: GroupStructured, PageBytes: -1, ChunkBytes: -1, Flush: -1, CutWith: -1}, {Name: "km", Cols: []int{1}, Enc: GroupSemiKeyMajor, PageBytes: -1, ChunkBytes: -1, Flush: -1, CutWith: -1}},
+	}}}).Append(validF)
+	validF = putUvarint(validF, 1) // rows[0]
+	validF = putUvarint(validF, 1) // keys[0] len
+	validF = putBytes(validF, []byte("k"))
+	validF = putBytes(validF, make([]byte, numStreams)) // gsec[0][0]
+	validF = putBytes(validF, make([]byte, numStreams)) // ksec[0]
+	for n := 0; n < len(validF); n++ {
+		_, _ = parseFooter(validF[:n])
+	}
+
+	// WithDecoder replacing an already-owned zstd decoder.
+	ownedDec, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	sharedDec, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	defer sharedDec.Close()
+	r := &Reader{zstd: ownedDec}
+	WithDecoder(sharedDec)(r)
+	require.True(t, r.shared)
 }

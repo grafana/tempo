@@ -320,16 +320,6 @@ func (tw *tableW) bytes(c int, v []byte) {
 	tw.gof[c].acc += 4 + len(v)
 }
 
-func (tw *tableW) str(c int, v string) {
-	cb := tw.col[c]
-	if cb.spec.Opt {
-		cb.valid = append(cb.valid, true)
-	}
-	cb.data = append(cb.data, v...)
-	cb.offs = append(cb.offs, uint32(len(cb.data)))
-	tw.gof[c].acc += 4 + len(v)
-}
-
 // null adds a null to a nullable column.
 func (tw *tableW) null(c int) {
 	cb := tw.col[c]

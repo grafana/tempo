@@ -394,6 +394,9 @@ func (f *Footer) SemiEntryRange(semiIdx int, ownerLo, ownerHi uint32) (lo, hi, k
 	if err := f.semiZones(); err != nil {
 		return 0, 0, 0, err
 	}
+	if semiIdx < 0 || semiIdx >= len(f.zones) {
+		return 0, 0, 0, fmt.Errorf("cgfile: no semi column %d", semiIdx)
+	}
 	lo, hi, keep = hull(f.zones[semiIdx][0], ownerLo, ownerHi)
 	return lo, hi, keep, nil
 }
@@ -403,6 +406,9 @@ func (f *Footer) SemiEntryRange(semiIdx int, ownerLo, ownerHi uint32) (lo, hi, k
 func (f *Footer) SemiElemRange(semiIdx int, entryLo, entryHi uint32) (lo, hi, keep uint32, err error) {
 	if err := f.semiZones(); err != nil {
 		return 0, 0, 0, err
+	}
+	if semiIdx < 0 || semiIdx >= len(f.zones) {
+		return 0, 0, 0, fmt.Errorf("cgfile: no semi column %d", semiIdx)
 	}
 	lo, hi, keep = hull(f.zones[semiIdx][1], entryLo, entryHi)
 	return lo, hi, keep, nil
