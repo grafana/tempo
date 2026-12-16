@@ -16,13 +16,14 @@ const (
 	// the Prometheus remote write queue managers. This is the default.
 	ModeWAL = "wal"
 	// ModeDirect remote writes generated metrics straight from memory, without
-	// writing them to disk first.
+	// writing them to disk first. Experimental.
 	ModeDirect = "direct"
 )
 
 type Config struct {
 	// Mode selects how generated metrics get from the registry to remote write.
-	// Either "wal" (default) or "direct".
+	// Either "wal" (default) or "direct". Experimental: the option and the
+	// "direct" mode might change or be removed.
 	Mode string `yaml:"mode,omitempty"`
 
 	// Path to store the WAL. Each tenant will be stored in its own subdirectory.

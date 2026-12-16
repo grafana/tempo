@@ -960,6 +960,7 @@ metrics_generator:
     # Storage and remote write configuration
     storage:
 
+        # EXPERIMENTAL: this option and the "direct" mode might change or be removed.
         # How generated metrics are handed to remote write.
         # "wal" appends metrics to a Prometheus Agent WAL on disk, which is then remote written.
         # "direct" remote writes metrics from memory without writing them to disk first.
