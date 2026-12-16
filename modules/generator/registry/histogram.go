@@ -229,27 +229,33 @@ func (h *histogram) collectMetrics(appender storage.Appender, timeMs int64) erro
 	for _, s := range h.series {
 		// If we are about to call Append for the first time on a series,
 		// we need to first insert a 0 value to allow Prometheus to start from a non-null value.
+		// We set the timestamp of the init serie at the end of the previous minute, that way we ensure it ends in a
+		// different aggregation interval to avoid be downsampled.
+		//
+		// The zero sample of a series is appended right before its value. Storage that
+		// sends without a WAL keeps consecutive samples of a series in one request, which
+		// is what guarantees they arrive in order.
+		endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
+
+		// sum
 		if s.isNew() {
-			// We set the timestamp of the init serie at the end of the previous minute, that way we ensure it ends in a
-			// different aggregation interval to avoid be downsampled.
-			endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
 			_, err := appender.Append(0, s.sumLabels, endOfLastMinuteMs, 0)
 			if err != nil && !isOutOfOrderError(err) {
 				return err
 			}
-			_, err = appender.Append(0, s.countLabels, endOfLastMinuteMs, 0)
-			if err != nil && !isOutOfOrderError(err) {
-				return err
-			}
 		}
-
-		// sum
 		_, err := appender.Append(0, s.sumLabels, timeMs, s.sum)
 		if err != nil {
 			return err
 		}
 
 		// count
+		if s.isNew() {
+			_, err = appender.Append(0, s.countLabels, endOfLastMinuteMs, 0)
+			if err != nil && !isOutOfOrderError(err) {
+				return err
+			}
+		}
 		_, err = appender.Append(0, s.countLabels, timeMs, s.count)
 		if err != nil {
 			return err
@@ -258,7 +264,6 @@ func (h *histogram) collectMetrics(appender storage.Appender, timeMs int64) erro
 		// bucket
 		for i := range h.bucketLabels {
 			if s.isNew() {
-				endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
 				_, err = appender.Append(0, s.bucketLabels[i], endOfLastMinuteMs, 0)
 				if err != nil && !isOutOfOrderError(err) {
 					return err
