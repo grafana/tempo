@@ -119,7 +119,7 @@ func assembleTrace(request *cg.Request, rowRanges *traceRowRanges) (*tempopb.Tra
 			s0, s1 := children(g, TScopes, ScFirstSpan, c, sc, sp)
 			ss.Spans = make([]*v1_trace.Span, 0, s1-s0)
 			for s := s0; s < s1; s++ {
-				ss.Spans = append(ss.Spans, span(request, g, s, rowRanges, traceID, byLeft, &attrs))
+				ss.Spans = append(ss.Spans, span(g, s, rowRanges, traceID, byLeft, &attrs))
 			}
 			rs.ScopeSpans = append(rs.ScopeSpans, ss)
 		}
@@ -153,7 +153,7 @@ func children(g *rowGetter, pt, c int, p uint32, parents, kids cg.Interval) (uin
 	return uint32(rawA), uint32(rawB)
 }
 
-func span(request *cg.Request, g *rowGetter, s uint32, rowRanges *traceRowRanges, traceID []byte, byLeft map[int64][]byte, attrs *[NumLevels][][]*v1.KeyValue) *v1_trace.Span {
+func span(g *rowGetter, s uint32, rowRanges *traceRowRanges, traceID []byte, byLeft map[int64][]byte, attrs *[NumLevels][][]*v1.KeyValue) *v1_trace.Span {
 	sp := rowRanges[TSpans]
 	start := uint64(g.int(TSpans, SpStart, s))
 	parent, ok := g.bytes(TSpans, SpParentSpanID, s)
