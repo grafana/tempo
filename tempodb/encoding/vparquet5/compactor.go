@@ -137,6 +137,9 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 			tr := new(Trace)
 			err := sch.Reconstruct(tr, row)
 			if err != nil {
+				for _, remaining := range rows[i:] {
+					pool.Put(remaining)
+				}
 				return nil, err
 			}
 			dedupedSpans += cmb.ConsumeWithFinal(tr, i == len(rows)-1)
@@ -173,6 +176,7 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		}
 
 		if c.opts.DropObject != nil && c.opts.DropObject(lowestID) {
+			pool.Put(lowestObject)
 			continue
 		}
 
@@ -198,6 +202,7 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		if currentBlock.EstimatedBufferedBytes() > 0 && currentBlock.EstimatedBufferedBytes()+estimateMarshalledSizeFromParquetRow(lowestObject) > c.opts.BlockConfig.RowGroupSizeBytes {
 			err = c.appendBlock(ctx, currentBlock, l)
 			if err != nil {
+				pool.Put(lowestObject)
 				return nil, fmt.Errorf("error writing partial block: %w", err)
 			}
 		}
