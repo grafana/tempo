@@ -10,18 +10,16 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
-// DefaultIterWindowSpans is the target span count of a TraceIterator window.
-const DefaultIterWindowSpans = 1 << 16
-
 // TraceIterator walks the traces of a block in file (trace-ID) order and rebuilds each as a
 // vParquet5 row.
 //
-// It streams every table sequentially, 1 page at a time (no anchors): each table holds its
-// own cg.Request and drops previous pages (and rotates the Request on chunk boundaries) as
-// rows advance, so memory is strictly bounded by ~1 page per table regardless of block or
-// trace size. Key-major (scan copy) tables are not read.
+// It streams every table sequentially, 1 page per column group at a time: each table holds its
+// own cg.Request and drops earlier decoded pages (and rotates the Request on chunk boundaries)
+// as rows advance, so peak memory stays bounded by ~1–2 pages per column group plus the current
+// trace. Key-major (scan copy) tables are not read.
 //
-// Not safe for concurrent use.
+// Returned *vparquet5.Trace rows are valid until the caller discards them (byte slices alias
+// immutable decoded page buffers managed by Go's GC). Not safe for concurrent use.
 type TraceIterator struct {
 	reader        *cg.Reader
 	footer        *cg.Footer
@@ -53,8 +51,8 @@ type TraceIterator struct {
 	links  slab[vparquet5.Link]
 }
 
-// NewTraceIterator returns a page-streaming iterator over the block of f.
-func NewTraceIterator(reader *cg.Reader, footer *cg.Footer, _ int) *TraceIterator {
+// NewTraceIterator returns a page-streaming iterator over the block of footer.
+func NewTraceIterator(reader *cg.Reader, footer *cg.Footer) *TraceIterator {
 	it := &TraceIterator{reader: reader, footer: footer, byLeft: map[int32][]byte{}}
 	for t := 0; t < NumTables; t++ {
 		it.currentChunk[t] = -1
@@ -139,7 +137,7 @@ func (it *TraceIterator) loadTablePage(t, c int, r uint32) error {
 	}
 	pi := col.Group.PageOf(r)
 	if pi < 0 {
-		return fmt.Errorf("cgfile: %s row %d out of range", TableName(t), r)
+		return fmt.Errorf("cgtrace: %s row %d out of range", TableName(t), r)
 	}
 	pg := &col.Group.Pages[pi]
 	if it.currentChunk[t] >= 0 && pg.Chunk != it.currentChunk[t] {
@@ -236,9 +234,12 @@ type colCur struct {
 	lo, hi uint32
 }
 
-var errNotLoaded = errors.New("cgfile: column not loaded")
+var errNotLoaded = errors.New("cgtrace: column not loaded")
 
 func (it *TraceIterator) at(t, c int, r uint32) (*cg.Values, int, *cg.Column) {
+	if it.err != nil {
+		return nil, 0, nil
+	}
 	if it.colCursors[t] == nil {
 		if err := it.loadTablePage(t, c, r); err != nil {
 			it.fail(err)
@@ -294,7 +295,7 @@ func (it *TraceIterator) bytes(t, c int, r uint32) ([]byte, bool) {
 
 func (it *TraceIterator) str(t, c int, r uint32) string {
 	b, _ := it.bytes(t, c, r)
-	return zstr(b)
+	return string(b)
 }
 
 func (it *TraceIterator) f64(t, c int, r uint32) float64 {
@@ -313,10 +314,6 @@ func (it *TraceIterator) bool(t, c int, r uint32) bool {
 	return v.Bools[i]
 }
 
-func zstr(b []byte) string {
-	return string(b)
-}
-
 // kids returns the child rows [first[p], end) of parent row p of table pt through its offset
 // column c: end is the next parent row's offset, or the window end of the child table.
 func (it *TraceIterator) kids(pt, c int, p uint32, child int) (uint32, uint32) {
@@ -326,7 +323,7 @@ func (it *TraceIterator) kids(pt, c int, p uint32, child int) (uint32, uint32) {
 		b = uint32(it.i64(pt, c, p+1))
 	}
 	if a > b || a < it.rowStart[child] || b > it.rowEnd[child] {
-		it.fail(fmt.Errorf("cgfile: %s row %d: child range [%d,%d) outside window [%d,%d) of %s", TableName(pt), p, a, b, it.rowStart[child], it.rowEnd[child], TableName(child)))
+		it.fail(fmt.Errorf("cgtrace: %s row %d: child range [%d,%d) outside window [%d,%d) of %s", TableName(pt), p, a, b, it.rowStart[child], it.rowEnd[child], TableName(child)))
 		return 0, 0
 	}
 	return a, b
@@ -489,7 +486,7 @@ func (it *TraceIterator) ownerAttrs(l int, o uint32) []vparquet5.Attribute {
 			break
 		}
 		if owner < o {
-			it.fail(fmt.Errorf("cgfile: %s row %d: owner %d before owner %d", TableName(ta), a, owner, o))
+			it.fail(fmt.Errorf("cgtrace: %s row %d: owner %d before owner %d", TableName(ta), a, owner, o))
 			return nil
 		}
 		it.attrs.push(it.attr(l, a, te))
@@ -508,7 +505,7 @@ func (it *TraceIterator) attr(l int, a uint32, te int) vparquet5.Attribute {
 		if !ok {
 			b, _ = it.bytes(ta, cg.AtStrRaw, a)
 		}
-		it.strs.push(zstr(b))
+		it.strs.push(string(b))
 		at.Value = it.strs.end()
 	case cg.VTInt:
 		it.ints.push(it.i64(ta, cg.AtInt, a))
@@ -530,7 +527,7 @@ func (it *TraceIterator) attr(l int, a uint32, te int) vparquet5.Attribute {
 				break
 			}
 			if ar < a {
-				it.fail(fmt.Errorf("cgfile: %s row %d: attribute row %d before %d", TableName(te), e, ar, a))
+				it.fail(fmt.Errorf("cgtrace: %s row %d: attribute row %d before %d", TableName(te), e, ar, a))
 				return at
 			}
 			switch vt {
@@ -539,7 +536,7 @@ func (it *TraceIterator) attr(l int, a uint32, te int) vparquet5.Attribute {
 				if !ok {
 					b, _ = it.bytes(te, cg.ElStrRaw, e)
 				}
-				it.strs.push(zstr(b))
+				it.strs.push(string(b))
 			case cg.VTIntArr:
 				it.ints.push(it.i64(te, cg.ElInt, e))
 			case cg.VTDoubleArr:
@@ -563,16 +560,16 @@ func (it *TraceIterator) attr(l int, a uint32, te int) vparquet5.Attribute {
 		}
 	case cg.VTUnsupported:
 		b, _ := it.bytes(ta, cg.AtUnsupported, a)
-		s := zstr(b)
+		s := string(b)
 		at.ValueUnsupported = &s
 	case cg.VTEmpty:
 	default:
-		it.fail(fmt.Errorf("cgfile: %s row %d: unknown vtype %d", TableName(ta), a, vt))
+		it.fail(fmt.Errorf("cgtrace: %s row %d: unknown vtype %d", TableName(ta), a, vt))
 	}
 	return at
 }
 
-const slabN = 4096
+const slabN = 32
 
 // slab hands out capacity-limited sub-slices of shared backing arrays, so rebuilding a trace
 // costs a few large allocations instead of one per list.

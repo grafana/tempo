@@ -37,6 +37,7 @@ type Writer struct {
 	spanByLeft map[int32][]byte
 	lastID     []byte
 	closed     bool
+	err        error
 }
 
 var errWriterClosed = errors.New("cgtrace: writer is closed")
@@ -77,13 +78,25 @@ func NewWriter(output io.Writer, opts Options) (*Writer, error) {
 func (w *Writer) BufferedBytes() int { return w.fileWriter.MemBytes() }
 
 // Add appends one trace. Traces must arrive in non-decreasing trace-ID order.
+// Once Add returns an error, the writer is poisoned and all subsequent Add/Close calls return it.
 func (w *Writer) Add(trace *vparquet5.Trace) error {
 	if w.closed {
 		return errWriterClosed
 	}
+	if w.err != nil {
+		return w.err
+	}
 	if w.rowCounts[TTraces] > 0 && bytes.Compare(trace.TraceID, w.lastID) < 0 {
 		return fmt.Errorf("cgtrace: trace %x after %x: traces must be in trace-ID order", trace.TraceID, w.lastID)
 	}
+	err := w.addTrace(trace)
+	if err != nil {
+		w.err = err
+	}
+	return err
+}
+
+func (w *Writer) addTrace(trace *vparquet5.Trace) error {
 	w.lastID = append(w.lastID[:0], trace.TraceID...)
 
 	w.fileWriter.AppendBytes(TTraces, TrTraceID, trace.TraceID)
@@ -292,6 +305,10 @@ func (w *Writer) Close() (Result, error) {
 		return Result{}, errWriterClosed
 	}
 	w.closed = true
+	if w.err != nil {
+		_, _ = w.fileWriter.Close()
+		return Result{}, w.err
+	}
 	res, err := w.fileWriter.Close()
 	if err != nil {
 		return Result{}, err

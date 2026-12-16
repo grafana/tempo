@@ -7,20 +7,20 @@ import (
 )
 
 // TraceConverter converts OTLP traces to vParquet5 rows (computing nested-set indices,
-// rounded timestamps, service stats, and root span/service names) for encodings that share
-// vParquet5's row model.
+// rounded timestamps, service stats, and root span/service names) without dedicated columns.
 type TraceConverter struct {
 	resourceMapping dedicatedColumnMapping
 	spanMapping     dedicatedColumnMapping
 	eventMapping    dedicatedColumnMapping
 }
 
-// NewTraceConverter returns a converter for the given dedicated-column configuration.
-func NewTraceConverter(dedicated backend.DedicatedColumns) *TraceConverter {
+// NewTraceConverter returns a converter with no dedicated columns (all attributes remain in Attrs).
+func NewTraceConverter() *TraceConverter {
+	var empty backend.DedicatedColumns
 	return &TraceConverter{
-		resourceMapping: dedicatedColumnsToColumnMapping(dedicated, backend.DedicatedColumnScopeResource),
-		spanMapping:     dedicatedColumnsToColumnMapping(dedicated, backend.DedicatedColumnScopeSpan),
-		eventMapping:    dedicatedColumnsToColumnMapping(dedicated, backend.DedicatedColumnScopeEvent),
+		resourceMapping: dedicatedColumnsToColumnMapping(empty, backend.DedicatedColumnScopeResource),
+		spanMapping:     dedicatedColumnsToColumnMapping(empty, backend.DedicatedColumnScopeSpan),
+		eventMapping:    dedicatedColumnsToColumnMapping(empty, backend.DedicatedColumnScopeEvent),
 	}
 }
 

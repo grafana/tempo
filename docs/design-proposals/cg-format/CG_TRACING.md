@@ -93,8 +93,8 @@ Full-block sequential iterator used by compaction and WAL flushing:
 - **Page-by-page streaming with bounded memory**: each table owns its own `cgfile.Request` and
   loads **1 page per column group** on demand (all columns in a group share page cuts), dropping
   earlier decoded pages as rows advance and rotating the table's `Request` on chunk boundaries
-  (releasing raw `Fetcher` buffers and old dictionaries). Peak RAM stays bounded by ~1 page per
-  column group regardless of block or trace size.
+  (releasing raw `Fetcher` buffers and old dictionaries). Peak RAM stays bounded by ~1–2 pages
+  per column group plus the current trace's decoded rows.
 
 ## 4. Example Trace Layout
 

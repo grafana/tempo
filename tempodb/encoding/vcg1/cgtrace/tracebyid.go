@@ -191,8 +191,8 @@ func childRowRange(request *cg.Request, parentTable, offsetCol int, parentRows c
 			return cg.Interval{}, err
 		}
 	}
-	if startRow > endRow {
-		return cg.Interval{}, fmt.Errorf("cgtrace: %s.%s: child range [%d,%d) is inverted", TableName(parentTable), col.Spec.Name, startRow, endRow)
+	if startRow < 0 || endRow < startRow || uint64(endRow) > uint64(request.Rows(childTable)) {
+		return cg.Interval{}, fmt.Errorf("cgtrace: %s.%s: child range [%d,%d) out of bounds [0,%d)", TableName(parentTable), col.Spec.Name, startRow, endRow, request.Rows(childTable))
 	}
 	return cg.Interval{Lo: uint32(startRow), Hi: uint32(endRow)}, nil
 }

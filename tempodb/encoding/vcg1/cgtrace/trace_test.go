@@ -105,7 +105,7 @@ func makeTestTraces(count int) []testTrace {
 func buildTestBlock(t *testing.T, count int) ([]byte, []testTrace, []*vparquet5.Trace) {
 	t.Helper()
 	traces := makeTestTraces(count)
-	converter := vparquet5.NewTraceConverter(nil)
+	converter := vparquet5.NewTraceConverter()
 	rows := make([]*vparquet5.Trace, len(traces))
 
 	var buf bytes.Buffer
@@ -156,7 +156,19 @@ func TestWriterAndFindTraceByID(t *testing.T) {
 					require.Equal(t, wantID, span.TraceId)
 					require.NotEmpty(t, span.Events)
 					require.NotEmpty(t, span.Links)
-					require.NotEmpty(t, span.Attributes)
+					attrMap := map[string]*v1.AnyValue{}
+					for _, kv := range span.Attributes {
+						attrMap[kv.Key] = kv.Value
+					}
+					require.Equal(t, "hello", attrMap["k_str"].GetStringValue())
+					require.Equal(t, int64(i*10), attrMap["k_int"].GetIntValue())
+					require.InDelta(t, float64(i)+0.25, attrMap["k_dbl"].GetDoubleValue(), 1e-9)
+					require.Equal(t, i%2 == 0, attrMap["k_bool"].GetBoolValue())
+					require.Len(t, attrMap["k_str_arr"].GetArrayValue().GetValues(), 2)
+					require.Len(t, attrMap["k_int_arr"].GetArrayValue().GetValues(), 2)
+					require.Len(t, attrMap["k_dbl_arr"].GetArrayValue().GetValues(), 2)
+					require.Len(t, attrMap["k_bool_arr"].GetArrayValue().GetValues(), 2)
+					require.Empty(t, attrMap["k_empty_arr"].GetArrayValue().GetValues())
 				}
 			}
 		}
@@ -179,7 +191,7 @@ func TestTraceIteratorRoundTrip(t *testing.T) {
 	request, err := reader.NewRequest(ctx)
 	require.NoError(t, err)
 
-	iter := cgtrace.NewTraceIterator(reader, request.F, 0)
+	iter := cgtrace.NewTraceIterator(reader, request.F)
 	defer iter.Close()
 
 	for i, want := range rows {
@@ -249,7 +261,7 @@ func TestQueryHelpersAndWriterErrors(t *testing.T) {
 
 	// Writer errors: out-of-order trace IDs and double-Close / post-Close Add.
 	traces := makeTestTraces(2)
-	conv := vparquet5.NewTraceConverter(nil)
+	conv := vparquet5.NewTraceConverter()
 	r0, _ := conv.Convert(traces[0].id, traces[0].trace, nil)
 	r1, _ := conv.Convert(traces[1].id, traces[1].trace, nil)
 	var buf bytes.Buffer

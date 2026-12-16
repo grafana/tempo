@@ -136,14 +136,21 @@ func (g *rowGetter) bytesOr(t, c int, r uint32) []byte {
 	return b
 }
 
-// children is the child rows of parent row p (in parents), clipped to the trace's child rows.
+// children returns the child rows [start, end) of parent row p (in parents), validating
+// monotonicity and bounds against kids.
 func children(g *rowGetter, pt, c int, p uint32, parents, kids cg.Interval) (uint32, uint32) {
-	a := uint32(g.int(pt, c, p))
-	b := kids.Hi
+	rawA := g.int(pt, c, p)
+	rawB := int64(kids.Hi)
 	if p+1 < parents.Hi {
-		b = uint32(g.int(pt, c, p+1))
+		rawB = g.int(pt, c, p+1)
 	}
-	return max(a, kids.Lo), min(b, kids.Hi)
+	if rawA < 0 || rawB < rawA || rawA < int64(kids.Lo) || rawB > int64(kids.Hi) {
+		if g.err == nil {
+			g.err = fmt.Errorf("cgtrace: %s row %d: invalid child range [%d,%d) outside [%d,%d)", TableName(pt), p, rawA, rawB, kids.Lo, kids.Hi)
+		}
+		return 0, 0
+	}
+	return uint32(rawA), uint32(rawB)
 }
 
 func span(request *cg.Request, g *rowGetter, s uint32, rowRanges *traceRowRanges, traceID []byte, byLeft map[int64][]byte, attrs *[NumLevels][][]*v1.KeyValue) *v1_trace.Span {
