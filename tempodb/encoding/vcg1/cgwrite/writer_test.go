@@ -1,4 +1,4 @@
-package writer_test
+package cgwrite_test
 
 import (
 	"bytes"
@@ -7,9 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/reader"
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg/writer"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgwrite"
 )
 
 type bytesRangeReader []byte
@@ -19,7 +18,7 @@ func (b bytesRangeReader) ReadRange(_ context.Context, off int64, dst []byte) er
 	return nil
 }
 
-func TestRoundTrip(t *testing.T) {
+func TestFileWriterRoundTrip(t *testing.T) {
 	schema := &cg.FileSchema{
 		Tables: []cg.FileTable{
 			{
@@ -43,7 +42,7 @@ func TestRoundTrip(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	fw, err := writer.New(&buf, schema, writer.Options{})
+	fw, err := cgwrite.New(&buf, schema, cgwrite.Options{})
 	require.NoError(t, err)
 
 	const n = 50
@@ -69,8 +68,9 @@ func TestRoundTrip(t *testing.T) {
 	require.Equal(t, uint64(buf.Len()), res.Size)
 	require.NotZero(t, res.FooterLen)
 
+	// Read back with cgfile.
 	ctx := context.Background()
-	rd, err := reader.Open(ctx, bytesRangeReader(buf.Bytes()), int64(buf.Len()))
+	rd, err := cg.Open(ctx, bytesRangeReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
 	defer rd.Close()
 
@@ -80,6 +80,7 @@ func TestRoundTrip(t *testing.T) {
 	require.Equal(t, schema, q.F.Schema)
 	require.Equal(t, []string{"env", "seq"}, q.F.Keys[0])
 
+	// Load all structured columns and verify values.
 	require.NoError(t, q.LoadRows(ctx, []cg.RowSel{{T: 0, Ivs: []cg.Interval{{Lo: 0, Hi: n}}}}))
 	colID, err := q.Column(0, 0)
 	require.NoError(t, err)
@@ -126,6 +127,7 @@ func TestRoundTrip(t *testing.T) {
 		require.Equal(t, i%3 == 0, pb.Bools[bidx])
 	}
 
+	// Verify semi-structured key-major runs.
 	km, err := q.Km(0)
 	require.NoError(t, err)
 	require.NotEmpty(t, km)

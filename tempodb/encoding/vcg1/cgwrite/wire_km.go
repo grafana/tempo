@@ -1,10 +1,10 @@
-package writer
+package cgwrite
 
 import (
 	"slices"
 	"strings"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
 )
 
 // kmBucket holds the buffered scan-copy entries of one (key, value type), in insertion order
@@ -120,7 +120,7 @@ func (k *kmLevel) addNone(key uint32, vt uint8, owner int32, links [2]int32) {
 }
 
 // flush writes the buffered entries as one flush covering owner rows [owner0, ownerEnd).
-func (k *kmLevel) flush(w *Writer, ownerEnd uint32) error {
+func (k *kmLevel) flush(w *fileWriter, ownerEnd uint32) error {
 	if len(k.buckets) == 0 {
 		return nil
 	}
@@ -154,7 +154,7 @@ func (k *kmLevel) flush(w *Writer, ownerEnd uint32) error {
 }
 
 // writeRun encodes one run (header, owner rows, [dictionary], [values], links) to the sink.
-func (w *Writer) writeRun(b *kmBucket, nlinks int) (kmRun, error) {
+func (w *fileWriter) writeRun(b *kmBucket, nlinks int) (kmRun, error) {
 	cd := w.c
 	region := w.region[:0]
 	r := kmRun{key: b.key, vtype: b.vtype, vcol: cg.VColNone, rows: uint32(len(b.owner))}

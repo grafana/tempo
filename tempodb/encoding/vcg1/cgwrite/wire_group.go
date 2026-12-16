@@ -1,10 +1,10 @@
-package writer
+package cgwrite
 
 import (
 	"bytes"
 	"math"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
 )
 
 // colBuf is one column of a group: the pending page's values (non-null values only, plus a
@@ -122,7 +122,7 @@ func (g *groupW) memBytes() int {
 
 // cutPage encodes the pending page (first flushing the pending chunk if the page would take
 // it past ChunkBytes).
-func (g *groupW) cutPage(w *Writer) error {
+func (g *groupW) cutPage(w *fileWriter) error {
 	if g.rows == 0 {
 		return nil
 	}
@@ -217,7 +217,7 @@ func (g *groupW) encodeCol(cd *coder, c *colBuf, out []byte) ([]byte, buf) {
 }
 
 // flush writes the pending chunk: its dictionaries (zstd PLAIN pages), then its pages.
-func (g *groupW) flush(w *Writer) error {
+func (g *groupW) flush(w *fileWriter) error {
 	if len(g.pages) == 0 {
 		return nil
 	}
@@ -339,7 +339,7 @@ func (tw *tableW) null(c int) {
 
 // endRow closes a row in every group, then cuts the pages that hold pageBytes (and their
 // followers' pages, which hold the same rows).
-func (tw *tableW) endRow(w *Writer) error {
+func (tw *tableW) endRow(w *fileWriter) error {
 	for _, g := range tw.groups {
 		g.rows++
 	}
@@ -354,7 +354,7 @@ func (tw *tableW) endRow(w *Writer) error {
 	return nil
 }
 
-func (tw *tableW) finish(w *Writer) error {
+func (tw *tableW) finish(w *fileWriter) error {
 	for _, g := range tw.groups {
 		if err := g.cutPage(w); err != nil {
 			return err

@@ -1,9 +1,16 @@
-package reader
+package cgfile
 
 import (
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"fmt"
 	"sort"
+)
+
+// Encoding ids of a buffer's value section.
+const (
+	EncPlain       = 0
+	EncRLEDict     = 1
+	EncDeltaBinary = 2
+	EncDeltaLength = 3
 )
 
 // Buffer flag bits.
@@ -14,58 +21,16 @@ const (
 	zoneShift   = 5
 )
 
-// Buf locates one buffer: def levels (DefLen bytes, iff Nulls > 0) then the value section.
-type Buf struct {
-	Off    int64 // absolute file offset
-	Len    uint32
-	DefLen uint32
-	Nulls  uint32
-	Flags  uint8
-	Zone   cg.Zone
-}
-
 func (b *Buf) Encoding() uint8 { return b.Flags & flagEncMask }
 func (b *Buf) Raw() bool       { return b.Flags&flagRaw != 0 }
 func (b *Buf) HasNulls() bool  { return b.Flags&flagNulls != 0 }
 
-// DictDesc locates a zstd-compressed PLAIN dictionary page.
-type DictDesc struct {
-	Off     int64
-	Len     uint32
-	Entries uint32
-}
-
 // Present reports whether the column has a dictionary in this chunk.
 func (d DictDesc) Present() bool { return d.Len > 0 }
 
-// Page is one page of a group: one buffer per group column, all covering the same rows.
-type Page struct {
-	First uint32 // file row of the first row
-	Rows  uint32
-	Chunk int32 // index of the page's chunk in its group
-	Bufs  []Buf // group column order
-}
-
-// Chunk is one group chunk (a flush of a group): a contiguous region holding its
-// dictionaries then its pages.
-type Chunk struct {
-	Off   int64
-	Len   int64
-	Dicts []DictDesc // per group column; zero = no dictionary
-	Pages []Page     // sub-slice of Group.Pages
-}
-
 // Unit is the unit the chunk is read through: the chunk itself, so reads align with its start
 // and end.
-func (c *Chunk) Unit() cg.Unit { return cg.Unit{Off: c.Off, End: c.Off + c.Len} }
-
-// Group is a decoded group section: every chunk of a group of a table.
-type Group struct {
-	Table, Index int
-	Cols         []int
-	Chunks       []Chunk
-	Pages        []Page // every page of the group in row order (all chunks)
-}
+func (c *Chunk) Unit() Unit { return Unit{Off: c.Off, End: c.Off + c.Len} }
 
 // PageOf returns the page index holding file row r, or -1.
 func (g *Group) PageOf(r uint32) int {
@@ -94,12 +59,12 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	nflush := S[sHead].Uvarint()
+	nflush := S[sHead].uvarint()
 	if nflush > uint64(len(sec)) {
-		return nil, cg.ErrShort
+		return nil, errShort
 	}
 	// Page and buffer counts are bounded by their stream sizes: one flag byte per buffer.
-	nbufs := len(S[sBFlag].B)
+	nbufs := len(S[sBFlag].b)
 	g := &Group{Chunks: make([]Chunk, nflush)}
 	if ncol > 0 {
 		g.Pages = make([]Page, 0, nbufs/ncol)
@@ -108,24 +73,24 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	dicts := make([]DictDesc, int(nflush)*ncol)
 	var first uint32
 	for fi := range g.Chunks {
-		off := int64(S[sRegion].Uvarint())
+		off := int64(S[sRegion].uvarint())
 		ch := &g.Chunks[fi]
 		ch.Off = off
-		ch.Len = int64(S[sRegion].Uvarint())
+		ch.Len = int64(S[sRegion].uvarint())
 		ch.Dicts = dicts[fi*ncol : (fi+1)*ncol : (fi+1)*ncol]
 		for k := 0; k < ncol; k++ {
-			if S[sDict].U8() != 0 {
-				d := DictDesc{Off: off, Len: S[sDict].U32(), Entries: S[sDict].U32()}
+			if S[sDict].u8() != 0 {
+				d := DictDesc{Off: off, Len: S[sDict].u32(), Entries: S[sDict].u32()}
 				ch.Dicts[k] = d
 				off += int64(d.Len)
 			}
 		}
 		p0 := len(g.Pages)
-		npages := S[sPRows].Uvarint()
+		npages := S[sPRows].uvarint()
 		for p := uint64(0); p < npages; p++ {
-			rows := S[sPRows].U32()
+			rows := S[sPRows].u32()
 			if len(bufs) < ncol {
-				return nil, cg.ErrShort
+				return nil, errShort
 			}
 			pb := bufs[:ncol:ncol]
 			bufs = bufs[ncol:]
@@ -149,53 +114,34 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	return g, nil
 }
 
-func readBuf(S *[cg.NumStreams]cg.Cursor, b *Buf, off *int64) {
-	b.Flags = S[sBFlag].U8()
-	b.Len = S[sBLen].U32()
+func readBuf(S *[numStreams]cursor, b *Buf, off *int64) {
+	b.Flags = S[sBFlag].u8()
+	b.Len = S[sBLen].u32()
 	b.Off = *off
 	*off += int64(b.Len)
 	if b.HasNulls() {
-		b.DefLen = S[sBNull].U32()
-		b.Nulls = S[sBNull].U32()
+		b.DefLen = S[sBNull].u32()
+		b.Nulls = S[sBNull].u32()
 	}
-	switch cg.ZoneKind((b.Flags >> zoneShift) & 3) {
-	case cg.ZoneNone:
-	case cg.ZoneInt:
-		mn := S[sZone].Svarint()
-		b.Zone = cg.Zone{Kind: cg.ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
-	case cg.ZoneBytes:
-		b.Zone = cg.Zone{Kind: cg.ZoneBytes, BMin: S[sZone].Bytes(), BMax: S[sZone].Bytes()}
+	switch ZoneKind((b.Flags >> zoneShift) & 3) {
+	case ZoneNone:
+	case ZoneInt:
+		mn := S[sZone].svarint()
+		b.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].svarint()}
+	case ZoneBytes:
+		b.Zone = Zone{Kind: ZoneBytes, BMin: S[sZone].bytes(), BMax: S[sZone].bytes()}
 	default:
-		S[sZone].Fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
+		S[sZone].fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
 	}
 }
 
-func streamsFirstErr(s *[cg.NumStreams]cg.Cursor) error {
+func streamsFirstErr(s *[numStreams]cursor) error {
 	for i := range s {
-		if s[i].Err != nil {
-			return s[i].Err
+		if s[i].err != nil {
+			return s[i].err
 		}
 	}
 	return nil
-}
-
-// Run is one (key, value type) run of a key-major flush.
-type Run struct {
-	Key   uint32 // index into Footer.Keys[level]
-	VType uint8
-	VCol  uint8  // VColNone = no value buffer
-	First uint32 // first entry of the run within its flush
-	Rows  uint32
-	Off   int64
-	Len   uint32
-	Zone  cg.Zone // cg.ZoneInt for int runs, else cg.ZoneNone
-}
-
-// KmFlush is one key-major flush: the entries of owner rows [Owner0, Owner0+Owners).
-type KmFlush struct {
-	Owner0, Owners uint32
-	Off, Len       int64
-	Runs           []Run // sorted by (key, vtype)
 }
 
 // KeyRuns returns the index range [a, b) of the flush's runs of key id.
@@ -209,12 +155,12 @@ func (k *KmFlush) KeyRuns(key uint32) (int, int) {
 }
 
 // KeyUnit is the unit every run of key id in the flush is read through (they are adjacent).
-func (k *KmFlush) KeyUnit(key uint32) cg.Unit {
+func (k *KmFlush) KeyUnit(key uint32) Unit {
 	a, b := k.KeyRuns(key)
 	if a == b {
-		return cg.Unit{}
+		return Unit{}
 	}
-	return cg.Unit{Off: k.Runs[a].Off, End: k.Runs[b-1].Off + int64(k.Runs[b-1].Len)}
+	return Unit{Off: k.Runs[a].Off, End: k.Runs[b-1].Off + int64(k.Runs[b-1].Len)}
 }
 
 // DecodeKm parses the key-major section of level l (nil if the level has none).
@@ -234,29 +180,29 @@ func parseKm(sec []byte) ([]KmFlush, error) {
 	if err != nil {
 		return nil, err
 	}
-	nflush := S[sHead].Uvarint()
+	nflush := S[sHead].uvarint()
 	if nflush > uint64(len(sec)) {
-		return nil, cg.ErrShort
+		return nil, errShort
 	}
 	out := make([]KmFlush, nflush)
-	runs := make([]Run, 0, len(S[sRMisc].B)) // one misc byte per run
+	runs := make([]Run, 0, len(S[sRMisc].b)) // one misc byte per run
 	for fi := range out {
 		k := &out[fi]
-		k.Owner0 = S[sHead].U32()
-		k.Owners = S[sHead].U32()
-		off := int64(S[sRegion].Uvarint())
+		k.Owner0 = S[sHead].u32()
+		k.Owners = S[sHead].u32()
+		off := int64(S[sRegion].uvarint())
 		k.Off = off
-		k.Len = int64(S[sRegion].Uvarint())
-		nruns := S[sRRows].Uvarint()
+		k.Len = int64(S[sRegion].uvarint())
+		nruns := S[sRRows].uvarint()
 		var key, first uint32
 		r0 := len(runs)
 		for r := uint64(0); r < nruns; r++ {
-			key += S[sRKey].U32()
-			run := Run{Key: key, VType: S[sRVT].U8(), VCol: S[sRVT].U8(), First: first, Rows: S[sRRows].U32(), Off: off}
-			run.Len = S[sBLen].U32()
-			if S[sRMisc].U8() != 0 {
-				mn := S[sZone].Svarint()
-				run.Zone = cg.Zone{Kind: cg.ZoneInt, Min: mn, Max: mn + S[sZone].Svarint()}
+			key += S[sRKey].u32()
+			run := Run{Key: key, VType: S[sRVT].u8(), VCol: S[sRVT].u8(), First: first, Rows: S[sRRows].u32(), Off: off}
+			run.Len = S[sBLen].u32()
+			if S[sRMisc].u8() != 0 {
+				mn := S[sZone].svarint()
+				run.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].svarint()}
 			}
 			if err := streamsFirstErr(&S); err != nil {
 				return nil, err

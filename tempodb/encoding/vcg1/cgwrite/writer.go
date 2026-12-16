@@ -1,12 +1,4 @@
-// Package cgwrite writes generic Column-Group (CG) files from a self-describing cgfile.FileSchema.
-//
-// Package layout separates the public contract from wire-level implementation details:
-//
-//   - Contract: writer.go (Writer, Options, Result, New, Append*, EndRow, AddSemi*, Close).
-//   - Implementation: wire_enc.go (buffer/dict encoders), wire_group.go (page/chunk buffering),
-//     wire_km.go (key-major run buffering), wire_footer.go (footer/trailer encoding),
-//     wire_sink.go (part-buffered output sink).
-package writer
+package cgwrite
 
 import (
 	"fmt"
@@ -14,17 +6,11 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgwrite/internal/sink"
 )
 
-// Default writer limits.
 const (
-	PageBytes     = 256 << 10
-	AttrPageBytes = 4 << 20
-	ChunkBytes    = 4 << 20
-	KmBytes       = 256 << 20
-	PartBytes     = 8 << 20
-
 	runRawMin      = 64
 	runRawDistinct = 0.5
 
@@ -79,20 +65,12 @@ var (
 	semiElemEncs  = []enc{encDelta, encDictStr, encRaw, encDelta, encPlain, encPlain}
 )
 
-// Options configures a Writer. Zero values use package defaults.
-type Options struct {
-	PageBytes     int
-	AttrPageBytes int
-	ChunkBytes    int
-	KmBytes       int
-	PartBytes     int
-	ZstdLevel     zstd.EncoderLevel
-}
+type groupKey struct{ t, gi int }
 
-// Writer writes a generic CG file described by a cg.FileSchema.
-type Writer struct {
+// fileWriter writes a generic CG file described by a cgfile.FileSchema.
+type fileWriter struct {
 	schema *cg.FileSchema
-	sink   *Sink
+	sink   *sink.Sink
 	c      *coder
 
 	pageBytes     int
@@ -129,10 +107,6 @@ func width(p cg.Phys) int {
 	}
 }
 
-var _ cg.Writer = (*Writer)(nil)
-
-type groupKey struct{ t, gi int }
-
 func valueOr(v, d int) int {
 	if v > 0 {
 		return v
@@ -141,7 +115,7 @@ func valueOr(v, d int) int {
 }
 
 // New starts a CG file on w described by schema.
-func New(w io.Writer, schema *cg.FileSchema, opts Options) (*Writer, error) {
+func newWriter(w io.Writer, schema *cg.FileSchema, opts Options) (*fileWriter, error) {
 	if schema == nil || len(schema.Tables) == 0 {
 		return nil, fmt.Errorf("cgwrite: schema must have at least one table")
 	}
@@ -154,9 +128,9 @@ func New(w io.Writer, schema *cg.FileSchema, opts Options) (*Writer, error) {
 		return nil, err
 	}
 
-	fw := &Writer{
+	fw := &fileWriter{
 		schema:        schema,
-		sink:          NewSink(w, valueOr(opts.PartBytes, PartBytes)),
+		sink:          sink.New(w, valueOr(opts.PartBytes, PartBytes)),
 		c:             &coder{zw: ze},
 		pageBytes:     valueOr(opts.PageBytes, PageBytes),
 		attrPageBytes: valueOr(opts.AttrPageBytes, AttrPageBytes),
@@ -239,21 +213,21 @@ func New(w io.Writer, schema *cg.FileSchema, opts Options) (*Writer, error) {
 }
 
 // Column append helpers for structured table t, column c.
-func (w *Writer) AppendI32(t, c int, v int32)    { w.tables[t].i32(c, v) }
-func (w *Writer) AppendI64(t, c int, v int64)    { w.tables[t].i64(c, v) }
-func (w *Writer) AppendF64(t, c int, v float64)  { w.tables[t].f64(c, v) }
-func (w *Writer) AppendBool(t, c int, v bool)    { w.tables[t].bool(c, v) }
-func (w *Writer) AppendBytes(t, c int, v []byte) { w.tables[t].bytes(c, v) }
-func (w *Writer) AppendNull(t, c int)            { w.tables[t].null(c) }
+func (w *fileWriter) AppendI32(t, c int, v int32)    { w.tables[t].i32(c, v) }
+func (w *fileWriter) AppendI64(t, c int, v int64)    { w.tables[t].i64(c, v) }
+func (w *fileWriter) AppendF64(t, c int, v float64)  { w.tables[t].f64(c, v) }
+func (w *fileWriter) AppendBool(t, c int, v bool)    { w.tables[t].bool(c, v) }
+func (w *fileWriter) AppendBytes(t, c int, v []byte) { w.tables[t].bytes(c, v) }
+func (w *fileWriter) AppendNull(t, c int)            { w.tables[t].null(c) }
 
 // EndRow finishes one row of structured table t, cutting any full pages.
-func (w *Writer) EndRow(t int) error {
+func (w *fileWriter) EndRow(t int) error {
 	return w.tables[t].endRow(w)
 }
 
 // AddSemiStr appends a string entry to semi-structured column semiIdx (both row-major and
 // key-major copies if present).
-func (w *Writer) AddSemiStr(semiIdx int, owner uint32, links [2]int32, key string, val []byte) error {
+func (w *fileWriter) AddSemiStr(semiIdx int, owner uint32, links [2]int32, key string, val []byte) error {
 	if semiIdx < len(w.semiEntries) {
 		et := w.semiEntries[semiIdx]
 		et.i32(cg.AtOwner, int32(owner))
@@ -278,7 +252,7 @@ func (w *Writer) AddSemiStr(semiIdx int, owner uint32, links [2]int32, key strin
 }
 
 // AddSemiInt appends an int64 entry to semi-structured column semiIdx.
-func (w *Writer) AddSemiInt(semiIdx int, owner uint32, links [2]int32, key string, val int64) error {
+func (w *fileWriter) AddSemiInt(semiIdx int, owner uint32, links [2]int32, key string, val int64) error {
 	if semiIdx < len(w.semiEntries) {
 		et := w.semiEntries[semiIdx]
 		et.i32(cg.AtOwner, int32(owner))
@@ -302,7 +276,7 @@ func (w *Writer) AddSemiInt(semiIdx int, owner uint32, links [2]int32, key strin
 	return nil
 }
 
-func (w *Writer) maybeFlushKm() error {
+func (w *fileWriter) maybeFlushKm() error {
 	tot, maxI, maxB := 0, -1, 0
 	for i, k := range w.km {
 		tot += k.bytes
@@ -317,43 +291,43 @@ func (w *Writer) maybeFlushKm() error {
 }
 
 // Close flushes all pending pages, chunks, key-major runs, and writes the footer and trailer.
-func (w *Writer) Close() (cg.WriteResult, error) {
+func (w *fileWriter) Close() (Result, error) {
 	defer w.c.zw.Close()
 
 	for _, tw := range w.tables {
 		if err := tw.finish(w); err != nil {
-			return cg.WriteResult{}, err
+			return Result{}, err
 		}
 	}
 	for _, et := range w.semiEntries {
 		if err := et.finish(w); err != nil {
-			return cg.WriteResult{}, err
+			return Result{}, err
 		}
 	}
 	for _, el := range w.semiElems {
 		if err := el.finish(w); err != nil {
-			return cg.WriteResult{}, err
+			return Result{}, err
 		}
 	}
 	for i, k := range w.km {
 		if err := k.flush(w, w.rows[w.kmOwnerTable[i]]); err != nil {
-			return cg.WriteResult{}, err
+			return Result{}, err
 		}
 	}
 
 	raw, err := w.footer()
 	if err != nil {
-		return cg.WriteResult{}, err
+		return Result{}, err
 	}
 	comp := w.c.zw.EncodeAll(raw, nil)
 	if _, err := w.sink.Write(comp); err != nil {
-		return cg.WriteResult{}, err
+		return Result{}, err
 	}
 	if _, err := w.sink.Write(trailer(len(comp))); err != nil {
-		return cg.WriteResult{}, err
+		return Result{}, err
 	}
 	if err := w.sink.Flush(); err != nil {
-		return cg.WriteResult{}, err
+		return Result{}, err
 	}
-	return cg.WriteResult{Size: w.sink.Pos, FooterLen: uint32(len(comp))}, nil
+	return Result{Size: w.sink.Pos, FooterLen: uint32(len(comp))}, nil
 }

@@ -1,7 +1,6 @@
-package reader
+package cgfile
 
 import (
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -11,30 +10,8 @@ import (
 	"github.com/parquet-go/parquet-go/encoding/rle"
 )
 
-// Values is one decoded buffer (a page of a column, or a run buffer), one entry per row.
-// Exactly one value representation is set, by physical type:
-//
-//   - INT32 / INT64: Ints (INT32 sign-extended; unsigned model fields are the low 32 bits).
-//   - DOUBLE: Floats. BOOLEAN: Bools.
-//   - BYTE_ARRAY: Codes into a dictionary (Dict = true; cg.NullCode for nulls) or plain values
-//     Data[Offs[i]:Offs[i+1]] (Dict = false; nulls are empty).
-//
-// Null rows hold zero values; Valid is nil when the buffer has no nulls.
-type Values struct {
-	First uint32 // file row of entry 0 (group pages; 0 for run buffers)
-	N     int
-	Phys  cg.Phys
-	Valid []bool
-
-	Ints   []int64
-	Floats []float64
-	Bools  []bool
-
-	Dict  bool
-	Codes []uint32
-	Data  []byte
-	Offs  []uint32
-}
+// NullCode is the dictionary code of a null row.
+const NullCode = math.MaxUint32
 
 // IsNull reports whether entry i is null.
 func (v *Values) IsNull(i int) bool { return v.Valid != nil && !v.Valid[i] }
@@ -91,7 +68,7 @@ func (d *decoder) dictPage(b []byte) ([]byte, error) {
 
 // decodeBuf decodes one buffer of rows entries. dictLen bounds dictionary codes; dictInts
 // materializes an INT32 dictionary.
-func (d *decoder) decodeBuf(data []byte, b *Buf, rows int, phys cg.Phys, dictLen int, dictInts []int64) (*Values, error) {
+func (d *decoder) decodeBuf(data []byte, b *Buf, rows int, phys Phys, dictLen int, dictInts []int64) (*Values, error) {
 	if len(data) != int(b.Len) {
 		return nil, fmt.Errorf("cgfile: buffer has %d bytes, want %d", len(data), b.Len)
 	}
@@ -99,7 +76,7 @@ func (d *decoder) decodeBuf(data []byte, b *Buf, rows int, phys cg.Phys, dictLen
 	nulls := 0
 	if b.HasNulls() {
 		if int(b.DefLen) > len(data) {
-			return nil, cg.ErrShort
+			return nil, errShort
 		}
 		lv, err := levels1.DecodeLevels(d.lv[:0], data[:b.DefLen])
 		if err != nil {
@@ -134,11 +111,11 @@ func (d *decoder) decodeBuf(data []byte, b *Buf, rows int, phys cg.Phys, dictLen
 	}
 	var err error
 	switch phys {
-	case cg.PhysBytes:
+	case PhysBytes:
 		err = d.decodeBytes(v, vs, b.Encoding(), nn, dictLen)
-	case cg.PhysBool:
+	case PhysBool:
 		err = d.decodeBools(v, vs, b.Encoding(), nn)
-	case cg.PhysDouble:
+	case PhysDouble:
 		err = d.decodeDoubles(v, vs, b.Encoding(), nn)
 	default:
 		err = d.decodeInts(v, vs, b.Encoding(), nn, phys, dictInts)
@@ -155,7 +132,7 @@ func (d *decoder) indices(vs []byte, n, dictLen int) ([]int32, error) {
 		return d.idx[:0], nil
 	}
 	if len(vs) == 0 {
-		return nil, cg.ErrShort
+		return nil, errShort
 	}
 	var idx []int32
 	if vs[0] == 0 {
@@ -185,7 +162,7 @@ func (d *decoder) indices(vs []byte, n, dictLen int) ([]int32, error) {
 
 func (d *decoder) decodeBytes(v *Values, vs []byte, enc uint8, nn, dictLen int) error {
 	switch enc {
-	case cg.EncRLEDict:
+	case EncRLEDict:
 		idx, err := d.indices(vs, nn, dictLen)
 		if err != nil {
 			return err
@@ -204,11 +181,11 @@ func (d *decoder) decodeBytes(v *Values, vs []byte, enc uint8, nn, dictLen int) 
 				v.Codes[i] = uint32(idx[j])
 				j++
 			} else {
-				v.Codes[i] = cg.NullCode
+				v.Codes[i] = NullCode
 			}
 		}
 		return nil
-	case cg.EncDeltaLength:
+	case EncDeltaLength:
 		var data []byte
 		var offs []uint32
 		if nn > 0 {
@@ -243,11 +220,11 @@ func (d *decoder) decodeBytes(v *Values, vs []byte, enc uint8, nn, dictLen int) 
 }
 
 func (d *decoder) decodeBools(v *Values, vs []byte, enc uint8, nn int) error {
-	if enc != cg.EncPlain {
+	if enc != EncPlain {
 		return fmt.Errorf("cgfile: boolean buffer with encoding %d", enc)
 	}
 	if len(vs) < (nn+7)/8 {
-		return cg.ErrShort
+		return errShort
 	}
 	v.Bools = make([]bool, v.N)
 	j := 0
@@ -262,11 +239,11 @@ func (d *decoder) decodeBools(v *Values, vs []byte, enc uint8, nn int) error {
 }
 
 func (d *decoder) decodeDoubles(v *Values, vs []byte, enc uint8, nn int) error {
-	if enc != cg.EncPlain {
+	if enc != EncPlain {
 		return fmt.Errorf("cgfile: double buffer with encoding %d", enc)
 	}
 	if len(vs) < 8*nn {
-		return cg.ErrShort
+		return errShort
 	}
 	v.Floats = make([]float64, v.N)
 	j := 0
@@ -280,7 +257,7 @@ func (d *decoder) decodeDoubles(v *Values, vs []byte, enc uint8, nn int) error {
 	return nil
 }
 
-func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys cg.Phys, dictInts []int64) error {
+func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys Phys, dictInts []int64) error {
 	v.Ints = make([]int64, v.N)
 	if nn == 0 {
 		return nil
@@ -288,21 +265,21 @@ func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys cg.Ph
 	// dense non-null values
 	var src func(j int) int64
 	switch enc {
-	case cg.EncPlain:
+	case EncPlain:
 		w := 8
-		if phys == cg.PhysInt32 {
+		if phys == PhysInt32 {
 			w = 4
 		}
 		if len(vs) < w*nn {
-			return cg.ErrShort
+			return errShort
 		}
 		if w == 4 {
 			src = func(j int) int64 { return int64(int32(binary.LittleEndian.Uint32(vs[4*j:]))) }
 		} else {
 			src = func(j int) int64 { return int64(binary.LittleEndian.Uint64(vs[8*j:])) }
 		}
-	case cg.EncDeltaBinary:
-		if phys == cg.PhysInt32 {
+	case EncDeltaBinary:
+		if phys == PhysInt32 {
 			out, err := deltaInts.DecodeInt32(d.i32[:0], vs)
 			if err != nil {
 				return fmt.Errorf("cgfile: delta binary packed: %w", err)
@@ -323,7 +300,7 @@ func (d *decoder) decodeInts(v *Values, vs []byte, enc uint8, nn int, phys cg.Ph
 			}
 			src = func(j int) int64 { return out[j] }
 		}
-	case cg.EncRLEDict:
+	case EncRLEDict:
 		idx, err := d.indices(vs, nn, len(dictInts))
 		if err != nil {
 			return err
@@ -353,12 +330,12 @@ func plainByteArrays(page []byte, want uint32) ([][]byte, error) {
 	out := make([][]byte, 0, want)
 	for p := 0; p < len(page); {
 		if p+4 > len(page) {
-			return nil, cg.ErrShort
+			return nil, errShort
 		}
 		n := int(binary.LittleEndian.Uint32(page[p:]))
 		p += 4
 		if n > len(page)-p {
-			return nil, cg.ErrShort
+			return nil, errShort
 		}
 		out = append(out, page[p:p+n:p+n])
 		p += n

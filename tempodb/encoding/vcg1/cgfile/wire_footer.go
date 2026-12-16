@@ -1,58 +1,41 @@
-package reader
+package cgfile
 
 import (
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cg"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
-	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
 
-// GroupDef is one column group of a table: its column ids in page order.
-type GroupDef struct {
-	Name string
-	Cols []int
-}
+const (
+	// Magic starts the file and ends the trailer.
+	Magic = "TCG1"
+	// TrailerLen is the size of the trailer at the end of the file.
+	TrailerLen = 10
 
-// SemiInfo describes one semi-structured column in the footer: its owner table, the virtual
-// table ids assigned to its row-major entry and element streams (or -1 if absent), and its
-// key-major dictionary/flush index (or -1 if absent).
-type SemiInfo struct {
-	OwnerTable   int
-	Col          int
-	Name         string
-	EntriesTable int
-	ElemsTable   int
-	KeyMapIndex  int
-}
+	fileVersion   = 4
+	footerVariant = 1
+	numStreams    = 12
+)
 
-type colLoc struct{ gi, k int32 }
-
-// Footer is the decoded top level of a CG file footer. Group and key-major sections are kept
-// as bytes and decoded on demand (DecodeGroup, DecodeKm). A Footer is immutable.
-//
-// Tables 0..len(Schema.Tables)-1 are the structured schema tables. Each row-major
-// semi-structured group adds two virtual tables right after them (EntriesTable and ElemsTable)
-// so callers can read semi-structured entry/element columns with the same Group/Column/Load
-// API.
-type Footer struct {
-	Schema *cg.FileSchema
-	Groups [][]GroupDef
-	Keys   [][]string // one key dictionary per key-major group, sorted bytewise
-	Rows   []uint32
-	Semi   []SemiInfo
-
-	tableNames []string
-	cols       [][]cg.ColSpec
-	storedCols [][]int
-	gsec       [][][]byte
-	ksec       [][]byte
-	loc        [][]colLoc // column id -> group, position; gi = -1 if not in any group
-
-	zonesOnce sync.Once
-	zones     [][2][]pageSpan // per SemiInfo: entry pages by owner, element pages by entry
-	zonesErr  error
+// ParseTrailer validates and decodes the trailer.
+func ParseTrailer(b []byte) (Trailer, error) {
+	if len(b) != TrailerLen {
+		return Trailer{}, fmt.Errorf("cgfile: trailer is %d bytes, want %d", len(b), TrailerLen)
+	}
+	if string(b[6:10]) != Magic {
+		return Trailer{}, errors.New("cgfile: bad trailer magic")
+	}
+	t := Trailer{FooterLen: binary.LittleEndian.Uint32(b[0:4]), Variant: b[4], Version: b[5]}
+	if t.Version != fileVersion {
+		return t, fmt.Errorf("cgfile: unsupported version %d (want %d)", t.Version, fileVersion)
+	}
+	if t.Variant != footerVariant {
+		return t, fmt.Errorf("cgfile: unsupported footer variant %d", t.Variant)
+	}
+	return t, nil
 }
 
 // NumTables returns the total number of tables (structured schema tables + virtual row-major
@@ -71,7 +54,7 @@ func (f *Footer) TableName(t int) string {
 }
 
 // Cols returns the column specs of table t.
-func (f *Footer) Cols(t int) []cg.ColSpec {
+func (f *Footer) Cols(t int) []ColSpec {
 	if t < 0 || t >= len(f.cols) {
 		return nil
 	}
@@ -96,8 +79,8 @@ func DecodeFooter(dec *zstd.Decoder, compressed []byte) (*Footer, error) {
 }
 
 func parseFooter(raw []byte) (*Footer, error) {
-	c := &cg.Cursor{B: raw}
-	s, err := cg.DecodeFileSchemaCursor(c, len(raw))
+	c := &cursor{b: raw}
+	s, err := decodeFileSchema(c, len(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -109,46 +92,46 @@ func parseFooter(raw []byte) (*Footer, error) {
 	numKM := 0
 	for ti := range s.Tables {
 		for gi := range s.Tables[ti].Groups {
-			if s.Tables[ti].Groups[gi].Enc == cg.GroupSemiKeyMajor {
+			if s.Tables[ti].Groups[gi].Enc == GroupSemiKeyMajor {
 				numKM++
 			}
 		}
 	}
 
-	nk := c.Uvarint()
-	if c.Err == nil && int(nk) != numKM {
+	nk := c.uvarint()
+	if c.err == nil && int(nk) != numKM {
 		return nil, fmt.Errorf("cgfile: footer has %d key dictionaries, want %d", nk, numKM)
 	}
 	f.Keys = make([][]string, numKM)
 	for l := range f.Keys {
-		n := c.Uvarint()
+		n := c.uvarint()
 		if n > uint64(len(raw)) {
-			return nil, cg.ErrShort
+			return nil, errShort
 		}
 		keys := make([]string, n)
 		for i := range keys {
-			keys[i] = string(c.Bytes())
+			keys[i] = string(c.bytes())
 		}
 		f.Keys[l] = keys
 	}
 
 	structRows := make([]uint32, nt)
 	for t := 0; t < nt; t++ {
-		structRows[t] = c.U32()
+		structRows[t] = c.u32()
 	}
 
 	sec := make([][][]byte, nt)
 	for t := 0; t < nt; t++ {
 		sec[t] = make([][]byte, len(s.Tables[t].Groups))
 		for gi := range sec[t] {
-			sec[t][gi] = c.Bytes()
+			sec[t][gi] = c.bytes()
 		}
 	}
-	if c.Err != nil {
-		return nil, fmt.Errorf("cgfile: footer: %w", c.Err)
+	if c.err != nil {
+		return nil, fmt.Errorf("cgfile: footer: %w", c.err)
 	}
-	if !c.Done() {
-		return nil, fmt.Errorf("cgfile: footer has %d trailing bytes", len(raw)-c.P)
+	if !c.done() {
+		return nil, fmt.Errorf("cgfile: footer has %d trailing bytes", len(raw)-c.p)
 	}
 
 	// Initialize structured tables 0..nt-1.
@@ -157,7 +140,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 	f.Groups = make([][]GroupDef, nt)
 	f.gsec = make([][][]byte, nt)
 	f.tableNames = make([]string, nt)
-	f.cols = make([][]cg.ColSpec, nt)
+	f.cols = make([][]ColSpec, nt)
 	f.storedCols = make([][]int, nt)
 	f.ksec = make([][]byte, 0, numKM)
 
@@ -186,9 +169,9 @@ func parseFooter(raw []byte) (*Footer, error) {
 	for t := 0; t < nt; t++ {
 		tb := &s.Tables[t]
 		f.tableNames[t] = tb.Name
-		specs := make([]cg.ColSpec, len(tb.Cols))
+		specs := make([]ColSpec, len(tb.Cols))
 		for ci, fc := range tb.Cols {
-			specs[ci] = cg.ColSpec{
+			specs[ci] = ColSpec{
 				Name:   fc.Name,
 				Phys:   fc.Phys,
 				Opt:    fc.Nullable,
@@ -198,17 +181,17 @@ func parseFooter(raw []byte) (*Footer, error) {
 		}
 		for gi, fg := range tb.Groups {
 			switch fg.Enc {
-			case cg.GroupStructured:
+			case GroupStructured:
 				cols := append([]int(nil), fg.Cols...)
 				for _, cid := range cols {
 					specs[cid].Stored = true
 				}
 				f.Groups[t] = append(f.Groups[t], GroupDef{Name: fg.Name, Cols: cols})
 				f.gsec[t] = append(f.gsec[t], sec[t][gi])
-			case cg.GroupSemiRowMajor:
-				rc := &cg.Cursor{B: sec[t][gi]}
-				ent, el := rc.Bytes(), rc.Bytes()
-				if rc.Err != nil || !rc.Done() {
+			case GroupSemiRowMajor:
+				rc := &cursor{b: sec[t][gi]}
+				ent, el := rc.bytes(), rc.bytes()
+				if rc.err != nil || !rc.done() {
 					return nil, fmt.Errorf("cgfile: %s.%s row-major section: entry and element streams expected", tb.Name, fg.Name)
 				}
 				colIdx := -1
@@ -223,11 +206,11 @@ func parseFooter(raw []byte) (*Footer, error) {
 
 				for _, x := range []struct {
 					name  string
-					specs []cg.ColSpec
+					specs []ColSpec
 					sec   []byte
 				}{
-					{tb.Name + "." + fg.Name + ".entries", cg.SemiEntryCols, ent},
-					{tb.Name + "." + fg.Name + ".elems", cg.SemiElemCols, el},
+					{tb.Name + "." + fg.Name + ".entries", SemiEntryCols, ent},
+					{tb.Name + "." + fg.Name + ".elems", SemiElemCols, el},
 				} {
 					cids := make([]int, len(x.specs))
 					for i := range cids {
@@ -240,7 +223,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 					f.cols = append(f.cols, x.specs)
 					f.storedCols = append(f.storedCols, cids)
 				}
-			case cg.GroupSemiKeyMajor:
+			case GroupSemiKeyMajor:
 				colIdx := -1
 				if len(fg.Cols) > 0 {
 					colIdx = fg.Cols[0]
@@ -308,7 +291,7 @@ func (f *Footer) zoneMins(t, c int) ([][2]uint32, error) {
 	for i := range g.Pages {
 		p := &g.Pages[i]
 		z := p.Bufs[k].Zone
-		if z.Kind != cg.ZoneInt || z.Min < 0 || z.Min > 1<<32-1 {
+		if z.Kind != ZoneInt || z.Min < 0 || z.Min > 1<<32-1 {
 			return nil, fmt.Errorf("cgfile: %s.%s: the page at row %d has no row zone", f.TableName(t), f.Cols(t)[c].Name, p.First)
 		}
 		out[i] = [2]uint32{p.First, uint32(z.Min)}
@@ -360,7 +343,7 @@ type pageSpan struct{ first, end, min, max uint32 }
 func (f *Footer) semiZones() error {
 	f.zonesOnce.Do(func() {
 		for idx, si := range f.Semi {
-			for i, x := range [2][2]int{{si.EntriesTable, cg.AtOwner}, {si.ElemsTable, cg.ElAttrRow}} {
+			for i, x := range [2][2]int{{si.EntriesTable, AtOwner}, {si.ElemsTable, ElAttrRow}} {
 				if x[0] < 0 {
 					continue
 				}
@@ -374,7 +357,7 @@ func (f *Footer) semiZones() error {
 				for j := range g.Pages {
 					p := &g.Pages[j]
 					z := p.Bufs[k].Zone
-					if z.Kind != cg.ZoneInt {
+					if z.Kind != ZoneInt {
 						f.zonesErr = fmt.Errorf("cgfile: %s page %d has no row zone", f.TableName(x[0]), j)
 						return
 					}
@@ -448,25 +431,25 @@ func (f *Footer) KeyID(l int, key string) (uint32, bool) {
 }
 
 // sectionStreams splits a section into its 12 column-wise streams.
-func sectionStreams(b []byte) ([cg.NumStreams]cg.Cursor, error) {
-	var s [cg.NumStreams]cg.Cursor
-	c := &cg.Cursor{B: b}
-	if n := c.Uvarint(); c.Err == nil && n != cg.NumStreams {
-		return s, fmt.Errorf("cgfile: section has %d streams, want %d", n, cg.NumStreams)
+func sectionStreams(b []byte) ([numStreams]cursor, error) {
+	var s [numStreams]cursor
+	c := &cursor{b: b}
+	if n := c.uvarint(); c.err == nil && n != numStreams {
+		return s, fmt.Errorf("cgfile: section has %d streams, want %d", n, numStreams)
 	}
-	var lens [cg.NumStreams]uint64
+	var lens [numStreams]uint64
 	for i := range lens {
-		lens[i] = c.Uvarint()
+		lens[i] = c.uvarint()
 	}
-	if c.Err != nil {
-		return s, c.Err
+	if c.err != nil {
+		return s, c.err
 	}
-	p := c.P
+	p := c.p
 	for i, l := range lens {
 		if l > uint64(len(b)-p) {
-			return s, cg.ErrShort
+			return s, errShort
 		}
-		s[i] = cg.Cursor{B: b[p : p+int(l)]}
+		s[i] = cursor{b: b[p : p+int(l)]}
 		p += int(l)
 	}
 	if p != len(b) {
@@ -491,13 +474,13 @@ const (
 	sRMisc
 )
 
-func streamsErr(s *[cg.NumStreams]cg.Cursor) error {
+func streamsErr(s *[numStreams]cursor) error {
 	for i := range s {
-		if s[i].Err != nil {
-			return s[i].Err
+		if s[i].err != nil {
+			return s[i].err
 		}
-		if !s[i].Done() {
-			return fmt.Errorf("cgfile: section stream %d has %d trailing bytes", i, len(s[i].B)-s[i].P)
+		if !s[i].done() {
+			return fmt.Errorf("cgfile: section stream %d has %d trailing bytes", i, len(s[i].b)-s[i].p)
 		}
 	}
 	return nil
