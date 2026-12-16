@@ -1,4 +1,11 @@
 // Package cgwrite writes generic Column-Group (CG) files from a self-describing cgfile.FileSchema.
+//
+// Package layout separates the public contract from wire-level implementation details:
+//
+//   - Contract: writer.go (Writer, Options, Result, New, Append*, EndRow, AddSemi*, Close).
+//   - Implementation: wire_enc.go (buffer/dict encoders), wire_group.go (page/chunk buffering),
+//     wire_km.go (key-major run buffering), wire_footer.go (footer/trailer encoding),
+//     wire_sink.go (part-buffered output sink).
 package cgwrite
 
 import (

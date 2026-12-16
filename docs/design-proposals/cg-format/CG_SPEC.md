@@ -1,9 +1,9 @@
 # CG file format specification, version 4
 
-This document defines the bytes of a CG file. [CG_INTRO.md](CG_INTRO.md) explains the concepts;
-[CG_VARIANTS.md](CG_VARIANTS.md) lists every numbered code. The reference implementation is
-`crates/fmt-cg` (`layout.rs`: trailer and footer, `schema.rs`: schema, `writer.rs`: data
-regions).
+This document defines the physical layout of a CG file. [CG_INTRO.md](CG_INTRO.md) explains the
+concepts; [CG_VARIANTS.md](CG_VARIANTS.md) lists every numbered code. The Go reference
+implementation lives in `tempodb/encoding/vcg1/cgfile` (reader) and
+`tempodb/encoding/vcg1/cgwrite` (writer).
 
 ## 1. Conventions
 
@@ -26,11 +26,20 @@ the whole file.
 ## 2. File
 
 ```text
-file    = magic data* footer trailer
-magic   = "TCG1"
-data    = chunk | km-flush                            (any order, see §4.1; row-major groups write chunks)
-footer  = zstd(footer-content)                        (§5)
-trailer = u32le footer_len | u8 footer_variant | u8 version | "TCG1"
+┌──────┬─────────┬─────────┬──────────┬─────────┬─ ─ ─┬────────┬─────────┐
+│"TCG1"│ chunk   │ chunk   │ km flush │ chunk   │ ... │ footer │ trailer │
+│      │ group a │ group b │ group k  │ group a │     │ (zstd) │ 10 B    │
+└──────┴─────────┴─────────┴──────────┴─────────┴─ ─ ─┴────────┴─────────┘
+        └──── interleaved in the order they fill; no row groups ────┘
+
+file     = magic data* footer trailer
+magic    = "TCG1"
+data     = chunk | km-flush                           (any order, see §4.1; row-major groups write chunks)
+chunk    = dictionary* page*                          (one dictionary per dict-encoded column in the group)
+page     = buffer*                                    (one buffer per column of the group)
+km-flush = key-region*                                (each key's runs, contiguous, keys in order)
+footer   = zstd(footer-content)                       (§5)
+trailer  = u32le footer_len | u8 footer_variant | u8 version | "TCG1"
 ```
 
 | trailer field | value |
@@ -71,13 +80,15 @@ A buffer's value encoding is the one in its descriptor (§5.3), not the column's
 schema: the schema's encoding is the writer's intent, and a dictionary column MAY fall back to a
 plain encoding for some pages.
 
-## 4. Data regions
+## 4. Data blocks (chunks and flushes)
 
 ### 4.1 Placement
 
-Every column group writes its own regions; regions of different groups interleave in the file in
-the order the writer flushes them. Regions MUST NOT overlap and MUST lie between the magic and
-the footer. A region's position is known only from the footer.
+Every column group writes its own data blocks (structured **chunks** for structured and
+row-major groups, or **flushes** for key-major groups). Data blocks of different groups
+interleave in the file in the order the writer flushes them. Data blocks MUST NOT overlap and
+MUST lie between the leading magic and the footer. A data block's position is known only from
+the footer.
 
 ### 4.2 Structured chunk
 
@@ -108,6 +119,22 @@ element stream, whose `entry` is the entry's row.
 ### 4.4 Key-major flush
 
 ```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ km-flush (keys in sorted key-dictionary order)                          │
+│ ┌──────────────────────────────────────┐ ┌────────────────────────────┐ │
+│ │ key-region (key k1)                  │ │ key-region (key k2) ...    │ │
+│ │ ┌──────────────────┐ ┌─────────────┐ │ │                            │ │
+│ │ │ run (k1, vtype0) │ │ run (k1,..) │ │ │                            │ │
+│ │ └──────────────────┘ └─────────────┘ │ │                            │ │
+│ └──────────────────────────────────────┘ └────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────────┘
+
+run:
+┌────────────┬────────┬─────────┬──────────────┬──────────┬───────────────┐
+│ header_len │ header │ owner   │ [dictionary] │ [values] │ link*         │
+│ (uv)       │        │ (delta) │ (zstd plain) │ (buffer) │ (carried I32) │
+└────────────┴────────┴─────────┴──────────────┴──────────┴───────────────┘
+
 km-flush   = key-region*        (keys in key-dictionary order)
 key-region = run*               (one key's runs, by value type)
 run        = uv header_len | header | owner | [dictionary] | [values] | link*
@@ -118,18 +145,21 @@ header     = bufdesc(owner)
 bufdesc    = u8 flags | uv len | [uv def_len | uv null_count]     (§5.3 flags, no zone)
 ```
 
-- A run holds every entry of one (key, value type) in the flush, ordered by owner row.
-- `owner` is an `I32` `DELTA_BINARY_PACKED` buffer of owner rows (file rows of the column's
-  table), one per entry.
-- An array attribute contributes one entry per element, with the element's value type (0-3)
-  and the array's owner, so runs of array types (4-7) do not occur.
+- A run holds every entry of one `(key, value type)` in the flush, ordered by owner row ID.
+- `owner` is a `DELTA_BINARY_PACKED` buffer of non-negative owner row IDs (row indices in the
+  semi-structured column's parent table), one per entry. It uses Parquet's `INT32` wire type
+  because `DELTA_BINARY_PACKED` is defined over `INT32`/`INT64`.
+- An array attribute contributes one entry per element, with the element's value type (`0-3`)
+  and the array's owner row ID, so runs of array types (`4-7`) do not occur.
 - `values` is one buffer of the run's value column. String runs use a dictionary of their own
   (`RLE_DICTIONARY`), or `DELTA_LENGTH_BYTE_ARRAY` without one (§8). Runs of empty-array,
   unsupported or empty type have no `values`.
-- `link` buffers hold, per entry, the value of each carried column (the group's `carry` list,
-  in order) at the owner's row, then any extra per-entry int values the writer's caller supplied
-  (`SemiData::extra`; the tracing schema supplies none): `I32` `DELTA_BINARY_PACKED`.
-- Buffers follow the header back to back in the order owner, dictionary, values, links.
+- `link` buffers store carried integer columns alongside each entry (`INT32`
+  `DELTA_BINARY_PACKED`). A key-major group's `carry` list names integer columns on the owner
+  table (such as foreign-key / child-row-ID join columns) whose values at each entry's owner row
+  are copied into `link` buffers, allowing a reader scanning a key-major run to resolve related
+  table rows directly without an extra I/O round trip to the owner table.
+- Buffers follow the header back to back in the order `owner`, `dictionary`, `values`, `link*`.
 
 ## 5. Footer
 
@@ -287,7 +317,7 @@ A reader:
   byte ranges;
 - SHOULD read a run whole: its header carries its buffer lengths.
 
-Not yet enforced by the reference reader (gaps between this section and `fmt-cg`):
+Not yet enforced by the reference reader (`cgfile`):
 
 - unknown buffer value encodings (4-7) fail only when that buffer is decoded, not at footer
   decode;
@@ -299,26 +329,23 @@ Not yet enforced by the reference reader (gaps between this section and `fmt-cg`
 
 ## 8. Writer settings (non-normative)
 
-These are defaults of the reference writer, not part of the format. Readers MUST NOT depend on
-them.
+These are defaults of the reference writer (`cgwrite`), not part of the format. Readers MUST NOT
+depend on them.
 
 | setting | default | meaning |
 |---|---|---|
-| `page_bytes` | 256 KiB | uncompressed bytes of all a group's columns per page; a page also ends where an input batch ends; ignored for a group with `cut_with`, which copies its cuts |
-| `chunk_bytes` | 2 MiB | a group writes its pending pages, with their dictionaries, before the next page would pass this size (an estimate: one large page makes a larger chunk) |
+| `page_bytes` | 256 KiB | uncompressed bytes of all a group's columns per page; ignored for a group with `cut_with`, which copies its leader's cuts |
+| `chunk_bytes` | 4 MiB | a group writes its pending pages, with their per-column dictionaries, before the next page would pass this size (an estimate: one large page makes a larger chunk) |
 | dictionary fallback | `chunk_bytes / 4` | a string column whose dictionary passes this writes the rest of the chunk's pages `DELTA_LENGTH_BYTE_ARRAY` |
 | `flush_bytes` | 256 MiB | estimated buffered entries of a key-major group before it flushes |
 | raw strings in runs | ≥ 64 values and > 50% distinct | a string run is stored without a dictionary |
-| zstd level | 1 | for buffers, dictionaries and the footer |
-
-The reasons for each are in [CG_RATIONALE.md](CG_RATIONALE.md).
+| zstd level | default | for buffers, dictionaries and the footer |
 
 ## 9. Integrity and versioning
 
 - Version 4 has no checksums. A file whose write stopped before the trailer has no footer and is
   unreadable.
-- Any change to the layout above increases `version`. Versions 2 and 3 are rejected with "rewrite
-  the block"; `rustquerier convert` writes version 4 from a vParquet5 block.
-- Proposed policy: new codes (encodings, kinds, types) are added in
-  [CG_VARIANTS.md](CG_VARIANTS.md) without a version change, because readers that do not know a
-  code reject the file (§7). A change to the meaning of an existing code needs a new version.
+- Any breaking change to the layout above increases `version`.
+- New codes (encodings, kinds, types) can be added in [CG_VARIANTS.md](CG_VARIANTS.md) without a
+  version change, because readers that do not know a code reject the file (§7). Changing the
+  meaning of an existing code requires a new version.
