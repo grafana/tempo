@@ -165,5 +165,15 @@
       versioning: 'regex:^main-[0-9a-f]{7}-(?<major>\\d{8})-(?<patch>\\d{6})$',
       minimumReleaseAge: '0 days',
     },
+    {
+      description: 'Use plain version tags without digests for images in examples',
+      matchFileNames: [
+        'example/**',
+      ],
+      matchDatasources: [
+        'docker',
+      ],
+      pinDigests: false,
+    },
   ],
 }

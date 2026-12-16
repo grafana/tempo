@@ -1,6 +1,6 @@
 services:
   tempo:
-    image: "grafana/tempo:${TEMPO_IMAGE_TAG:-3.0.0}"
+    image: "grafana/tempo:${TEMPO_IMAGE_TAG:-3.1.2}"
     command: "-target=all -config.file=/etc/tempo.yaml"
     restart: always
     volumes:
@@ -15,7 +15,7 @@ services:
 
   # ingest pipeline
   k6-tracing:
-    image: ghcr.io/grafana/xk6-client-tracing:v0.0.11
+    image: ghcr.io/grafana/xk6-client-tracing:v0.0.12
     environment:
       - ENDPOINT=alloy:4317
     restart: always
@@ -24,7 +24,7 @@ services:
       - alloy
 
   alloy:
-    image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+    image: grafana/alloy:v1.23.0
     volumes:
       - ./config.alloy:/etc/alloy/config.alloy
     command:
@@ -42,7 +42,7 @@ services:
 
   # supporting services - metrics, visualization and testing
   prometheus:
-    image: prom/prometheus:latest@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    image: prom/prometheus:v3.17.0
     command:
       - --config.file=/etc/prometheus.yaml
       - --web.enable-remote-write-receiver
@@ -54,7 +54,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    image: grafana/grafana:13.4.0
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml
       - ./grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml
@@ -68,7 +68,7 @@ services:
       - "3000:3000"
 
   vulture:
-    image: "grafana/tempo-vulture:${TEMPO_IMAGE_TAG:-3.0.0}"
+    image: "grafana/tempo-vulture:${TEMPO_IMAGE_TAG:-3.1.2}"
     restart: always
     command:
       [

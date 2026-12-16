@@ -15,7 +15,7 @@
 # See README.md for the step-by-step playbook.
 
 x-tempo-v2-image: &tempoV2Image grafana/tempo:2.9.2
-x-tempo-v3-image: &tempoV3Image grafana/tempo:3.0.0
+x-tempo-v3-image: &tempoV3Image grafana/tempo:3.1.2
 
 services:
   # =========================================================================
@@ -23,7 +23,7 @@ services:
   # =========================================================================
 
   rustfs:
-    image: rustfs/rustfs:latest@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+    image: rustfs/rustfs:1.0.7
     environment:
       - RUSTFS_ACCESS_KEY=tempo
       - RUSTFS_SECRET_KEY=supersecret
@@ -40,7 +40,7 @@ services:
   # To switch traffic between v2 and v3, edit the ALLOY_OTLP_UPSTREAM env var
   # (in .env or inline) and `docker compose up -d alloy`.
   alloy:
-    image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+    image: grafana/alloy:v1.23.0
     volumes:
       - ./config.alloy:/etc/alloy/config.alloy
     command:
@@ -54,7 +54,7 @@ services:
       - "12345:12345"
 
   k6-tracing:
-    image: ghcr.io/grafana/xk6-client-tracing:v0.0.11
+    image: ghcr.io/grafana/xk6-client-tracing:v0.0.12
     environment:
       - ENDPOINT=alloy:4317
     restart: always
@@ -62,7 +62,7 @@ services:
       - alloy
 
   prometheus:
-    image: prom/prometheus:latest@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    image: prom/prometheus:v3.17.0
     command:
       - --config.file=/etc/prometheus.yaml
       - --web.enable-remote-write-receiver
@@ -74,7 +74,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    image: grafana/grafana:13.4.0
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml
     environment:
@@ -160,7 +160,7 @@ services:
   # =========================================================================
 
   redpanda:
-    image: redpandadata/redpanda:latest@sha256:8b1076e0d61bfceb66594dc01536427ce0b529f8ead35fdab9763ab6085891ce
+    image: redpandadata/redpanda:v26.3.2
     profiles: ["v3"]
     ports:
       - "9092:9092"
@@ -171,7 +171,7 @@ services:
       --advertise-kafka-addr=PLAINTEXT://redpanda:9092
 
   redpanda-init:
-    image: redpandadata/redpanda:latest@sha256:8b1076e0d61bfceb66594dc01536427ce0b529f8ead35fdab9763ab6085891ce
+    image: redpandadata/redpanda:v26.3.2
     profiles: ["v3"]
     depends_on:
       - redpanda
@@ -187,7 +187,7 @@ services:
         echo "Topic tempo-ingest ready."
 
   redpanda-console:
-    image: docker.redpanda.com/redpandadata/console:v3.5.0
+    image: docker.redpanda.com/redpandadata/console:v3.15.0
     profiles: ["v3"]
     environment:
       - CONFIG_FILEPATH=/etc/redpanda/redpanda-console-config.yaml
@@ -316,7 +316,7 @@ services:
   # confirming tempo_vulture_trace_error_total stays at 0.
   # Independent of the k6+alloy traffic above, which represents real app traces.
   vulture:
-    image: grafana/tempo-vulture:3.1.1@sha256:6e92f9aa0a7256b8a14580b57217ade76aac37bb982e3b7c528d0f3174a6a150
+    image: grafana/tempo-vulture:3.1.2
     profiles: ["v3"]
     restart: always
     hostname: vulture
