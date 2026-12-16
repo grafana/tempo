@@ -3,13 +3,13 @@ package cgtrace
 import (
 	"bytes"
 	"fmt"
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
 
 	"github.com/golang/protobuf/jsonpb" //nolint:all // same decoding as vparquet5
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/common/v1"
 	v1_resource "github.com/grafana/tempo/v3/pkg/tempopb/resource/v1"
 	v1_trace "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
 )
 
 const labelServiceName = "service.name"

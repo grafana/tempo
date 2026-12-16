@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
-	"unsafe"
 
 	"github.com/grafana/tempo/v3/pkg/util"
+	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
@@ -319,12 +318,8 @@ func (it *TraceIterator) isNull(t, c int, r uint32) bool {
 	return v == nil || v.IsNull(i)
 }
 
-// zstr is a zero-copy string over immutable decoded bytes.
 func zstr(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	return unsafe.String(unsafe.SliceData(b), len(b))
+	return string(b)
 }
 
 // kids returns the child rows [first[p], end) of parent row p of table pt through its offset
