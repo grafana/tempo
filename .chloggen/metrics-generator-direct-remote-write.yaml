@@ -1,0 +1,23 @@
+# Changelog entry. Generate a copy with `make chlog-new`, then fill in the fields.
+
+# One of: breaking | change | feature | enhancement | bug_fix | security
+change_type: feature
+
+# Component or area of the change. Must be one of the components in .chloggen/config.yaml,
+# e.g. distributor, querier, query-frontend, storage, operations.
+component: metrics-generator
+
+# A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
+note: "Add `metrics_generator.storage.mode: direct` to remote write generated metrics from memory instead of going through the on-disk WAL."
+
+# (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
+# .chloggen/README.md.
+issues: []
+
+# (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
+subtext: |
+  The default mode is still `wal`. In direct mode, data that fails to send is retried from a bounded in-memory queue
+  and unsent data is lost if the process crashes. Only remote write protocol 1.0 is supported in direct mode.
+
+# The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
+user: csmarchbanks

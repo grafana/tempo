@@ -11,8 +11,22 @@ import (
 	"github.com/prometheus/prometheus/util/compression"
 )
 
+const (
+	// ModeWAL appends generated metrics to a Prometheus agent WAL which is tailed by
+	// the Prometheus remote write queue managers. This is the default.
+	ModeWAL = "wal"
+	// ModeDirect remote writes generated metrics straight from memory, without
+	// writing them to disk first.
+	ModeDirect = "direct"
+)
+
 type Config struct {
+	// Mode selects how generated metrics get from the registry to remote write.
+	// Either "wal" (default) or "direct".
+	Mode string `yaml:"mode,omitempty"`
+
 	// Path to store the WAL. Each tenant will be stored in its own subdirectory.
+	// Not used when mode is "direct".
 	Path string `yaml:"path"`
 
 	Wal agentOptions `yaml:"wal"`
@@ -33,15 +47,29 @@ type Config struct {
 // that NameValidationScheme is set on all write relabel configs. Without this,
 // relabeling panics with "Invalid name validation scheme requested: unset".
 func (cfg *Config) Validate() error {
+	switch cfg.Mode {
+	case "", ModeWAL, ModeDirect:
+	default:
+		return fmt.Errorf("invalid storage mode %q, must be %q or %q", cfg.Mode, ModeWAL, ModeDirect)
+	}
+
 	for i := range cfg.RemoteWrite {
 		if err := cfg.RemoteWrite[i].Validate(model.UTF8Validation); err != nil {
 			return fmt.Errorf("invalid remote write config %q: %w", cfg.RemoteWrite[i].Name, err)
+		}
+
+		// Direct mode only builds remote write v1 requests.
+		msg := cfg.RemoteWrite[i].ProtobufMessage
+		if cfg.Mode == ModeDirect && msg != "" && msg != prometheus_config.DefaultRemoteWriteConfig.ProtobufMessage {
+			return fmt.Errorf("invalid remote write config %q: protobuf_message %q is not supported when storage mode is %q", cfg.RemoteWrite[i].Name, msg, ModeDirect)
 		}
 	}
 	return nil
 }
 
 func (cfg *Config) RegisterFlagsAndApplyDefaults(string, *flag.FlagSet) {
+	cfg.Mode = ModeWAL
+
 	cfg.Wal = agentDefaultOptions()
 
 	cfg.RemoteWriteFlushDeadline = time.Minute

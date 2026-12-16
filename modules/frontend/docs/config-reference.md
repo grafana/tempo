@@ -524,6 +524,7 @@ metrics_generator:
         max_label_name_length: 1024
         max_label_value_length: 2048
     storage:
+        mode: wal
         path: ""
         wal:
             wal_segment_size: 134217728

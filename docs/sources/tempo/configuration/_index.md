@@ -960,7 +960,18 @@ metrics_generator:
     # Storage and remote write configuration
     storage:
 
+        # How generated metrics are handed to remote write.
+        # "wal" appends metrics to a Prometheus Agent WAL on disk, which is then remote written.
+        # "direct" remote writes metrics from memory without writing them to disk first.
+        # In direct mode, `path` and `wal` aren't used, only remote write protocol 1.0 is
+        # supported, and data that fails to send is retried from an in-memory queue. The queue
+        # holds up to `capacity * max_shards` samples per endpoint (from the endpoint's
+        # `queue_config`) and drops the oldest collections when it's full. Set
+        # `queue_config.sample_age_limit` to stop retrying data once it's too old to be useful.
+        [mode: <string> | default = "wal"]
+
         # Path to store the WAL. Each tenant will be stored in its own subdirectory.
+        # Not used when mode is "direct".
         path: <string>
 
         # Configuration for the Prometheus Agent WAL
