@@ -229,8 +229,8 @@ func (h *histogram) collectMetrics(appender storage.Appender, timeMs int64) erro
 	for _, s := range h.series {
 		// If we are about to call Append for the first time on a series,
 		// we need to first insert a 0 value to allow Prometheus to start from a non-null value.
-		// We set the timestamp of the init serie at the end of the previous minute, that way we ensure it ends in a
-		// different aggregation interval to avoid be downsampled.
+		// We set the timestamp of the initial sample to the end of the previous minute, so that it lands in a
+		// different aggregation interval and is not downsampled away.
 		//
 		// The zero sample of a series is appended right before its value. Storage that
 		// sends without a WAL keeps consecutive samples of a series in one request, which
