@@ -114,24 +114,24 @@ func parseGroup(sec []byte, ncol int) (*Group, error) {
 	return g, nil
 }
 
-func readBuf(S *[numStreams]cursor, b *Buf, off *int64) {
-	b.Flags = S[sBFlag].u8()
-	b.Len = S[sBLen].u32()
+func readBuf(s *[numStreams]cursor, b *Buf, off *int64) {
+	b.Flags = s[sBFlag].u8()
+	b.Len = s[sBLen].u32()
 	b.Off = *off
 	*off += int64(b.Len)
 	if b.HasNulls() {
-		b.DefLen = S[sBNull].u32()
-		b.Nulls = S[sBNull].u32()
+		b.DefLen = s[sBNull].u32()
+		b.Nulls = s[sBNull].u32()
 	}
 	switch ZoneKind((b.Flags >> zoneShift) & 3) {
 	case ZoneNone:
 	case ZoneInt:
-		mn := S[sZone].svarint()
-		b.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + S[sZone].svarint()}
+		mn := s[sZone].svarint()
+		b.Zone = Zone{Kind: ZoneInt, Min: mn, Max: mn + s[sZone].svarint()}
 	case ZoneBytes:
-		b.Zone = Zone{Kind: ZoneBytes, BMin: S[sZone].bytes(), BMax: S[sZone].bytes()}
+		b.Zone = Zone{Kind: ZoneBytes, BMin: s[sZone].bytes(), BMax: s[sZone].bytes()}
 	default:
-		S[sZone].fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
+		s[sZone].fail(fmt.Errorf("bad zone kind in flags %#x", b.Flags))
 	}
 }
 

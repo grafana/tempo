@@ -454,10 +454,7 @@ func (w *fileWriter) Close() (Result, error) {
 		}
 	}
 
-	raw, err := w.footer()
-	if err != nil {
-		return Result{}, err
-	}
+	raw := w.footer()
 	comp := w.c.zw.EncodeAll(raw, nil)
 	if _, err := w.sink.Write(comp); err != nil {
 		return Result{}, err

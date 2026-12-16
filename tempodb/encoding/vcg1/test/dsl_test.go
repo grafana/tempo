@@ -260,11 +260,12 @@ func (rw *rowWriter) row(table string, vals ...any) {
 	require.NoError(rw.t, rw.w.EndRow(ti))
 }
 
-func (rw *rowWriter) semi(semiIdx int, owner int, key string, val any) {
-	rw.semiLinks(semiIdx, owner, [2]int32{}, key, val)
+func (rw *rowWriter) semi(row int, key string, val any) {
+	rw.semiLinks(row, [2]int32{}, key, val)
 }
 
-func (rw *rowWriter) semiLinks(semiIdx int, owner int, links [2]int32, key string, val any) {
+func (rw *rowWriter) semiLinks(owner int, links [2]int32, key string, val any) {
+	const semiIdx = 0
 	rw.t.Helper()
 	var err error
 	switch x := val.(type) {
@@ -294,7 +295,8 @@ func (rw *rowWriter) semiLinks(semiIdx int, owner int, links [2]int32, key strin
 	require.NoError(rw.t, err)
 }
 
-func (rw *rowWriter) semiNone(semiIdx int, owner int, key string, vtype uint8) {
+func (rw *rowWriter) semiNone(owner int, key string, vtype uint8) {
+	const semiIdx = 0
 	rw.t.Helper()
 	require.NoError(rw.t, rw.w.AddSemi(semiIdx, uint32(owner), [2]int32{}, key, cgwrite.SemiNone(vtype)))
 }
@@ -445,7 +447,8 @@ func (f *testFile) isNull(table, col string, row uint32) bool {
 	return p.IsNull(idx)
 }
 
-func (f *testFile) kmRuns(level int, key string) []*cg.RunData {
+func (f *testFile) kmRuns(key string) []*cg.RunData {
+	const level = 0
 	f.t.Helper()
 	keyID, ok := f.q.F.KeyID(level, key)
 	require.True(f.t, ok, "key %q not found in level %d", key, level)

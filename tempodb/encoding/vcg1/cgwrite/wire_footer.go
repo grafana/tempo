@@ -120,7 +120,7 @@ func kmSection(flushes []kmFlush, rank []uint32) []byte {
 
 // footer encodes the uncompressed v4 footer from the Writer's schema, key dictionaries,
 // row counts, and group/semi-structured sections.
-func (w *fileWriter) footer() ([]byte, error) {
+func (w *fileWriter) footer() []byte {
 	out := w.schema.Append(nil)
 
 	// Key dictionaries: one per key-major group in schema order, sorted bytewise.
@@ -164,7 +164,7 @@ func (w *fileWriter) footer() ([]byte, error) {
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 // trailer is footer length u32 LE, footer variant, version, magic.

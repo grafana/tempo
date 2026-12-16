@@ -31,11 +31,11 @@ func TestReaderOptionsCacheEvictionAndAnchors(t *testing.T) {
 	raw, res := writeFile(t, s, cgwrite.Options{PageBytes: 128, ChunkBytes: 512, AttrPageBytes: 256, KmBytes: 1024}, func(w *rowWriter) {
 		for i := 0; i < n; i++ {
 			w.row("records", i*10, fmt.Sprintf("tag-%02d", i%10))
-			w.semi(0, i, "lat", float64(i)*0.5)
-			w.semi(0, i, "ok", i%2 == 0)
-			w.semiNone(0, i, "empty", cg.VTEmpty)
-			w.semi(0, i, "tags", [][]byte{[]byte("a"), []byte("b")})
-			w.semi(0, i, "empty_arr", [][]byte(nil))
+			w.semi(i, "lat", float64(i)*0.5)
+			w.semi(i, "ok", i%2 == 0)
+			w.semiNone(i, "empty", cg.VTEmpty)
+			w.semi(i, "tags", [][]byte{[]byte("a"), []byte("b")})
+			w.semi(i, "empty_arr", [][]byte(nil))
 			if m := w.w.MemBytes(); m > memPeak {
 				memPeak = m
 			}
@@ -178,15 +178,15 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 	`)
 	writeFile(t, rmOnly, cgwrite.Options{}, func(w *rowWriter) {
 		w.row("t", 1)
-		w.semi(0, 0, "k", "v")
-		w.semi(0, 0, "i", 1)
-		w.semi(0, 0, "d", 1.5)
-		w.semi(0, 0, "b", true)
-		w.semiNone(0, 0, "n", cg.VTEmpty)
-		w.semi(0, 0, "arr", [][]byte{[]byte("x")})
-		w.semi(0, 0, "iarr", []int64{1, 2})
-		w.semi(0, 0, "darr", []float64{1.5})
-		w.semi(0, 0, "barr", []bool{true})
+		w.semi(0, "k", "v")
+		w.semi(0, "i", 1)
+		w.semi(0, "d", 1.5)
+		w.semi(0, "b", true)
+		w.semiNone(0, "n", cg.VTEmpty)
+		w.semi(0, "arr", [][]byte{[]byte("x")})
+		w.semi(0, "iarr", []int64{1, 2})
+		w.semi(0, "darr", []float64{1.5})
+		w.semi(0, "barr", []bool{true})
 	})
 
 	// Unstored column + Footer out-of-range helpers + OpenKnown error paths.
@@ -301,7 +301,7 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	f := writeAndOpen(t, s, cgwrite.Options{PageBytes: 64, ChunkBytes: 256}, func(w *rowWriter) {
 		for i := 0; i < 40; i++ {
 			w.row("t", i*10, fmt.Sprintf("v-%d", i%5))
-			w.semiLinks(0, i, [2]int32{int32(i), 0}, "k", "val")
+			w.semiLinks(i, [2]int32{int32(i), 0}, "k", "val")
 		}
 	})
 
@@ -395,12 +395,12 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	fullSemi, _ := writeFile(t, semiSchema, semiOpts, func(w *rowWriter) {
 		for i := 0; i < 10; i++ {
 			w.row("s", i)
-			w.semi(0, i, "s", "v")
-			w.semi(0, i, "i", i)
-			w.semi(0, i, "d", float64(i))
-			w.semi(0, i, "b", true)
-			w.semiNone(0, i, "n", cg.VTEmpty)
-			w.semi(0, i, "a", [][]byte{[]byte("x"), []byte("y")})
+			w.semi(i, "s", "v")
+			w.semi(i, "i", i)
+			w.semi(i, "d", float64(i))
+			w.semi(i, "b", true)
+			w.semiNone(i, "n", cg.VTEmpty)
+			w.semi(i, "a", [][]byte{[]byte("x"), []byte("y")})
 		}
 	})
 	for lim := 8; lim < len(fullSemi); lim += max(1, len(fullSemi)/12) {

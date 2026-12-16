@@ -31,8 +31,8 @@ func TestRoundTripStructuredAndSemi(t *testing.T) {
 	f := writeAndOpen(t, s, cgwrite.Options{}, func(w *rowWriter) {
 		for i := 0; i < n; i++ {
 			w.row("items", []byte{byte(i), byte(i + 1)}, 1000+i*10, opt(i%2 == 0, "even"), opt(i%2 == 0, float64(i)*1.5), i%3 == 0)
-			w.semi(0, i, "env", "dev")
-			w.semi(0, i, "seq", i*2)
+			w.semi(i, "env", "dev")
+			w.semi(i, "seq", i*2)
 		}
 	})
 
@@ -54,7 +54,7 @@ func TestRoundTripStructuredAndSemi(t *testing.T) {
 		require.Equal(t, i%3 == 0, f.boolVal("items", "ok", i))
 	}
 
-	envRuns := f.kmRuns(0, "env")
+	envRuns := f.kmRuns("env")
 	require.Len(t, envRuns, 1)
 	require.Len(t, envRuns[0].Rows, n)
 	for i := 0; i < n; i++ {
@@ -62,7 +62,7 @@ func TestRoundTripStructuredAndSemi(t *testing.T) {
 		require.Equal(t, []byte("dev"), envRuns[0].Vals.Bytes(i, envRuns[0].Dict))
 	}
 
-	seqRuns := f.kmRuns(0, "seq")
+	seqRuns := f.kmRuns("seq")
 	require.Len(t, seqRuns, 1)
 	for i := 0; i < n; i++ {
 		require.Equal(t, int64(i*2), seqRuns[0].Vals.Ints[i])
@@ -155,8 +155,8 @@ func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
 		for i := 0; i < n; i++ {
 			w.row("parents", i*3, 3)
 			links := [2]int32{int32(i * 3), 3}
-			w.semiLinks(0, i, links, "region", fmt.Sprintf("eu-%d", i%4))
-			w.semiLinks(0, i, links, "tier", i%3)
+			w.semiLinks(i, links, "region", fmt.Sprintf("eu-%d", i%4))
+			w.semiLinks(i, links, "tier", i%3)
 		}
 	})
 
@@ -165,7 +165,7 @@ func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
 	require.Greater(t, len(km), 1)
 
 	totalOwners := 0
-	for _, run := range f.kmRuns(0, "region") {
+	for _, run := range f.kmRuns("region") {
 		require.Len(t, run.Carry, 2)
 		for j, owner := range run.Rows {
 			require.Equal(t, owner*3, run.Carry[0][j])
@@ -252,32 +252,32 @@ func TestSemiArraysRoundTrip(t *testing.T) {
 	f := writeAndOpen(t, s, cgwrite.Options{}, func(w *rowWriter) {
 		for i := 0; i < 3; i++ {
 			w.row("docs", i)
-			w.semi(0, i, "s_arr", [][]byte{[]byte("a"), []byte(fmt.Sprintf("b%d", i))})
-			w.semi(0, i, "i_arr", []int64{int64(i * 10), int64(i*10 + 1)})
-			w.semi(0, i, "d_arr", []float64{float64(i) + 0.5, float64(i) + 1.5})
-			w.semi(0, i, "b_arr", []bool{i%2 == 0, i%2 != 0})
-			w.semi(0, i, "e_arr", []int64(nil))
-			w.semi(0, i, "e_dbl", []float64(nil))
-			w.semi(0, i, "e_bool", []bool(nil))
+			w.semi(i, "s_arr", [][]byte{[]byte("a"), []byte(fmt.Sprintf("b%d", i))})
+			w.semi(i, "i_arr", []int64{int64(i * 10), int64(i*10 + 1)})
+			w.semi(i, "d_arr", []float64{float64(i) + 0.5, float64(i) + 1.5})
+			w.semi(i, "b_arr", []bool{i%2 == 0, i%2 != 0})
+			w.semi(i, "e_arr", []int64(nil))
+			w.semi(i, "e_dbl", []float64(nil))
+			w.semi(i, "e_bool", []bool(nil))
 		}
 	})
 
 	// 1. Verify key-major exploded runs for all 4 typed arrays + empty array.
-	sRuns := f.kmRuns(0, "s_arr")
+	sRuns := f.kmRuns("s_arr")
 	require.Len(t, sRuns, 1)
 	require.Equal(t, []uint32{0, 0, 1, 1, 2, 2}, sRuns[0].Rows)
 	require.Equal(t, []byte("b2"), sRuns[0].Vals.Bytes(5, sRuns[0].Dict))
 
-	iRuns := f.kmRuns(0, "i_arr")
+	iRuns := f.kmRuns("i_arr")
 	require.Equal(t, []int64{0, 1, 10, 11, 20, 21}, iRuns[0].Vals.Ints)
 
-	dRuns := f.kmRuns(0, "d_arr")
+	dRuns := f.kmRuns("d_arr")
 	require.Equal(t, []float64{0.5, 1.5, 1.5, 2.5, 2.5, 3.5}, dRuns[0].Vals.Floats)
 
-	bRuns := f.kmRuns(0, "b_arr")
+	bRuns := f.kmRuns("b_arr")
 	require.Equal(t, []bool{true, false, false, true, true, false}, bRuns[0].Vals.Bools)
 
-	eRuns := f.kmRuns(0, "e_arr")
+	eRuns := f.kmRuns("e_arr")
 	require.Equal(t, uint8(cg.VTEmptyArr), eRuns[0].Meta.VType)
 	require.Nil(t, eRuns[0].Vals)
 	require.Equal(t, []uint32{0, 1, 2}, eRuns[0].Rows)
