@@ -241,3 +241,107 @@ func TestEdgeAndErrorCases(t *testing.T) {
 	_, err = cg.Open(context.Background(), bytesRangeReader([]byte("tiny")), 4)
 	require.Error(t, err)
 }
+
+func TestSemiArraysRoundTrip(t *testing.T) {
+	s := parseSchema(t, `
+		table docs (
+			id    i32  plain,
+			attrs semi
+		)
+		group core     (id)
+		group attrs_rm (attrs) rm
+		group attrs_km (attrs) km
+	`)
+
+	f := writeAndOpen(t, s, cgwrite.Options{}, func(w *rowWriter) {
+		for i := 0; i < 3; i++ {
+			w.row("docs", i)
+			w.semi(0, i, "s_arr", [][]byte{[]byte("a"), []byte(fmt.Sprintf("b%d", i))})
+			w.semi(0, i, "i_arr", []int64{int64(i * 10), int64(i*10 + 1)})
+			w.semi(0, i, "d_arr", []float64{float64(i) + 0.5, float64(i) + 1.5})
+			w.semi(0, i, "b_arr", []bool{i%2 == 0, i%2 != 0})
+			w.semi(0, i, "e_arr", []int64(nil))
+			w.semi(0, i, "e_dbl", []float64(nil))
+			w.semi(0, i, "e_bool", []bool(nil))
+		}
+	})
+
+	// 1. Verify key-major exploded runs for all 4 typed arrays + empty array.
+	sRuns := f.kmRuns(0, "s_arr")
+	require.Len(t, sRuns, 1)
+	require.Equal(t, []uint32{0, 0, 1, 1, 2, 2}, sRuns[0].Owners)
+	require.Equal(t, []byte("b2"), sRuns[0].Vals.Bytes(5, sRuns[0].Dict))
+
+	iRuns := f.kmRuns(0, "i_arr")
+	require.Equal(t, []int64{0, 1, 10, 11, 20, 21}, iRuns[0].Vals.Ints)
+
+	dRuns := f.kmRuns(0, "d_arr")
+	require.Equal(t, []float64{0.5, 1.5, 1.5, 2.5, 2.5, 3.5}, dRuns[0].Vals.Floats)
+
+	bRuns := f.kmRuns(0, "b_arr")
+	require.Equal(t, []bool{true, false, false, true, true, false}, bRuns[0].Vals.Bools)
+
+	eRuns := f.kmRuns(0, "e_arr")
+	require.Equal(t, uint8(cg.VTEmptyArr), eRuns[0].Meta.VType)
+	require.Nil(t, eRuns[0].Vals)
+	require.Equal(t, []uint32{0, 1, 2}, eRuns[0].Owners)
+
+	// 2. Verify row-major EntriesTable + ElemsTable for all 4 typed arrays.
+	ctx := context.Background()
+	semi := f.q.F.Semi[0]
+	eLo, eHi, _, err := f.q.F.SemiEntryRange(0, 0, 3)
+	require.NoError(t, err)
+	elLo, elHi, _, err := f.q.F.SemiElemRange(0, eLo, eHi)
+	require.NoError(t, err)
+	require.Equal(t, uint32(24), elHi-elLo) // 3 owners * 4 non-empty arrays * 2 elements
+
+	require.NoError(t, f.q.LoadRows(ctx, []cg.RowSel{
+		{T: semi.EntriesTable, Ivs: []cg.Interval{{Lo: eLo, Hi: eHi}}},
+		{T: semi.ElemsTable, Ivs: []cg.Interval{{Lo: elLo, Hi: elHi}}},
+	}))
+
+	colVType, _ := f.q.Column(semi.EntriesTable, cg.AtVType)
+	colElAttr, _ := f.q.Column(semi.ElemsTable, cg.ElAttrRow)
+	colElStr, _ := f.q.Column(semi.ElemsTable, cg.ElStr)
+	colElInt, _ := f.q.Column(semi.ElemsTable, cg.ElInt)
+	colElDbl, _ := f.q.Column(semi.ElemsTable, cg.ElDbl)
+	colElBool, _ := f.q.Column(semi.ElemsTable, cg.ElBool)
+
+	var gotStr []string
+	var gotInt []int64
+	var gotDbl []float64
+	var gotBool []bool
+	for r := elLo; r < elHi; r++ {
+		attrRow, ok, err := colElAttr.Int(r)
+		require.NoError(t, err)
+		require.True(t, ok)
+		vt, ok, err := colVType.Int(uint32(attrRow))
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		switch uint8(vt) {
+		case cg.VTStrArr:
+			v, ok, err := colElStr.Bytes(r)
+			require.NoError(t, err)
+			require.True(t, ok)
+			gotStr = append(gotStr, string(v))
+		case cg.VTIntArr:
+			v, ok, err := colElInt.Int(r)
+			require.NoError(t, err)
+			require.True(t, ok)
+			gotInt = append(gotInt, v)
+		case cg.VTDoubleArr:
+			p, idx, err := colElDbl.At(r)
+			require.NoError(t, err)
+			gotDbl = append(gotDbl, p.Floats[idx])
+		case cg.VTBoolArr:
+			p, idx, err := colElBool.At(r)
+			require.NoError(t, err)
+			gotBool = append(gotBool, p.Bools[idx])
+		}
+	}
+	require.Equal(t, []string{"a", "b0", "a", "b1", "a", "b2"}, gotStr)
+	require.Equal(t, []int64{0, 1, 10, 11, 20, 21}, gotInt)
+	require.Equal(t, []float64{0.5, 1.5, 1.5, 2.5, 2.5, 3.5}, gotDbl)
+	require.Equal(t, []bool{true, false, false, true, true, false}, gotBool)
+}

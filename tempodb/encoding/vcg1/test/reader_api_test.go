@@ -203,6 +203,9 @@ func TestMultiTableAnchorsAndErrorPaths(t *testing.T) {
 		w.semi(0, 0, "b", true)
 		w.semiNone(0, 0, "n", cg.VTEmpty)
 		w.semi(0, 0, "arr", [][]byte{[]byte("x")})
+		w.semi(0, 0, "iarr", []int64{1, 2})
+		w.semi(0, 0, "darr", []float64{1.5})
+		w.semi(0, 0, "barr", []bool{true})
 	})
 
 	// Unstored column + Footer out-of-range helpers + OpenKnown error paths.
@@ -433,7 +436,16 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 			if werr = fwS.AddSemiNone(0, uint32(i), [2]int32{}, "n", cg.VTEmpty); werr != nil {
 				break
 			}
-			werr = fwS.AddSemiStrArray(0, uint32(i), [2]int32{}, "a", [][]byte{[]byte("x"), []byte("y")})
+			if werr = fwS.AddSemiStrArray(0, uint32(i), [2]int32{}, "a", [][]byte{[]byte("x"), []byte("y")}); werr != nil {
+				break
+			}
+			if werr = fwS.AddSemiIntArray(0, uint32(i), [2]int32{}, "ia", []int64{1, 2}); werr != nil {
+				break
+			}
+			if werr = fwS.AddSemiDoubleArray(0, uint32(i), [2]int32{}, "da", []float64{1.5}); werr != nil {
+				break
+			}
+			werr = fwS.AddSemiBoolArray(0, uint32(i), [2]int32{}, "ba", []bool{true, false})
 		}
 		if werr == nil {
 			_, werr = fwS.Close()

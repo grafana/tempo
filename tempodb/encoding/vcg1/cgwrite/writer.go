@@ -356,18 +356,8 @@ func (w *fileWriter) AddSemiStrArray(semiIdx int, owner uint32, links [2]int32, 
 		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
 	}
 	if semiIdx < len(w.semiEntries) {
-		et := w.semiEntries[semiIdx]
-		attrRow := int32(w.rows[et.t])
-		et.i32(cg.AtOwner, int32(owner))
-		et.bytes(cg.AtKey, []byte(key))
-		et.i32(cg.AtVType, cg.VTStrArr)
-		et.null(cg.AtStr)
-		et.null(cg.AtStrRaw)
-		et.null(cg.AtInt)
-		et.null(cg.AtDbl)
-		et.null(cg.AtBool)
-		et.null(cg.AtUnsupported)
-		if err := et.endRow(w); err != nil {
+		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTStrArr)
+		if err != nil {
 			return err
 		}
 		el := w.semiElems[semiIdx]
@@ -392,6 +382,123 @@ func (w *fileWriter) AddSemiStrArray(semiIdx int, owner uint32, links [2]int32, 
 		return w.maybeFlushKm()
 	}
 	return nil
+}
+
+// AddSemiIntArray appends an int64-array entry and its elements to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiIntArray(semiIdx int, owner uint32, links [2]int32, key string, vals []int64) error {
+	if len(vals) == 0 {
+		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
+	}
+	if semiIdx < len(w.semiEntries) {
+		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTIntArr)
+		if err != nil {
+			return err
+		}
+		el := w.semiElems[semiIdx]
+		for _, v := range vals {
+			el.i32(cg.ElAttrRow, attrRow)
+			el.null(cg.ElStr)
+			el.null(cg.ElStrRaw)
+			el.i64(cg.ElInt, v)
+			el.null(cg.ElDbl)
+			el.null(cg.ElBool)
+			if err := el.endRow(w); err != nil {
+				return err
+			}
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		kid := k.key(key)
+		for _, v := range vals {
+			k.addInt(kid, int32(owner), links, v)
+		}
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+// AddSemiDoubleArray appends a float64-array entry and its elements to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiDoubleArray(semiIdx int, owner uint32, links [2]int32, key string, vals []float64) error {
+	if len(vals) == 0 {
+		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
+	}
+	if semiIdx < len(w.semiEntries) {
+		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTDoubleArr)
+		if err != nil {
+			return err
+		}
+		el := w.semiElems[semiIdx]
+		for _, v := range vals {
+			el.i32(cg.ElAttrRow, attrRow)
+			el.null(cg.ElStr)
+			el.null(cg.ElStrRaw)
+			el.null(cg.ElInt)
+			el.f64(cg.ElDbl, v)
+			el.null(cg.ElBool)
+			if err := el.endRow(w); err != nil {
+				return err
+			}
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		kid := k.key(key)
+		for _, v := range vals {
+			k.addDbl(kid, int32(owner), links, v)
+		}
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+// AddSemiBoolArray appends a bool-array entry and its elements to semi-structured column semiIdx.
+func (w *fileWriter) AddSemiBoolArray(semiIdx int, owner uint32, links [2]int32, key string, vals []bool) error {
+	if len(vals) == 0 {
+		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
+	}
+	if semiIdx < len(w.semiEntries) {
+		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTBoolArr)
+		if err != nil {
+			return err
+		}
+		el := w.semiElems[semiIdx]
+		for _, v := range vals {
+			el.i32(cg.ElAttrRow, attrRow)
+			el.null(cg.ElStr)
+			el.null(cg.ElStrRaw)
+			el.null(cg.ElInt)
+			el.null(cg.ElDbl)
+			el.bool(cg.ElBool, v)
+			if err := el.endRow(w); err != nil {
+				return err
+			}
+		}
+	}
+	if semiIdx < len(w.km) {
+		k := w.km[semiIdx]
+		kid := k.key(key)
+		for _, v := range vals {
+			k.addBool(kid, int32(owner), links, v)
+		}
+		return w.maybeFlushKm()
+	}
+	return nil
+}
+
+func (w *fileWriter) addSemiArrayHeader(semiIdx int, owner uint32, key string, vtype uint8) (int32, error) {
+	et := w.semiEntries[semiIdx]
+	attrRow := int32(w.rows[et.t])
+	et.i32(cg.AtOwner, int32(owner))
+	et.bytes(cg.AtKey, []byte(key))
+	et.i32(cg.AtVType, int32(vtype))
+	et.null(cg.AtStr)
+	et.null(cg.AtStrRaw)
+	et.null(cg.AtInt)
+	et.null(cg.AtDbl)
+	et.null(cg.AtBool)
+	et.null(cg.AtUnsupported)
+	return attrRow, et.endRow(w)
 }
 
 // MemBytes estimates the writer's currently buffered in-memory bytes.

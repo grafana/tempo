@@ -282,6 +282,12 @@ func (rw *rowWriter) semiLinks(semiIdx int, owner int, links [2]int32, key strin
 		err = rw.w.AddSemiBool(semiIdx, uint32(owner), links, key, x)
 	case [][]byte:
 		err = rw.w.AddSemiStrArray(semiIdx, uint32(owner), links, key, x)
+	case []int64:
+		err = rw.w.AddSemiIntArray(semiIdx, uint32(owner), links, key, x)
+	case []float64:
+		err = rw.w.AddSemiDoubleArray(semiIdx, uint32(owner), links, key, x)
+	case []bool:
+		err = rw.w.AddSemiBoolArray(semiIdx, uint32(owner), links, key, x)
 	default:
 		rw.t.Fatalf("unsupported semi value type %T for key %q", val, key)
 	}

@@ -55,6 +55,9 @@ type Writer interface {
 	AddSemiBool(semiIdx int, owner uint32, links [2]int32, key string, val bool) error
 	AddSemiNone(semiIdx int, owner uint32, links [2]int32, key string, vtype uint8) error
 	AddSemiStrArray(semiIdx int, owner uint32, links [2]int32, key string, vals [][]byte) error
+	AddSemiIntArray(semiIdx int, owner uint32, links [2]int32, key string, vals []int64) error
+	AddSemiDoubleArray(semiIdx int, owner uint32, links [2]int32, key string, vals []float64) error
+	AddSemiBoolArray(semiIdx int, owner uint32, links [2]int32, key string, vals []bool) error
 
 	MemBytes() int
 	Close() (Result, error)
