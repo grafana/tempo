@@ -15,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgwrite/internal/sink"
 )
 
 // Default writer limits.
@@ -100,7 +101,7 @@ type groupKey struct{ t, gi int }
 // Writer writes a generic CG file described by a cgfile.FileSchema.
 type Writer struct {
 	schema *cg.FileSchema
-	sink   *sink
+	sink   *sink.Sink
 	c      *coder
 
 	pageBytes     int
@@ -160,7 +161,7 @@ func New(w io.Writer, schema *cg.FileSchema, opts Options) (*Writer, error) {
 
 	fw := &Writer{
 		schema:        schema,
-		sink:          &sink{w: w, part: valueOr(opts.PartBytes, PartBytes)},
+		sink:          sink.New(w, valueOr(opts.PartBytes, PartBytes)),
 		c:             &coder{zw: ze},
 		pageBytes:     valueOr(opts.PageBytes, PageBytes),
 		attrPageBytes: valueOr(opts.AttrPageBytes, AttrPageBytes),
@@ -173,7 +174,7 @@ func New(w io.Writer, schema *cg.FileSchema, opts Options) (*Writer, error) {
 	}
 
 	// Write the 4-byte file magic.
-	if _, err := fw.sink.write([]byte(cg.Magic)); err != nil {
+	if _, err := fw.sink.Write([]byte(cg.Magic)); err != nil {
 		ze.Close()
 		return nil, err
 	}
@@ -350,14 +351,14 @@ func (w *Writer) Close() (Result, error) {
 		return Result{}, err
 	}
 	comp := w.c.zw.EncodeAll(raw, nil)
-	if _, err := w.sink.write(comp); err != nil {
+	if _, err := w.sink.Write(comp); err != nil {
 		return Result{}, err
 	}
-	if _, err := w.sink.write(trailer(len(comp))); err != nil {
+	if _, err := w.sink.Write(trailer(len(comp))); err != nil {
 		return Result{}, err
 	}
-	if err := w.sink.flush(); err != nil {
+	if err := w.sink.Flush(); err != nil {
 		return Result{}, err
 	}
-	return Result{Size: w.sink.pos, FooterLen: uint32(len(comp))}, nil
+	return Result{Size: w.sink.Pos, FooterLen: uint32(len(comp))}, nil
 }

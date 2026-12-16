@@ -1,4 +1,4 @@
-package cgfile
+package fetcher
 
 import (
 	"context"

@@ -222,7 +222,7 @@ func (g *groupW) flush(w *Writer) error {
 		return nil
 	}
 	cd := w.c
-	off := w.sink.pos
+	off := w.sink.Pos
 	dicts := make([]dictMeta, len(g.cols))
 	for k, c := range g.cols {
 		var page []byte
@@ -237,15 +237,15 @@ func (g *groupW) flush(w *Writer) error {
 		}
 		cd.data = page
 		z := cd.compress(page)
-		if _, err := w.sink.write(z); err != nil {
+		if _, err := w.sink.Write(z); err != nil {
 			return err
 		}
 		dicts[k] = dictMeta{present: true, len: uint32(len(z)), entries: uint32(n)}
 	}
-	if _, err := w.sink.write(g.out); err != nil {
+	if _, err := w.sink.Write(g.out); err != nil {
 		return err
 	}
-	g.chunks = append(g.chunks, chunkMeta{off: off, len: w.sink.pos - off, dicts: dicts, pages: g.pages})
+	g.chunks = append(g.chunks, chunkMeta{off: off, len: w.sink.Pos - off, dicts: dicts, pages: g.pages})
 	g.npages += len(g.pages)
 	g.pages = nil
 	g.out = g.out[:0]

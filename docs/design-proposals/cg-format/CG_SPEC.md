@@ -156,9 +156,11 @@ bufdesc    = u8 flags | uv len | [uv def_len | uv null_count]     (§5.3 flags, 
   unsupported or empty type have no `values`.
 - `link` buffers store carried integer columns alongside each entry (`INT32`
   `DELTA_BINARY_PACKED`). A key-major group's `carry` list names integer columns on the owner
-  table (such as foreign-key / child-row-ID join columns) whose values at each entry's owner row
-  are copied into `link` buffers, allowing a reader scanning a key-major run to resolve related
-  table rows directly without an extra I/O round trip to the owner table.
+  table (such as foreign-key or child-row-ID join columns) whose values at each entry's owner
+  row are copied into `link` buffers. For example, if table `A` has a semi-structured column
+  `props` and a join column `b_id`, declaring `carry: [b_id]` stores `b_id` inside each run so
+  filtering on `props["k"] = "v"` yields both `owner` (row ID in `A`) and `b_id` in a single
+  I/O wave without an extra round trip to read `A.b_id`.
 - Buffers follow the header back to back in the order `owner`, `dictionary`, `values`, `link*`.
 
 ## 5. Footer

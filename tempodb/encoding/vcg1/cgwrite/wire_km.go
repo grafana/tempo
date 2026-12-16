@@ -134,7 +134,7 @@ func (k *kmLevel) flush(w *Writer, ownerEnd uint32) error {
 		}
 		return int(a.vtype) - int(b.vtype)
 	})
-	f := kmFlush{owner0: k.owner0, owners: ownerEnd - k.owner0, off: w.sink.pos, runs: make([]kmRun, 0, len(bs))}
+	f := kmFlush{owner0: k.owner0, owners: ownerEnd - k.owner0, off: w.sink.Pos, runs: make([]kmRun, 0, len(bs))}
 	for i, b := range bs {
 		r, err := w.writeRun(b, k.nlinks)
 		if err != nil {
@@ -144,7 +144,7 @@ func (k *kmLevel) flush(w *Writer, ownerEnd uint32) error {
 		bs[i] = nil // release the entries as soon as they are written
 		delete(k.buckets, uint64(b.key)<<8|uint64(b.vtype))
 	}
-	f.len = w.sink.pos - f.off
+	f.len = w.sink.Pos - f.off
 	k.flushes = append(k.flushes, f)
 	k.nruns += len(f.runs)
 	k.buckets = map[uint64]*kmBucket{}
@@ -228,7 +228,7 @@ func (w *Writer) writeRun(b *kmBucket, nlinks int) (kmRun, error) {
 	w.pre = pre
 	r.len = uint32(len(pre) + len(h) + len(region))
 	for _, p := range [][]byte{pre, h, region} {
-		if _, err := w.sink.write(p); err != nil {
+		if _, err := w.sink.Write(p); err != nil {
 			return r, err
 		}
 	}
