@@ -472,6 +472,19 @@ ingest:
         # How long to wait for an incoming write request to be successfully committed to the Kafka backend.
         [write_timeout: <duration> | default = 10s]
 
+        # The highest ApiVersions request version the Kafka client sends, up to the
+        # highest version the client supports (5 with the current Kafka client).
+        # The default of 4 keeps the client compatible with backends that close the
+        # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
+        # client sends the highest version it supports.
+        [api_versions_max_version: <int> | default = 4]
+
+        # The largest size, in bytes, that one fetched Kafka batch may decompress to.
+        # A bigger batch stops the client from reading its partition. The default of
+        # 2147483647 (2 GiB minus 1 byte) is the highest value allowed. 0 uses the Kafka
+        # client default of 1073741824 (1 GiB).
+        [max_decompress_batch_bytes: <int> | default = 2147483647]
+
         # The SASL mechanism used to authenticate to Kafka. Supported values:
         # PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, AWS_MSK_IAM.
         # For backwards-compatibility, PLAIN with no username nor password disables SASL.
@@ -910,6 +923,9 @@ metrics_generator:
         [stale_duration: <duration> | default = 15m]
 
         # A list of labels that will be added to all generated metrics.
+        # Set a label that is unique for each metrics-generator StatefulSet or cluster when
+        # multiple StatefulSets write to the same remote write backend. Otherwise, generators with
+        # the same pod name write to the same series.
         [external_labels: <map>]
 
         # If set, the tenant ID will added as label with the given label name to all generated metrics.
@@ -1065,7 +1081,10 @@ query_frontend:
     [multi_tenant_queries_enabled: <bool>]
 
     # Comma-separated list of request header names to include in query logs. Applies
-    # to both query stats and slow queries logs.
+    # to both the query stats log line and the per-query response log lines for
+    # search, metrics, trace by ID and tag queries. Each header value is truncated to
+    # 1 KiB. Do not include headers that carry credentials or session material, such
+    # as Authorization or Cookie, because their values are written to the logs.
     [log_query_request_headers: <string> | default = ""]
 
     # Set a maximum timeout for all api queries at which point the frontend will cancel queued jobs
@@ -1127,6 +1146,16 @@ query_frontend:
         # 0 disables this limit.
         # (default: 168h)
         [max_duration: <duration>]
+
+        # The maximum bytes of backend blocks a search may scan. The allowed range is the longest
+        # range ending at the query end whose blocks fit, raised to min_duration and capped at max_duration.
+        # Data newer than query_backend_after isn't counted. 0 disables this limit.
+        [max_scanned_bytes: <int> | default = 0 ]
+
+        # A search of this range or shorter is always allowed, even if it scans more than max_scanned_bytes.
+        # Has no effect when max_scanned_bytes is 0. Tempo fails to start if min_duration is above max_duration.
+        # 0 means no minimum.
+        [min_duration: <duration> | default = 0s]
 
         # query_backend_after controls where the query-frontend searches for traces.
         # Time ranges newer than query_backend_after will be searched in the live-stores only.
@@ -1217,6 +1246,16 @@ query_frontend:
         # 0 disables this limit.
         [max_duration: <duration> | default = 24h ]
 
+        # The maximum bytes of backend blocks a metrics query may scan. The allowed range is the longest
+        # range ending at the query end whose blocks fit, raised to min_duration and capped at max_duration.
+        # Data newer than query_backend_after isn't counted. 0 disables this limit.
+        [max_scanned_bytes: <int> | default = 0 ]
+
+        # A metrics query of this range or shorter is always allowed, even if it scans more than max_scanned_bytes.
+        # Has no effect when max_scanned_bytes is 0. Tempo fails to start if min_duration is above max_duration.
+        # 0 means no minimum.
+        [min_duration: <duration> | default = 0s ]
+
         # Maximum number of exemplars per range query.
         # Set to 0 to disable exemplars.
         [max_exemplars: <int> | default = 100 ]
@@ -1256,6 +1295,23 @@ query_frontend:
         [enabled: <bool> | default = false]
         [max_queries_per_tenant: <int> | default = 100]
         [max_query_text_bytes: <int> | default = 4096]
+
+    # Estimates how many bytes each querier job reads when the job is created. The estimates are reported in
+    # metrics, and the per-tenant query_budget override charges them to the budget of the tenant.
+    job_cost:
+        # Calibrate the estimates for jobs that read blocks with the bytes the jobs actually read.
+        calibration:
+            # If disabled, the estimates use predefined constant values.
+            [enabled: <bool> | default = true]
+
+            # Limits of the factors of search, metadata and metrics jobs: the bytes a job is estimated to read
+            # per byte of the block range it covers. Must satisfy 0 < min_factor <= max_factor <= 100.
+            [min_factor: <float> | default = 0.001]
+            [max_factor: <float> | default = 10]
+
+        # Fixed estimate in bytes for jobs that read recent data from the live stores.
+        # Set to 0 to not estimate these jobs.
+        [live_store_cost: <int> | default = 262144]
 
 ```
 
@@ -1453,8 +1509,10 @@ backend_scheduler:
       # Maximum number of rescan attempts before requiring operator resubmission
       [max_rescan_generations: <int> | default = 5]
 
-  # How long to wait for a worker to complete a job before timing out internally
-  [job_timeout: <duration> | default = 15s]
+  # How long the scheduler holds a worker's request for the next job open before answering that
+  # there is none. A job is handed out as soon as one exists, so this only sets how often an idle
+  # worker re-polls.
+  [job_timeout: <duration> | default = 5m]
 
   # Path to store local work cache files
   [local_work_path: <string> | default = "/var/tempo"]
@@ -1576,7 +1634,7 @@ storage:
     trace:
 
         # The storage backend to use
-        # Should be one of "gcs", "s3", "azure" or "local" (only supported in the monolithic mode)
+        # Should be one of "gcs", "s3", "s3express", "azure" or "local" (only supported in the monolithic mode)
         # CLI flag -storage.trace.backend
         [backend: <string>]
 
@@ -1828,6 +1886,22 @@ storage:
               # It expects a 32 byte long string.
               encryption_key:
 
+        # S3 directory bucket configuration. Will be used only if value of backend is "s3express".
+        # Takes the options of s3, except insecure, which isn't supported, and list_blocks_concurrency, which is ignored.
+        # Check the S3 doc within this folder for information on directory bucket specific permissions.
+        s3express:
+
+            # Name of the directory bucket, which ends in --x-s3.
+            # Example: "bucket: tempo--euc1-ist1-az1--x-s3"
+            [bucket: <string>]
+
+            # The Region of the bucket's Availability Zone or Local Zone. Required.
+            # Example: "region: eu-central-1"
+            [region: <string>]
+
+            # Optional. Defaults to the bucket's Zonal endpoint, s3express-<zone-id>.<region>.amazonaws.com.
+            [endpoint: <string>]
+
         # Azure configuration. Will be used only if value of backend is "azure".
         azure:
 
@@ -1900,18 +1974,18 @@ storage:
         # How often to repoll the backend for new blocks. Default is 5m
         [blocklist_poll: <duration>]
 
-        # Number of blocks to process in parallel during polling. Default is 50.
+        # Number of unknown blocks to process in parallel per tenant during a full poll. Default is 50.
         [blocklist_poll_concurrency: <int>]
 
         # By default components will pull the blocklist from the tenant index. If that fails the component can
         # fallback to scanning the entire bucket. Set to false to disable this behavior. Default is true.
         [blocklist_poll_fallback: <bool>]
 
-        # Maximum number of workers that should build the tenant index. All other components will download
-        # the index. Default 2.
+        # Maximum number of workers selected to build each tenant's index when the worker ring is enabled.
+        # Other pollers download the index. Default 2.
         [blocklist_poll_tenant_index_builders: <int>]
 
-        # Number of tenants to poll concurrently. Default is 1.
+        # Number of tenants to poll concurrently in each process. Default is 1.
         [blocklist_poll_tenant_concurrency: <int>]
 
         # The oldest allowable tenant index. If an index is pulled that is older than this duration,
@@ -1921,9 +1995,15 @@ storage:
         # Default 0 (disabled).
         [blocklist_poll_stale_tenant_index: <duration>]
 
-        # Offsets the concurrent blocklist polling by a random amount. The maximum amount of offset
-        # is the provided value in milliseconds. This configuration value can be used if the polling
-        # cycle is overwhelming your backend with concurrent requests.
+        # Read the tenant index in the V2 format,
+        # which is smaller and cheaper to decode.
+        # Tempo always writes it, so enable this only after
+        # every component runs a version that supports it.
+        # Default false.
+        [blocklist_poll_tenant_index_v2: <bool>]
+
+        # Delays each unknown block metadata read by a random amount, up to the provided value in milliseconds.
+        # Does not delay tenant-index reads or enforce a cluster-wide request rate limit.
         # Default 0 (disabled)
         [blocklist_poll_jitter_ms: <int>]
 
@@ -2429,16 +2509,17 @@ overrides:
       # Per-user ingestion rate limit (bytes) used in ingestion.
       # Honored by both global and local strategies. With global, this value
       # is divided across healthy distributors.
-      # Results in errors like
-      #   RATE_LIMITED: ingestion rate limit (30000000 bytes) exceeded while
-      #   adding 10 bytes
+      # Results in retryable errors (gRPC ResourceExhausted, HTTP 429) like
+      #   RATE_LIMITED: ingestion rate limit (local: 30000000 bytes/s, global: 0 bytes/s,
+      #   burst: 30000000 bytes) exceeded while adding 10 bytes for user <TENANT>
       [rate_limit_bytes: <int> | default = 30000000 (30MB) ]
 
       # Burst size (bytes) used in ingestion.
-      # Results in errors like
-      #   RATE_LIMITED: ingestion rate limit (30000000 bytes) exceeded while
-      #   adding 10 bytes
       # Ignores rate strategy and is always local.
+      # A single batch larger than this value can never be accepted, so the distributor
+      # rejects it with a non-retryable error (gRPC InvalidArgument, HTTP 400) like
+      #   RATE_LIMITED: batch size (40000000 bytes) exceeds ingestion limit (local: 30000000 bytes/s,
+      #   global: 0 bytes/s, burst: 30000000 bytes) while adding 40000000 bytes for user <TENANT>
       [burst_size_bytes: <int> | default = 30000000 (30MB) ]
 
       # Maximum number of active traces per user, per live-store instance.
@@ -2471,6 +2552,7 @@ overrides:
       [artificial_delay: <duration> | default = 0ms]
 
       # When enabled, the distributor includes retry information in rate-limit responses.
+      # Batches larger than burst_size_bytes never include retry information.
       [retry_info_enabled: <bool> | default = true]
 
       # How far into the future a span's start or end time may be, compared to the
@@ -2496,10 +2578,30 @@ overrides:
       #  in the front-end configuration is used.
       [max_search_duration: <duration> | default = 0s]
 
+      # Per-tenant search max_scanned_bytes. Limits the search range by the bytes of backend blocks it scans.
+      # A value of 0 (default) falls back to the value configured by query_frontend.search.max_scanned_bytes.
+      [max_search_scanned_bytes: <int> | default = 0]
+
+      # Per-tenant search min_duration. Replaces query_frontend.search.min_duration for this tenant.
+      #  A search of this range or shorter is always allowed, unless the tenant's max_duration is lower.
+      #  Must not be above max_search_duration when both are set.
+      # 0 (default) uses the front-end configuration.
+      [min_search_duration: <duration> | default = 0s]
+
       # Per-user max duration for metrics queries. If this value is set to 0 (default), then metrics max_duration
       #  in the front-end configuration is used. This limit is enforced against the user-provided time range,
       #  not the post-alignment range. Queries whose entire window falls within query_end_cutoff are rejected.
       [max_metrics_duration: <duration> | default = 0s]
+
+      # Per-tenant metrics max_scanned_bytes. Limits the metrics query range by the bytes of backend blocks it scans.
+      # A value of 0 (default) falls back to the value configured by query_frontend.metrics.max_scanned_bytes.
+      [max_metrics_scanned_bytes: <int> | default = 0]
+
+      # Per-tenant metrics min_duration. Replaces query_frontend.metrics.min_duration for this tenant.
+      #  A metrics query of this range or shorter is always allowed, unless the tenant's max_duration is lower.
+      #  Must not be above max_metrics_duration when both are set.
+      # 0 (default) uses the front-end configuration.
+      [min_metrics_duration: <duration> | default = 0s]
 
       # Per-user option to left-pad trace IDs with zeros to 32 hex characters in search API responses.
       # When enabled, trace IDs like "8efff798038103d269b633813fc703" will be returned as
@@ -2543,6 +2645,23 @@ overrides:
       # that don't set their own span_pruning param. When not set, the cluster-wide config value
       # is used.
       [span_pruning_enabled: <bool>]
+
+      # EXPERIMENTAL
+      # Per-tenant query budget: limits how many bytes the queries of a tenant may read, per
+      # query-frontend. Queries spend the budget with the bytes they are estimated to read, corrected
+      # with the bytes they actually read. While a tenant has overspent its budget, its queries are
+      # rejected with HTTP 429 and a Retry-After header.
+      query_budget:
+        # "" (disabled), "dry_run" or "enabled". dry_run tracks the budget and counts the queries that
+        # would be rejected, but rejects none.
+        [mode: <string> | default = ""]
+
+        # Bytes per second added to the budget, per query-frontend. 0 means no limit, but with dry_run
+        # or enabled the bytes are still counted.
+        [rate: <int> | default = 0]
+
+        # Maximum budget a tenant can save up, per query-frontend. Must be at least rate.
+        [burst: <int> | default = 0]
 
     # Compaction related overrides
     compaction:
@@ -2794,7 +2913,7 @@ overrides:
 
     client:
       # The storage backend to use
-      # Should be one of "gcs", "s3", "azure" or "local"
+      # Should be one of "gcs", "s3", "s3express", "azure" or "local"
       [backend: <string>]
 
       # Backend-specific configuration, support the same configuration options as the
@@ -2802,6 +2921,7 @@ overrides:
       local:
       gcs:
       s3:
+      s3express:
       azure:
 
       # Check whether the backend supports versioning at startup. If enabled Tempo will not start if
@@ -2872,6 +2992,70 @@ overrides:
 When a tenant matches a per-tenant override entry, Tempo doesn't merge that entry field-by-field with `defaults`. Most fields require you to set every value a tenant needs within its own block (some settings, such as `ingestion.rate_strategy`, always use `defaults`). A few metrics-generator fields fall back to `defaults` when unset, but most, including `processors` and `remote_write_headers`, don't.
 
 For a complete per-tenant `metrics_generator` example, including `remote_write_headers` for per-tenant authentication and environment variable expansion, refer to [Multi-tenancy support](https://grafana.com/docs/tempo/<TEMPO_VERSION>/metrics-from-traces/metrics-generator/multitenancy/).
+
+###### Named runtime override profiles
+
+When many tenants use the same limits,
+define a named profile once in the runtime overrides file
+and assign tenants to it by name.
+Tempo shares the decoded profile between its assigned tenants,
+reducing configuration size and memory use compared with repeated inline blocks.
+
+```yaml
+# /conf/overrides.yaml
+profiles:
+  standard:
+    ingestion:
+      rate_limit_bytes: 1000000
+      burst_size_bytes: 2000000
+    global:
+      max_bytes_per_trace: 5000000
+    compaction:
+      block_retention: 168h
+    metrics_generator:
+      processors: [service-graphs, span-metrics]
+
+overrides:
+  tenant-a:
+    profile: standard
+  tenant-b:
+    profile: standard
+  tenant-c:
+    ingestion:
+      rate_limit_bytes: 500000
+      burst_size_bytes: 1000000
+  "*":
+    profile: standard
+```
+
+A tenant entry can be either a profile reference, written as `profile: <name>`, or an inline override block.
+The wildcard entry can also reference a profile.
+Profile names and tenant IDs are separate,
+so they can use the same name.
+Profiles use the scoped override format shown above.
+They aren't supported in the legacy flat overrides format,
+and Tempo rejects `profile` in `defaults` and inside profile definitions,
+so a profile can't reference another profile.
+
+A tenant entry that sets `profile` can't set any other field.
+Tempo rejects the file instead of applying field-level overrides on top of the profile.
+To customize a single tenant, define another profile or use an inline block.
+
+Profiles have the same field semantics as inline overrides:
+Tempo doesn't merge them field-by-field with `overrides.defaults` or the wildcard entry.
+Existing fallback behavior for individual settings still applies.
+Set all the values required for the tier in its profile.
+An inline tenant block replaces the entire profile selected by the wildcard,
+so it must also include every value that tenant needs.
+
+Changing a profile updates all assigned tenants on the next successful runtime reload.
+An unknown profile reference or invalid profile rejects the reload,
+and Tempo continues to use the last valid configuration.
+At startup there is no previous configuration to keep,
+so the same errors fail the overrides module and Tempo doesn't start.
+The runtime configuration status endpoint and tenant status page
+show each tenant's resolved override values.
+These status responses expand shared profiles into individual tenant blocks.
 
 ##### User-configurable overrides
 

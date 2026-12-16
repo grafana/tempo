@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
 	"github.com/grafana/tempo/v3/modules/frontend/shardtracker"
 	"github.com/grafana/tempo/v3/modules/overrides"
@@ -42,12 +43,17 @@ type queryRangeSharder struct {
 	logger                 log.Logger
 	instantMode            bool
 	jobsPerQuery           *prometheus.HistogramVec
+	estimator              *jobcost.Estimator
 }
 
 type QueryRangeSharderConfig struct {
 	ConcurrentRequests    int           `yaml:"concurrent_jobs,omitempty"`
 	TargetBytesPerRequest int           `yaml:"target_bytes_per_job,omitempty"`
 	MaxDuration           time.Duration `yaml:"max_duration"`
+	// MaxScannedBytes is the most bytes of backend blocks a query range may overlap. 0 disables the limit.
+	MaxScannedBytes uint64 `yaml:"max_scanned_bytes,omitempty"`
+	// MinDuration is the range always allowed when MaxScannedBytes is set, even if it is over MaxScannedBytes.
+	MinDuration time.Duration `yaml:"min_duration,omitempty"`
 	// QueryBackendAfter determines when to query backend storage vs ingesters only.
 	QueryBackendAfter time.Duration `yaml:"query_backend_after,omitempty"`
 	Interval          time.Duration `yaml:"interval,omitempty"`
@@ -57,7 +63,7 @@ type QueryRangeSharderConfig struct {
 }
 
 // newAsyncQueryRangeSharder creates a sharding middleware for search
-func newAsyncQueryRangeSharder(reader tempodb.Reader, o overrides.Interface, cfg QueryRangeSharderConfig, skipASTTransformations []string, instantMode bool, jobsPerQuery *prometheus.HistogramVec, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
+func newAsyncQueryRangeSharder(reader tempodb.Reader, o overrides.Interface, cfg QueryRangeSharderConfig, skipASTTransformations []string, instantMode bool, jobsPerQuery *prometheus.HistogramVec, estimator *jobcost.Estimator, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
 	return pipeline.AsyncMiddlewareFunc[combiner.PipelineResponse](func(next pipeline.AsyncRoundTripper[combiner.PipelineResponse]) pipeline.AsyncRoundTripper[combiner.PipelineResponse] {
 		return queryRangeSharder{
 			next:                   next,
@@ -68,6 +74,7 @@ func newAsyncQueryRangeSharder(reader tempodb.Reader, o overrides.Interface, cfg
 			skipASTTransformations: skipASTTransformations,
 			logger:                 logger,
 			jobsPerQuery:           jobsPerQuery,
+			estimator:              estimator,
 		}
 	})
 }
@@ -111,6 +118,7 @@ func (s queryRangeSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 		return pipeline.NewBadRequest(errors.New("step must be greater than 0")), nil
 	}
 
+	// NOTE - the handler already aligned req, and aligning again widens start by one more step.
 	traceql.AlignRequest(req)
 
 	// Instant queries must not compute exemplars
@@ -203,14 +211,13 @@ func (s *queryRangeSharder) backendRequests(ctx context.Context, tenantID string
 	// range is checked for each window.
 	start := time.Unix(0, int64(backendReq.Start))
 	end := time.Unix(0, int64(backendReq.End))
-	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), start, end, func(m *backend.BlockMeta) bool {
-		return m.ReplicationFactor == backend.MetricsGeneratorReplicationFactor
-	})
+	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), start, end, isRF1Block)
 	if len(blocks) == 0 {
 		// no need to search backend
 		close(reqCh)
 		return
 	}
+	startJobCostQuery(ctx, s.estimator, tenantID, jobcost.OpMetrics)
 
 	// calculate metrics to return to the caller
 	jobMetadata.TotalBlocks = len(blocks)
@@ -320,6 +327,7 @@ func (s *queryRangeSharder) buildBackendRequests(ctx context.Context, tenantID s
 
 		// Set which shard this request belongs to
 		pipelineR.SetResponseData(shard + firstShardIdx)
+		pipelineR.SetCost(blockJobCost(s.estimator, tenantID, jobcost.OpMetrics, m, startPage, pages))
 
 		select {
 		case reqCh <- pipelineR:
@@ -357,6 +365,7 @@ func (s *queryRangeSharder) generatorRequest(tenantID string, parent pipeline.Re
 	})
 
 	subR.SetResponseData(0) // generator requests are always shard 0
+	subR.SetCost(s.estimator.LiveStore())
 
 	return subR, jobMetadata
 }

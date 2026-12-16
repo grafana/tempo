@@ -102,6 +102,9 @@ func RegisterExtension[T Extension](e T) func(*Overrides) T {
 // validateExtensionKey checks that key does not conflict with any reserved name.
 // Must be called with extensionRegistry.Lock held.
 func validateExtensionKey(key string) {
+	if key == profileKey {
+		panic(fmt.Sprintf("overrides: extension key %q is reserved for profile references", key))
+	}
 	if _, exists := extensionRegistry.entries[key]; exists {
 		panic(fmt.Sprintf("overrides: extension %q already registered", key))
 	}
@@ -128,6 +131,9 @@ func validateExtensionLegacyKeys(key string, legacyKeys []string) {
 			panic(fmt.Sprintf("overrides: extension %q has duplicate legacy key %q", key, lk))
 		}
 		seen[lk] = struct{}{}
+		if lk == profileKey {
+			panic(fmt.Sprintf("overrides: extension %q legacy key %q is reserved for profile references; choose a different legacy key", key, lk))
+		}
 		if isKnownLegacyOverridesField(lk) {
 			panic(fmt.Sprintf("overrides: extension %q legacy key %q conflicts with a built-in LegacyOverrides field; choose a different legacy key", key, lk))
 		}
@@ -147,6 +153,12 @@ func validateExtensionLegacyKeys(key string, legacyKeys []string) {
 func processExtensions(o *Overrides) error {
 	if len(o.Extensions) == 0 {
 		return nil
+	}
+
+	// Report the profile key before any other key. Map iteration order is random, so checking it
+	// in the loop below would make the error for an entry with profile and another key unstable.
+	if _, ok := o.Extensions[profileKey]; ok {
+		return &unknownExtensionKeyError{key: profileKey}
 	}
 
 	extensionRegistry.RLock()
@@ -329,6 +341,16 @@ func (e *unknownExtensionKeyError) Error() string {
 func isLegacyExtensionKeyError(err error) bool {
 	var e *unknownExtensionKeyError
 	return errors.As(err, &e) && e.isLegacy
+}
+
+// profileKey is the key of a tenant entry that references a named profile in the per-tenant
+// runtime overrides file. It isn't an extension key.
+const profileKey = "profile"
+
+// isProfileKeyError reports whether err is an unknownExtensionKeyError for the profile key.
+func isProfileKeyError(err error) bool {
+	var e *unknownExtensionKeyError
+	return errors.As(err, &e) && e.key == profileKey
 }
 
 // isExtensionKeyError reports whether err is an unknownExtensionKeyError that does not match a known

@@ -392,3 +392,9 @@ func TestCanceledRequest(t *testing.T) {
 		})
 	}
 }
+
+type slosTestResponse struct{ header http.Header }
+
+func (r slosTestResponse) HTTPResponse() *http.Response { return &http.Response{Header: r.header} }
+func (r slosTestResponse) RequestData() any             { return nil }
+func (r slosTestResponse) IsMetadata() bool             { return false }

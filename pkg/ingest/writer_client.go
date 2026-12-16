@@ -62,7 +62,7 @@ func NewWriterClient(kafkaCfg KafkaConfig, maxInflightProduceRequests int, logge
 		// doesn't take longer than 1s to process them (if it takes longer, the client will buffer data and stop
 		// issuing new Produce requests until some previous ones complete).
 		kgo.DisableIdempotentWrite(),
-		kgo.ProducerLinger(50*time.Millisecond),
+		kgo.ProducerLinger(kafkaCfg.ProducerLinger),
 		kgo.MaxProduceRequestsInflightPerBroker(maxInflightProduceRequests),
 
 		// Unlimited number of Produce retries but a deadline on the max time a record can take to be delivered.
@@ -155,6 +155,8 @@ func commonKafkaClientOptions(cfg KafkaConfig, metrics *kprom.Metrics, logger lo
 			return 30 * time.Second
 		}),
 	}
+
+	opts = append(opts, apiVersionsMaxVersionOpts(cfg.APIVersionsMaxVersion)...)
 
 	// Enable rack-aware fetching (KIP-392) so consumers can fetch from the closest replica.
 	if cfg.ClientRack != "" {

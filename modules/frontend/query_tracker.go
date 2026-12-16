@@ -65,14 +65,17 @@ func newQueryTracker(cfg QueryTrackerConfig, logger log.Logger, registerer prome
 	if !cfg.Enabled {
 		return noOpQueryTracker{}
 	}
+	droppedQueries := promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
+		Name: "tempo_query_frontend_query_tracker_dropped_total",
+		Help: "Total number of query tracking entries dropped because the per-tenant limit was reached. The queries still execute.",
+	}, []string{metricLabelTenant})
+	frontendTenantSeries.register(droppedQueries)
+
 	return &queryTracker{
 		maxQueriesPerTenant: cfg.MaxQueriesPerTenant,
 		maxQueryTextBytes:   cfg.MaxQueryTextBytes,
-		droppedQueries: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
-			Name: "tempo_query_frontend_query_tracker_dropped_total",
-			Help: "Total number of query tracking entries dropped because the per-tenant limit was reached. The queries still execute.",
-		}, []string{metricLabelTenant}),
-		droppedLogger: tempo_log.NewRateLimitedLogger(1, level.Warn(logger)),
+		droppedQueries:      droppedQueries,
+		droppedLogger:       tempo_log.NewRateLimitedLogger(1, level.Warn(logger)),
 	}
 }
 
@@ -94,6 +97,7 @@ func (t *queryTracker) track(ctx context.Context, method, path string, queryText
 		registry := value.(*tenantQueryRegistry)
 		if !registry.reserve(t.maxQueriesPerTenant) {
 			registry.dropped.Add(1)
+			frontendTenantSeries.seen(tenantID)
 			t.droppedQueries.WithLabelValues(tenantID).Inc()
 			t.droppedLogger.Log("msg", "query tracker capacity reached; query continues without tracking", "tenant", tenantID, "max_queries_per_tenant", t.maxQueriesPerTenant)
 			continue

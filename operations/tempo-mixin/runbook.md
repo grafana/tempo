@@ -617,9 +617,13 @@ indicating execution instability or transient failures or possible issues with b
 ## TempoBackendSchedulerCompactionEmptyJobRateHigh
 
 This alert fires when a high number of jobs received by the backend scheduler
-are empty. This can happen when the backoff for the compaction provider is too
-low and the outstanding blocklist is low, meaning that there is not enough work
-to do.
+are empty for an hour. This can happen when the backoff for the compaction
+provider is too low and the outstanding blocklist is low, meaning that there is
+not enough work to do.
+
+Empty jobs on their own are expected when the cluster is idle, and workers
+scale down when there is no work, so a brief or recurring burst is not a
+problem. Act only if the rate persists.
 
 - Check logs for the backend scheduler component for errors
 - Check the blocklist and compare it to the outstanding block list

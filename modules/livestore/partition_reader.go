@@ -117,51 +117,65 @@ func (r *PartitionReader) running(ctx context.Context) error {
 
 	for ctx.Err() == nil {
 		fetches := r.client.PollFetches(ctx)
-		if fetches.Err() != nil {
-			if errors.Is(fetches.Err(), context.Canceled) {
-				return nil
-			}
-			err := collectFetchErrs(fetches)
-			level.Error(r.logger).Log("msg", "encountered error while fetching", "err", err)
-			continue
+		if errors.Is(fetches.Err(), context.Canceled) {
+			return nil
 		}
-
-		r.recordFetchesMetrics(fetches)
-		offset, consumptionErr := r.consume(ctx, fetches.RecordIter(), time.Now())
-		if consumptionErr != nil {
-			// TODO abort ingesting & back off if it's a server error, ignore error if it's a client error
-			level.Error(r.logger).Log("msg", "encountered error processing records; skipping", "err", consumptionErr)
-		}
-		if offset != nil {
-			r.storeOffsetForCommit(ctx, offset)
-		}
-
-		// Calculate lag as the difference between the high watermark and
-		// the last successfully processed (committed) offset.
-		for _, fetch := range fetches {
-			for _, topic := range fetch.Topics {
-				for _, partition := range topic.Partitions {
-					owm := r.offsetWatermark.Load()
-					// if we had consumption error and no last offset registered, we cannot determine lag
-					if owm == nil && consumptionErr != nil {
-						continue
-					}
-					var committedOffset int64
-					var lag int64
-					if owm != nil {
-						committedOffset = owm.At
-						lag = partition.HighWatermark - committedOffset
-						if lag < 0 {
-							lag = 0
-						}
-					} // else offset is not yet set due to no new records, therefore lag is 0
-					r.lag.Store(lag)
-				}
-			}
-		}
+		r.processFetches(ctx, fetches)
 	}
 
 	return nil
+}
+
+// processFetches logs fetch errors and consumes the fetched records.
+// A poll can return an error, such as kgo.ErrDataLoss, together with valid
+// records. The fetch position has already moved past those records, so
+// skipping them would lose them once a later offset is committed.
+func (r *PartitionReader) processFetches(ctx context.Context, fetches kgo.Fetches) {
+	if fetches.Err() != nil {
+		err := collectFetchErrs(fetches)
+		level.Error(r.logger).Log("msg", "encountered error while fetching", "err", err)
+		if fetches.Empty() {
+			return
+		}
+	}
+
+	r.recordFetchesMetrics(fetches)
+	offset, consumptionErr := r.consume(ctx, fetches.RecordIter(), time.Now())
+	if consumptionErr != nil {
+		// TODO abort ingesting & back off if it's a server error, ignore error if it's a client error
+		level.Error(r.logger).Log("msg", "encountered error processing records; skipping", "err", consumptionErr)
+	}
+	if offset != nil {
+		r.storeOffsetForCommit(ctx, offset)
+	}
+
+	// Calculate lag as the difference between the high watermark and
+	// the last successfully processed (committed) offset.
+	for _, fetch := range fetches {
+		for _, topic := range fetch.Topics {
+			for _, partition := range topic.Partitions {
+				// A partition with only an error has no high watermark to compare against.
+				if partition.Err != nil && len(partition.Records) == 0 {
+					continue
+				}
+				owm := r.offsetWatermark.Load()
+				// if we had consumption error and no last offset registered, we cannot determine lag
+				if owm == nil && consumptionErr != nil {
+					continue
+				}
+				var committedOffset int64
+				var lag int64
+				if owm != nil {
+					committedOffset = owm.At
+					lag = partition.HighWatermark - committedOffset
+					if lag < 0 {
+						lag = 0
+					}
+				} // else offset is not yet set due to no new records, therefore lag is 0
+				r.lag.Store(lag)
+			}
+		}
+	}
 }
 
 func (r *PartitionReader) storeOffsetForCommit(ctx context.Context, offset *kadm.Offset) {
@@ -280,9 +294,45 @@ func (r *PartitionReader) fetchLastCommittedOffset(ctx context.Context) (kgo.Off
 		if r.lookbackPeriod == 0 {
 			return kgo.NewOffset().AtEnd(), nil
 		}
-		return kgo.NewOffset().AfterMilli(time.Now().Add(-r.lookbackPeriod).UnixMilli()), nil
+		return r.lookbackOffset(ctx)
 	}
 	return r.cutoffOffset(ctx, offset)
+}
+
+// lookbackOffset returns offset value of the first record whose timestamp is at or after the lookback period
+//
+// It is added as a workaround for the problem that
+// kgo.NewOffset().AfterMilli() returns offset value as timestamp
+// which can lead to wrong lag calculation in live-store
+func (r *PartitionReader) lookbackOffset(ctx context.Context) (kgo.Offset, error) {
+	millis := time.Now().Add(-r.lookbackPeriod).UnixMilli()
+	client := ingest.NewPartitionOffsetClient(r.client, r.topic)
+	partitions := []int32{r.partitionID}
+
+	// fetch end offset first so a no-match lookup cannot skip concurrent appends.
+	ends, err := client.FetchPartitionsLastProducedOffsets(ctx, partitions)
+	if err != nil {
+		return kgo.NewOffset(), fmt.Errorf("fetch end offset before lookback: %w", err)
+	}
+	end, found := ends.Lookup(r.topic, r.partitionID)
+	if !found || end.Offset < 0 {
+		return kgo.NewOffset(), fmt.Errorf("missing valid end offset for partition %d", r.partitionID)
+	}
+
+	starts, err := client.FetchPartitionsOffsetsAfterMilli(ctx, millis, partitions)
+	if err != nil {
+		return kgo.NewOffset(), fmt.Errorf("resolve lookback start offset: %w", err)
+	}
+	start, found := starts.Lookup(r.topic, r.partitionID)
+	if !found || start.Offset < -1 {
+		return kgo.NewOffset(), fmt.Errorf("missing valid lookback offset for partition %d", r.partitionID)
+	}
+
+	// no new records have been produced since the lookback period, use latest offset
+	if start.Offset == -1 {
+		start.Offset = end.Offset
+	}
+	return kgo.NewOffset().At(start.Offset), nil
 }
 
 func (r *PartitionReader) cutoffOffset(ctx context.Context, offset kadm.OffsetResponse) (kgo.Offset, error) {

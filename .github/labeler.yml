@@ -1,0 +1,4 @@
+# Used by .github/workflows/labeler.yml.
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: 'docs/**'

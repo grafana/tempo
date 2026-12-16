@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: block-builder
+note: Stop the live traces iterator goroutine when a block flush is abandoned, so a failed flush no longer leaks the tenant's live traces.
+issues: []
+user: zalegrala

@@ -67,12 +67,12 @@ You can configure the backend using the following options:
 - Load an existing tempo configuration file using the `--config-file` (`-c`) option. This is the recommended option
   for frequent usage. Refer to [Configuration](../../configuration/) documentation for more information.
 - Specify individual settings:
-  - `--backend <value>` The storage backend type, one of `s3`, `gcs`, `azure`, and `local`.
+  - `--backend <value>` The storage backend type, one of `s3`, `s3express`, `gcs`, `azure`, and `local`.
   - `--bucket <value>` The bucket name. The meaning of this value is backend-specific. Refer to [Configuration](../../configuration/) documentation for more information.
-  - `--s3-endpoint <value>` The S3 API endpoint (i.e. s3.dualstack.us-east-2.amazonaws.com).
-  - `--s3-user <value>`, `--s3-pass <value>` The S3 user name and password (or access key and secret key).
+  - `--s3-endpoint <value>` The S3 API endpoint (i.e. s3.dualstack.us-east-2.amazonaws.com), for the `s3` and `s3express` backends.
+  - `--s3-user <value>`, `--s3-pass <value>` The S3 user name and password (or access key and secret key), for the `s3` and `s3express` backends.
     Optional, as Tempo CLI supports the same authentication mechanisms as Tempo. Refer to [S3 permissions documentation](../../configuration/hosted-storage/s3/) for more information.
-  - `--insecure-skip-verify` skip TLS verification, only applies to S3 and GCS.
+  - `--insecure-skip-verify` skip TLS verification, only applies to S3, S3 Express and GCS.
 
 Each option applies only to the command in which it's used. For example, `--backend <value>` doesn't permanently change where Tempo stores data. It only changes it for command in which you apply the option.
 
@@ -810,6 +810,65 @@ Example:
 
 ```bash
 tempo-cli parquet convert-4to5 ./block-in ./block-out "span.http.method" "int/span.http.status_code" "blob/span.db.statement"
+```
+
+## Parquet rewrite command
+
+Rewrites an existing Parquet block in its own format,
+optionally with a new list of dedicated attribute columns or with trace fingerprints.
+The input block isn't changed.
+
+```bash
+tempo-cli parquet rewrite <in path> [<out path>] [<list of dedicated columns>]
+```
+
+Arguments:
+
+- `in path` Path to an existing block directory.
+- `out path` Folder to write the new block to. The default is `./out`.
+  The block is written to `<out path>/<tenant>/<block ID>` with the input's tenant and block ID.
+  That directory must not exist.
+- `list of dedicated columns` Optional list of columns to make dedicated,
+  in the same syntax as [Convert vParquet4 to vParquet5](#convert-vparquet4-to-vparquet5).
+  The list replaces the input block's dedicated columns.
+  If not specified, the input block's dedicated columns are kept.
+
+Options:
+
+- `--row-group-size-bytes <value>` Target row group size in bytes. The default is `104857600` (100 MiB).
+- `--bloom-fp <value>` Bloom filter false positive rate. The default is the input block's rate.
+- `--bloom-shard-size-bytes <value>` Bloom filter shard size in bytes. The default is the input block's shard size.
+- `--fingerprint <value>` Trace fingerprints to write.
+  `v1` computes a fingerprint for each trace and needs a vParquet5 block.
+  `none` writes no fingerprints.
+  Fingerprints are never copied from the input block,
+  so this option is required when the input block has fingerprints.
+- `--fingerprint-report <path>` After the rewrite, read the new block back
+  and write a JSON report of fingerprint measurements to this file.
+  Needs a vParquet5 block.
+  The file must not exist, and it can't be in the input or output block directory.
+
+{{< admonition type="note" >}}
+A block written with `--fingerprint v1` is flagged `nocompact`,
+because compaction doesn't recompute fingerprints when it merges traces.
+{{< /admonition >}}
+
+The fingerprint report records the rewrite time and memory use,
+the size of the fingerprint columns,
+how many traces got a fingerprint,
+the time and allocations it took to compute them,
+and how close the estimated similarity of sampled trace pairs is to their exact similarity.
+`accuracy.byExactSimilarity` breaks that error down by the pairs' exact similarity,
+in buckets from 0 to 0.3, 0.5, 0.7, 0.9 and 1.
+Most sampled pairs are unrelated traces,
+so the buckets show the error for the similar traces a search returns.
+Write a report with and without fingerprints to compare the two rewrites.
+If the rewrite fails, the report records the failure and how many input rows were read.
+
+Example:
+
+```bash
+tempo-cli parquet rewrite ./block-in ./out --fingerprint v1 --fingerprint-report ./report.json
 ```
 
 ## Migrate tenant command

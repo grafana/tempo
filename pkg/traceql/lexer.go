@@ -131,6 +131,9 @@ func (l *lexer) Lex(lval *yySymType) int {
 	//  done parsing
 	if l.parsingAttribute && !isAttributeRune(l.Peek()) {
 		l.parsingAttribute = false
+		// reset the scope so a finished parent. attribute doesn't make a later
+		// .span.x or .resource.x read as a scoped attribute
+		l.currentScope = 0
 		return END_ATTRIBUTE
 	}
 

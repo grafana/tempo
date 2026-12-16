@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
@@ -235,6 +236,121 @@ func TestFrontendBadConfigFails(t *testing.T) {
 	}, nil, nil, nil, nil, "", fakeHTTPAuthMiddleware, nil, log.NewNopLogger(), nil)
 	assert.EqualError(t, err, "most recent shards must be greater than 0")
 	assert.Nil(t, f)
+}
+
+func TestFrontendInvalidJobCostConfigFails(t *testing.T) {
+	f, err := New(Config{
+		TraceByID: TraceByIDConfig{
+			QueryShards: maxQueryShards,
+			SLO:         testSLOcfg,
+		},
+		Search: SearchConfig{
+			Sharder: SearchSharderConfig{
+				ConcurrentRequests:    defaultConcurrentRequests,
+				TargetBytesPerRequest: defaultTargetBytesPerRequest,
+				MostRecentShards:      defaultMostRecentShards,
+			},
+			SLO: testSLOcfg,
+		},
+		JobCost: jobcost.Config{
+			Calibration: jobcost.CalibrationConfig{Enabled: true, MinFactor: 0.5, MaxFactor: 0.1},
+		},
+	}, nil, nil, nil, nil, "", fakeHTTPAuthMiddleware, nil, log.NewNopLogger(), nil)
+	assert.ErrorContains(t, err, "frontend job cost: query_frontend.job_cost.calibration: min_factor (0.5) and max_factor (0.1)")
+	assert.Nil(t, f)
+}
+
+func TestFrontendDurationValidation(t *testing.T) {
+	tcs := []struct {
+		name    string
+		modify  func(cfg *Config)
+		wantErr string
+	}{
+		{
+			name:    "search min_duration",
+			modify:  func(cfg *Config) { cfg.Search.Sharder.MinDuration = -time.Hour },
+			wantErr: "frontend search min_duration should not be negative",
+		},
+		{
+			name:    "search max_duration",
+			modify:  func(cfg *Config) { cfg.Search.Sharder.MaxDuration = -time.Hour },
+			wantErr: "frontend search max_duration should not be negative",
+		},
+		{
+			name:    "metrics min_duration",
+			modify:  func(cfg *Config) { cfg.Metrics.Sharder.MinDuration = -time.Hour },
+			wantErr: "frontend metrics min_duration should not be negative",
+		},
+		{
+			name:    "metrics max_duration",
+			modify:  func(cfg *Config) { cfg.Metrics.Sharder.MaxDuration = -time.Hour },
+			wantErr: "frontend metrics max_duration should not be negative",
+		},
+		{
+			name: "search min_duration above max_duration",
+			modify: func(cfg *Config) {
+				cfg.Search.Sharder.MinDuration = 2 * time.Hour
+				cfg.Search.Sharder.MaxDuration = time.Hour
+			},
+			wantErr: "frontend search min_duration should not be greater than max_duration",
+		},
+		{
+			name: "metrics min_duration above max_duration",
+			modify: func(cfg *Config) {
+				cfg.Metrics.Sharder.MinDuration = 2 * time.Hour
+				cfg.Metrics.Sharder.MaxDuration = time.Hour
+			},
+			wantErr: "frontend metrics min_duration should not be greater than max_duration",
+		},
+		{
+			name: "min_duration equal to max_duration",
+			modify: func(cfg *Config) {
+				cfg.Search.Sharder.MinDuration = time.Hour
+				cfg.Search.Sharder.MaxDuration = time.Hour
+				cfg.Metrics.Sharder.MinDuration = time.Hour
+				cfg.Metrics.Sharder.MaxDuration = time.Hour
+			},
+		},
+		{
+			name: "min_duration with no max_duration",
+			modify: func(cfg *Config) {
+				cfg.Search.Sharder.MinDuration = time.Hour
+				cfg.Metrics.Sharder.MinDuration = time.Hour
+			},
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				TraceByID: TraceByIDConfig{QueryShards: maxQueryShards},
+				Search: SearchConfig{
+					Sharder: SearchSharderConfig{
+						ConcurrentRequests:    defaultConcurrentRequests,
+						TargetBytesPerRequest: defaultTargetBytesPerRequest,
+						MostRecentShards:      defaultMostRecentShards,
+					},
+					SLO: testSLOcfg,
+				},
+				Metrics: MetricsConfig{
+					Sharder: QueryRangeSharderConfig{
+						ConcurrentRequests:    defaultConcurrentRequests,
+						TargetBytesPerRequest: defaultTargetBytesPerRequest,
+						Interval:              5 * time.Minute,
+					},
+					SLO: testSLOcfg,
+				},
+			}
+			tc.modify(&cfg)
+			f, err := New(cfg, nil, nil, nil, nil, "", fakeHTTPAuthMiddleware, nil, log.NewNopLogger(), nil)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.NotNil(t, f)
+				return
+			}
+			require.EqualError(t, err, tc.wantErr)
+			require.Nil(t, f)
+		})
+	}
 }
 
 func TestBlockMetasForSearch(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"hash"
 	"hash/fnv"
-	"sort"
+	"slices"
 	"time"
 
 	kitlog "github.com/go-kit/log"
@@ -130,8 +130,8 @@ func (l *LiveTraces[T]) CutIdle(now time.Time, immediate bool) []*LiveTrace[T] {
 		}
 	}
 
-	sort.Slice(toCut, func(i, j int) bool {
-		return bytes.Compare(toCut[i].ID, toCut[j].ID) == -1
+	slices.SortFunc(toCut, func(a, b *LiveTrace[T]) int {
+		return bytes.Compare(a.ID, b.ID)
 	})
 
 	return toCut

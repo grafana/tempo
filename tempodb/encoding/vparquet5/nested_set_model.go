@@ -1,7 +1,8 @@
 package vparquet5
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
 
@@ -87,8 +88,8 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 		s.ServiceName = key
 		trace.ServiceStats = append(trace.ServiceStats, s)
 	}
-	sort.Slice(trace.ServiceStats, func(i, j int) bool {
-		return trace.ServiceStats[i].ServiceName < trace.ServiceStats[j].ServiceName
+	slices.SortFunc(trace.ServiceStats, func(a, b ServiceStats) int {
+		return cmp.Compare(a.ServiceName, b.ServiceName)
 	})
 
 	// check preconditions before assignment

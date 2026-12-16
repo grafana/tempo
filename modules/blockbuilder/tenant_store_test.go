@@ -1,16 +1,19 @@
 package blockbuilder
 
 import (
+	"context"
 	"flag"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/tempo/v3/pkg/util/test"
+	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/wal"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 func getTenantStore(t *testing.T, startTime time.Time, cycleDuration, slackDuration time.Duration) (*tenantStore, error) {
@@ -238,4 +241,48 @@ func TestTenantStoreNoCompactFlag(t *testing.T) {
 	require.EqualValues(t, count, actualMeta.TotalObjects)
 	require.EqualValues(t, 1, actualMeta.TotalRecords)
 	require.Greater(t, actualMeta.Size_, uint64(0))
+}
+
+// cancelAfterBlockMeta cancels a context once determineBlockIDs has read the
+// block meta, so Flush enters CreateBlock with a cancelled context. This
+// mimics a sibling tenant's upload failing and cancelling the errgroup.
+type cancelAfterBlockMeta struct {
+	tempodb.Reader
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterBlockMeta) BlockMeta(ctx context.Context, tenantID string, blockID backend.UUID) (*backend.BlockMeta, *backend.CompactedBlockMeta, error) {
+	m, cm, err := c.Reader.BlockMeta(ctx, tenantID, blockID)
+	c.cancel()
+	return m, cm, err
+}
+
+// A Flush abandoned by context cancellation must not leave the live traces
+// iterator goroutine running, because it pins the tenant's whole live traces map.
+func TestTenantStoreFlushCancelledDoesNotLeakIterator(t *testing.T) {
+	var (
+		startTime = time.Now().Add(-time.Hour)
+		store     = newStoreWithLogger(t.Context(), t, log.NewNopLogger())
+	)
+
+	ts, err := getTenantStore(t, startTime, 5*time.Minute, 5*time.Minute)
+	require.NoError(t, err)
+
+	// Many traces so the iterator has several chunks left to send after the consumer stops.
+	for i := 0; i < 20; i++ {
+		req := test.MakePushBytesRequest(t, 10, nil, uint64(startTime.UnixNano()), uint64(startTime.Add(time.Minute).UnixNano()))
+		for j := range req.Traces {
+			require.NoError(t, ts.AppendTrace(req.Ids[j], req.Traces[j].Slice, startTime))
+		}
+	}
+
+	before := goleak.IgnoreCurrent()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err = ts.Flush(ctx, cancelAfterBlockMeta{Reader: store, cancel: cancel}, store, store)
+	require.Error(t, err)
+
+	goleak.VerifyNone(t, before, goleak.IgnoreTopFunction("testing.(*T).Run"))
 }

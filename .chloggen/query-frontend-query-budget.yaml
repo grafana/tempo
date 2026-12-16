@@ -1,0 +1,13 @@
+change_type: enhancement
+
+component: query-frontend
+
+note: Add an experimental per-tenant query budget that rejects queries with 429 while a tenant reads more than its budget allows. Configured with the `read.query_budget` overrides.
+
+issues: []
+
+subtext: |
+  With `mode: dry_run` the queries that would be rejected are only counted. Rejected queries get a `Retry-After` header, and gRPC clients a `RetryInfo` detail. Adds the `tempo_query_frontend_query_budget_*` metrics.
+  429 responses of jobs now keep their `Retry-After` header when they are combined.
+
+user: stoewer
