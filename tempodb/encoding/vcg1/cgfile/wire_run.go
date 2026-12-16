@@ -14,7 +14,7 @@ func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
 	h := &cursor{b: b[c.p : c.p+int(hl)]}
 	o := off + int64(c.p) + int64(hl)
 	rb := &RunBody{}
-	runBuf(h, &rb.Owner, &o)
+	runBuf(h, &rb.Row, &o)
 	if h.u8() != 0 {
 		rb.Dict = DictDesc{Off: o, Len: h.u32(), Entries: h.u32()}
 		o += int64(rb.Dict.Len)
@@ -25,9 +25,9 @@ func ParseRunHeader(b []byte, off int64) (*RunBody, error) {
 		runBuf(h, rb.Val, &o)
 	}
 	if n := int(misc >> 1); n > 0 {
-		rb.Links = make([]Buf, n)
-		for i := range rb.Links {
-			runBuf(h, &rb.Links[i], &o)
+		rb.Carry = make([]Buf, n)
+		for i := range rb.Carry {
+			runBuf(h, &rb.Carry[i], &o)
 		}
 	}
 	if h.err != nil {
@@ -62,12 +62,12 @@ func (q *Request) KeyRuns(l int, key uint32, o0, o1 uint32) ([]RunRef, error) {
 	var out []RunRef
 	for fi := range km {
 		k := &km[fi]
-		if k.Owner0 >= o1 || k.Owner0+k.Owners <= o0 {
+		if k.Row0 >= o1 || k.Row0+k.Rows <= o0 {
 			continue
 		}
 		a, b := k.KeyRuns(key)
 		for i := a; i < b; i++ {
-			out = append(out, RunRef{Level: l, Flush: fi, Run: i})
+			out = append(out, RunRef{Km: l, Flush: fi, Run: i})
 		}
 	}
 	return out, nil
@@ -77,7 +77,7 @@ func (q *Request) KeyRuns(l int, key uint32, o0, o1 uint32) ([]RunRef, error) {
 func (q *Request) Run(ref RunRef) *RunData { return q.runs[ref] }
 
 func (q *Request) runMeta(ref RunRef) (*Run, Unit, error) {
-	km, err := q.Km(ref.Level)
+	km, err := q.Km(ref.Km)
 	if err != nil {
 		return nil, Unit{}, err
 	}
@@ -105,7 +105,7 @@ func (q *Request) decodeRun(ref RunRef) (*RunData, error) {
 	sub := func(x *Buf) []byte { return b[x.Off-r.Off : x.Off-r.Off+int64(x.Len)] }
 	rows := int(r.Rows)
 	out := &RunData{Ref: ref, Meta: *r}
-	if out.Owners, err = q.dec.u32s(sub(&rb.Owner), &rb.Owner, rows); err != nil {
+	if out.Rows, err = q.dec.u32s(sub(&rb.Row), &rb.Row, rows); err != nil {
 		return nil, fmt.Errorf("cgfile: run %+v owners: %w", ref, err)
 	}
 	out.Dict = &Dict{}
@@ -126,9 +126,9 @@ func (q *Request) decodeRun(ref RunRef) (*RunData, error) {
 			return nil, fmt.Errorf("cgfile: run %+v values: %w", ref, err)
 		}
 	}
-	out.Links = make([][]uint32, len(rb.Links))
-	for i := range rb.Links {
-		if out.Links[i], err = q.dec.u32s(sub(&rb.Links[i]), &rb.Links[i], rows); err != nil {
+	out.Carry = make([][]uint32, len(rb.Carry))
+	for i := range rb.Carry {
+		if out.Carry[i], err = q.dec.u32s(sub(&rb.Carry[i]), &rb.Carry[i], rows); err != nil {
 			return nil, fmt.Errorf("cgfile: run %+v links: %w", ref, err)
 		}
 	}

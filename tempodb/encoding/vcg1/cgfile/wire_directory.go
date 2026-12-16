@@ -188,8 +188,8 @@ func parseKm(sec []byte) ([]KmFlush, error) {
 	runs := make([]Run, 0, len(S[sRMisc].b)) // one misc byte per run
 	for fi := range out {
 		k := &out[fi]
-		k.Owner0 = S[sHead].u32()
-		k.Owners = S[sHead].u32()
+		k.Row0 = S[sHead].u32()
+		k.Rows = S[sHead].u32()
 		off := int64(S[sRegion].uvarint())
 		k.Off = off
 		k.Len = int64(S[sRegion].uvarint())

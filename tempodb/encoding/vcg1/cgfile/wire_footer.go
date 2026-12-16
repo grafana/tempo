@@ -155,7 +155,7 @@ func parseFooter(raw []byte) (*Footer, error) {
 		}
 		idx := len(f.Semi)
 		f.Semi = append(f.Semi, SemiInfo{
-			OwnerTable:   t,
+			Table:   t,
 			Col:          col,
 			Name:         name,
 			EntriesTable: -1,

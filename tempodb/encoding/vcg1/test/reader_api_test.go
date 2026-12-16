@@ -314,9 +314,9 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	_, err = f.q.KeyRuns(99, 0, 0, 10)
 	require.Error(t, err)
 	require.Error(t, f.q.Load(ctx, []cg.PageSel{{T: 99, C: 0, Pages: []int{0}}}, nil))
-	require.Error(t, f.q.Load(ctx, nil, []cg.RunRef{{Level: 99, Flush: 0, Run: 0}}))
-	require.Error(t, f.q.Load(ctx, nil, []cg.RunRef{{Level: 0, Flush: 99, Run: 0}}))
-	require.Error(t, f.q.Load(ctx, nil, []cg.RunRef{{Level: 0, Flush: 0, Run: 99}}))
+	require.Error(t, f.q.Load(ctx, nil, []cg.RunRef{{Km: 99, Flush: 0, Run: 0}}))
+	require.Error(t, f.q.Load(ctx, nil, []cg.RunRef{{Km: 0, Flush: 99, Run: 0}}))
+	require.Error(t, f.q.Load(ctx, nil, []cg.RunRef{{Km: 0, Flush: 0, Run: 99}}))
 	require.Error(t, f.q.LoadRows(ctx, []cg.RowSel{{T: 99, Cols: []int{0}, Ivs: []cg.Interval{{Lo: 0, Hi: 1}}}}))
 	require.NoError(t, f.q.LoadRows(ctx, []cg.RowSel{{T: 0, Ivs: nil}}))
 
@@ -332,7 +332,7 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	qC, err := rdC.NewRequest(ctx)
 	require.NoError(t, err)
 	require.Error(t, qC.LoadRows(ctx, []cg.RowSel{{T: 0, Cols: []int{0, 1}, Ivs: []cg.Interval{{Lo: 0, Hi: 10}}}}))
-	require.Error(t, qC.Load(ctx, nil, []cg.RunRef{{Level: 0, Flush: 0, Run: 0}}))
+	require.Error(t, qC.Load(ctx, nil, []cg.RunRef{{Km: 0, Flush: 0, Run: 0}}))
 
 	// Backend error during data Load.
 	dataFails := errRRFunc(func(_ context.Context, off int64, dst []byte) error {
@@ -389,31 +389,31 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 			if werr = fwS.EndRow(0); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiStr(0, uint32(i), [2]int32{}, "s", []byte("v")); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "s", cgwrite.SemiStr([]byte("v"))); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiInt(0, uint32(i), [2]int32{}, "i", int64(i)); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "i", cgwrite.SemiInt(int64(i))); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiDouble(0, uint32(i), [2]int32{}, "d", float64(i)); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "d", cgwrite.SemiDouble(float64(i))); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiBool(0, uint32(i), [2]int32{}, "b", true); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "b", cgwrite.SemiBool(true)); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiNone(0, uint32(i), [2]int32{}, "n", cg.VTEmpty); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "n", cgwrite.SemiNone(cg.VTEmpty)); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiStrArray(0, uint32(i), [2]int32{}, "a", [][]byte{[]byte("x"), []byte("y")}); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "a", cgwrite.SemiStrArray([][]byte{[]byte("x"), []byte("y")})); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiIntArray(0, uint32(i), [2]int32{}, "ia", []int64{1, 2}); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "ia", cgwrite.SemiIntArray([]int64{1, 2})); werr != nil {
 				break
 			}
-			if werr = fwS.AddSemiDoubleArray(0, uint32(i), [2]int32{}, "da", []float64{1.5}); werr != nil {
+			if werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "da", cgwrite.SemiDoubleArray([]float64{1.5})); werr != nil {
 				break
 			}
-			werr = fwS.AddSemiBoolArray(0, uint32(i), [2]int32{}, "ba", []bool{true, false})
+			werr = fwS.AddSemi(0, uint32(i), [2]int32{}, "ba", cgwrite.SemiBoolArray([]bool{true, false}))
 		}
 		if werr == nil {
 			_, werr = fwS.Close()
@@ -427,7 +427,7 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 	runMeta := km[0].Runs[0]
 	rb, err := cg.ParseRunHeader(f.raw[runMeta.Off:runMeta.Off+int64(runMeta.Len)], runMeta.Off)
 	require.NoError(t, err)
-	for _, off := range []int64{rb.Owner.Off, rb.Dict.Off, rb.Val.Off, rb.Links[0].Off} {
+	for _, off := range []int64{rb.Row.Off, rb.Dict.Off, rb.Val.Off, rb.Carry[0].Off} {
 		if off <= 0 {
 			continue
 		}
@@ -440,7 +440,7 @@ func TestReaderLoadAndCorruptionErrors(t *testing.T) {
 		require.NoError(t, err)
 		qM, err := rdM.NewRequest(ctx)
 		require.NoError(t, err)
-		require.Error(t, qM.Load(ctx, nil, []cg.RunRef{{Level: 0, Flush: 0, Run: 0}}))
+		require.Error(t, qM.Load(ctx, nil, []cg.RunRef{{Km: 0, Flush: 0, Run: 0}}))
 		rdM.Close()
 	}
 

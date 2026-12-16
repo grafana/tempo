@@ -22,7 +22,7 @@ numbered code is registered in [CG_VARIANTS.md](CG_VARIANTS.md).
 | page | one row range of every column of a structured group |
 | buffer | one column of one page: optional null levels, then a value section |
 | flush | the unit a key-major group writes: its buffered entries sorted by key and cut into runs |
-| run | the entries of one `(key, value type)` in a flush: owner row IDs, an optional dictionary, values, and carried columns |
+| run | the entries of one `(key, value type)` in a flush: table row IDs, an optional dictionary, values, and carried columns |
 | footer | the only metadata: self-describing schema, key dictionaries, row counts, and where every page and run is |
 
 In one sentence: *a file holds tables; a table's columns are stored by column groups; a

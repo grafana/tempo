@@ -46,11 +46,11 @@ type GroupDef struct {
 	Cols []int
 }
 
-// SemiInfo describes one semi-structured column in the footer: its owner table, the virtual
+// SemiInfo describes one semi-structured column in the footer: its table, the virtual
 // table ids assigned to its row-major entry and element streams (or -1 if absent), and its
 // key-major dictionary/flush index (or -1 if absent).
 type SemiInfo struct {
-	OwnerTable   int
+	Table        int
 	Col          int
 	Name         string
 	EntriesTable int
@@ -143,7 +143,7 @@ type Group struct {
 
 // Run is one (key, value type) run of a key-major flush.
 type Run struct {
-	Key   uint32 // index into Footer.Keys[level]
+	Key   uint32 // index into Footer.Keys[km]
 	VType uint8
 	VCol  uint8  // VColNone = no value buffer
 	First uint32 // first entry of the run within its flush
@@ -153,35 +153,35 @@ type Run struct {
 	Zone  Zone // ZoneInt for int runs, else ZoneNone
 }
 
-// KmFlush is one key-major flush: the entries of owner rows [Owner0, Owner0+Owners).
+// KmFlush is one key-major flush: the entries of table rows [Row0, Row0+Rows).
 type KmFlush struct {
-	Owner0, Owners uint32
-	Off, Len       int64
-	Runs           []Run // sorted by (key, vtype)
+	Row0, Rows uint32
+	Off, Len   int64
+	Runs       []Run // sorted by (key, vtype)
 }
 
 // RunRef names one run of a key-major flush.
 type RunRef struct {
-	Level, Flush, Run int
+	Km, Flush, Run int
 }
 
-// RunData is one decoded key-major run. Owners and Links[0] are file rows; for resource and
-// scope levels Links[1] is a span count.
+// RunData is one decoded key-major run. Rows holds the table row index per entry (non-decreasing),
+// and Carry holds any carried integer columns configured in FileGroup.Carry.
 type RunData struct {
-	Ref    RunRef
-	Meta   Run
-	Owners []uint32 // owner file row per entry, non-decreasing
-	Vals   *Values  // nil when the run has no value buffer (VCol == VColNone)
-	Dict   *Dict    // the run's string dictionary (Vals.Dict codes index it)
-	Links  [][]uint32
+	Ref   RunRef
+	Meta  Run
+	Rows  []uint32 // table row index per entry, non-decreasing
+	Vals  *Values  // nil when the run has no value buffer (VCol == VColNone)
+	Dict  *Dict    // the run's string dictionary (Vals.Dict codes index it)
+	Carry [][]uint32
 }
 
 // RunBody is a run's buffers, from its header (absolute offsets).
 type RunBody struct {
-	Owner Buf
+	Row   Buf
 	Dict  DictDesc
 	Val   *Buf
-	Links []Buf
+	Carry []Buf
 }
 
 // Values is one decoded buffer (a page of a column, or a run buffer), one entry per row.

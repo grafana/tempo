@@ -109,10 +109,10 @@ A semi-structured column stored row-major is two streams of structured chunks:
 
 | stream | row space | columns (index: name, physical type, encoding, nullable) |
 |---|---|---|
-| entries | one row per entry, numbered across the file | 0 owner `I32` delta (zoned), 1 key `Bytes` dict, 2 vtype `I32` dict-int, 3 str `Bytes` dict ?, 4 str_raw `Bytes` delta-length ?, 5 int `I64` plain ?, 6 dbl `F64` plain ?, 7 bool `Bool` plain ?, 8 unsupported `Bytes` delta-length ? |
+| entries | one row per entry, numbered across the file | 0 row `I32` delta (zoned), 1 key `Bytes` dict, 2 vtype `I32` dict-int, 3 str `Bytes` dict ?, 4 str_raw `Bytes` delta-length ?, 5 int `I64` plain ?, 6 dbl `F64` plain ?, 7 bool `Bool` plain ?, 8 unsupported `Bytes` delta-length ? |
 | elements | one row per array element, numbered across the file | 0 entry `I32` delta (zoned), 1 str ?, 2 str_raw ?, 3 int ?, 4 dbl ?, 5 bool ? |
 
-`?` = nullable. An entry's `owner` is the row of the table it belongs to. Its value is in the one
+`?` = nullable. An entry's `row` is the row ID of the table it belongs to. Its value is in the one
 value column matching `vtype` ([CG_VARIANTS.md](CG_VARIANTS.md) §6); arrays hold their elements in the
 element stream, whose `entry` is the entry's row.
 
@@ -131,37 +131,36 @@ element stream, whose `entry` is the entry's row.
 
 run:
 ┌────────────┬────────┬─────────┬──────────────┬──────────┬───────────────┐
-│ header_len │ header │ owner   │ [dictionary] │ [values] │ link*         │
+│ header_len │ header │ row     │ [dictionary] │ [values] │ carry*        │
 │ (uv)       │        │ (delta) │ (zstd plain) │ (buffer) │ (carried I32) │
 └────────────┴────────┴─────────┴──────────────┴──────────┴───────────────┘
 
 km-flush   = key-region*        (keys in key-dictionary order)
 key-region = run*               (one key's runs, by value type)
-run        = uv header_len | header | owner | [dictionary] | [values] | link*
-header     = bufdesc(owner)
+run        = uv header_len | header | row | [dictionary] | [values] | carry*
+header     = bufdesc(row)
              | u8 has_dict | [uv dict_len | uv dict_entries]
              | u8 misc                    (bit 0: has values; bits 1-7: number of links)
              | [bufdesc(values)] | bufdesc(link)*
 bufdesc    = u8 flags | uv len | [uv def_len | uv null_count]     (§5.3 flags, no zone)
 ```
 
-- A run holds every entry of one `(key, value type)` in the flush, ordered by owner row ID.
-- `owner` is a `DELTA_BINARY_PACKED` buffer of non-negative owner row IDs (row indices in the
+- A run holds every entry of one `(key, value type)` in the flush, ordered by table row ID.
+- `row` is a `DELTA_BINARY_PACKED` buffer of non-negative row IDs (row indices in the
   semi-structured column's parent table), one per entry. It uses Parquet's `INT32` wire type
   because `DELTA_BINARY_PACKED` is defined over `INT32`/`INT64`.
 - An array attribute contributes one entry per element, with the element's value type (`0-3`)
-  and the array's owner row ID, so runs of array types (`4-7`) do not occur.
+  and the array's row ID, so runs of array types (`4-7`) do not occur.
 - `values` is one buffer of the run's value column. String runs use a dictionary of their own
   (`RLE_DICTIONARY`), or `DELTA_LENGTH_BYTE_ARRAY` without one (§8). Runs of empty-array,
   unsupported or empty type have no `values`.
 - `link` buffers store carried integer columns alongside each entry (`INT32`
-  `DELTA_BINARY_PACKED`). A key-major group's `carry` list names integer columns on the owner
-  table (such as foreign-key or child-row-ID join columns) whose values at each entry's owner
-  row are copied into `link` buffers. For example, if table `A` has a semi-structured column
+  `DELTA_BINARY_PACKED`). A key-major group's `carry` list names integer columns on the same
+  table (such as foreign-key or child-row-ID join columns) whose values at each entry's row are copied into `link` buffers. For example, if table `A` has a semi-structured column
   `props` and a join column `b_id`, declaring `carry: [b_id]` stores `b_id` inside each run so
-  filtering on `props["k"] = "v"` yields both `owner` (row ID in `A`) and `b_id` in a single
+  filtering on `props["k"] = "v"` yields both `row` (row ID in `A`) and `b_id` in a single
   I/O wave without an extra round trip to read `A.b_id`.
-- Buffers follow the header back to back in the order `owner`, `dictionary`, `values`, `link*`.
+- Buffers follow the header back to back in the order `row`, `dictionary`, `values`, `carry*`.
 
 ## 5. Footer
 
@@ -219,7 +218,7 @@ section = uv 12 | uv stream_len{12} | stream{12}
 
 | # | stream | fields |
 |---|---|---|
-| 0 | HEAD | chunk or flush counts, flush owner ranges |
+| 0 | HEAD | chunk or flush counts, flush row ranges |
 | 1 | REGION | region offsets and lengths |
 | 2 | DICT | dictionary flag, length, entries |
 | 3 | PROWS | page counts and page row counts |
@@ -270,7 +269,7 @@ columns of §4.3.
 ```text
 HEAD   uv n_flushes
 per flush:
-  HEAD   uv owner0 | uv owners
+  HEAD   uv row0 | uv rows
   REGION uv offset | uv length
   RROWS  uv n_runs
   per run:
@@ -296,11 +295,11 @@ A writer MUST produce, and a reader MAY rely on:
 2. **Order of chunks.** A group's chunks appear in the footer in row order.
 3. **Shared cuts.** A group with `cut_with = w` has pages starting at exactly the rows where the
    pages of group `w` start.
-4. **Row-major order.** Entries ascend by owner row; elements ascend by entry row.
-5. **Key-major order.** A group's flushes have ascending, non-overlapping owner ranges
-   `[owner0, owner0 + owners)`; owner rows outside every range have no entries. Within a flush, runs are sorted by (key bytes, value type); within a
-   run, owner rows ascend and lie in the flush's owner range.
-6. **File rows.** Every stored reference to a row (owners, entry rows, and any int column the
+4. **Row-major order.** Entries ascend by table row ID; elements ascend by entry row.
+5. **Key-major order.** A group's flushes have ascending, non-overlapping row ranges
+   `[row0, row0 + rows)`; rows outside every range have no entries. Within a flush, runs are sorted by (key bytes, value type); within a
+   run, row IDs ascend and lie in the flush's row range.
+6. **File rows.** Every stored reference to a row (table row IDs, entry rows, and any int column the
    schema's user stores as a row of another table) is a file row, not a window or page offset.
 7. **Zones.** The buffers of a zoned I32, I64 or Bytes column carry a zone when they hold at
    least one value. The zoned flag has no effect on F64 and Bool columns.

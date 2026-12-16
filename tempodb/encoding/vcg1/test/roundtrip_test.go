@@ -56,9 +56,9 @@ func TestRoundTripStructuredAndSemi(t *testing.T) {
 
 	envRuns := f.kmRuns(0, "env")
 	require.Len(t, envRuns, 1)
-	require.Len(t, envRuns[0].Owners, n)
+	require.Len(t, envRuns[0].Rows, n)
 	for i := 0; i < n; i++ {
-		require.Equal(t, uint32(i), envRuns[0].Owners[i])
+		require.Equal(t, uint32(i), envRuns[0].Rows[i])
 		require.Equal(t, []byte("dev"), envRuns[0].Vals.Bytes(i, envRuns[0].Dict))
 	}
 
@@ -166,10 +166,10 @@ func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
 
 	totalOwners := 0
 	for _, run := range f.kmRuns(0, "region") {
-		require.Len(t, run.Links, 2)
-		for j, owner := range run.Owners {
-			require.Equal(t, owner*3, run.Links[0][j])
-			require.Equal(t, uint32(3), run.Links[1][j])
+		require.Len(t, run.Carry, 2)
+		for j, owner := range run.Rows {
+			require.Equal(t, owner*3, run.Carry[0][j])
+			require.Equal(t, uint32(3), run.Carry[1][j])
 			require.Equal(t, []byte(fmt.Sprintf("eu-%d", owner%4)), run.Vals.Bytes(j, run.Dict))
 			totalOwners++
 		}
@@ -183,10 +183,10 @@ func TestSemiRowMajorCarryAndMultiFlush(t *testing.T) {
 
 	require.NoError(t, f.q.LoadRows(context.Background(), []cg.RowSel{{
 		T:    semi.EntriesTable,
-		Cols: []int{cg.AtOwner, cg.AtKey, cg.AtStr, cg.AtInt},
+		Cols: []int{cg.AtRow, cg.AtKey, cg.AtStr, cg.AtInt},
 		Ivs:  []cg.Interval{{Lo: 0, Hi: eHi}},
 	}}))
-	colOwner, _ := f.q.Column(semi.EntriesTable, cg.AtOwner)
+	colOwner, _ := f.q.Column(semi.EntriesTable, cg.AtRow)
 	foundOwners := 0
 	for r := uint32(0); r < eHi; r++ {
 		o, ok, err := colOwner.Int(r)
@@ -265,7 +265,7 @@ func TestSemiArraysRoundTrip(t *testing.T) {
 	// 1. Verify key-major exploded runs for all 4 typed arrays + empty array.
 	sRuns := f.kmRuns(0, "s_arr")
 	require.Len(t, sRuns, 1)
-	require.Equal(t, []uint32{0, 0, 1, 1, 2, 2}, sRuns[0].Owners)
+	require.Equal(t, []uint32{0, 0, 1, 1, 2, 2}, sRuns[0].Rows)
 	require.Equal(t, []byte("b2"), sRuns[0].Vals.Bytes(5, sRuns[0].Dict))
 
 	iRuns := f.kmRuns(0, "i_arr")
@@ -280,7 +280,7 @@ func TestSemiArraysRoundTrip(t *testing.T) {
 	eRuns := f.kmRuns(0, "e_arr")
 	require.Equal(t, uint8(cg.VTEmptyArr), eRuns[0].Meta.VType)
 	require.Nil(t, eRuns[0].Vals)
-	require.Equal(t, []uint32{0, 1, 2}, eRuns[0].Owners)
+	require.Equal(t, []uint32{0, 1, 2}, eRuns[0].Rows)
 
 	// 2. Verify row-major EntriesTable + ElemsTable for all 4 typed arrays.
 	ctx := context.Background()

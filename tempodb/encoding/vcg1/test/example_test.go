@@ -53,7 +53,7 @@ func Example() {
 		if err := w.EndRow(0); err != nil {
 			panic(err)
 		}
-		if err := w.AddSemiStr(0, uint32(i), [2]int32{}, "env", []byte(r.env)); err != nil {
+		if err := w.AddSemi(0, uint32(i), [2]int32{}, "env", cgwrite.SemiStr([]byte(r.env))); err != nil {
 			panic(err)
 		}
 	}
@@ -91,9 +91,9 @@ func Example() {
 	var matched []cgfile.Interval
 	for _, ref := range refs {
 		run := q.Run(ref)
-		for i, owner := range run.Owners {
+		for i, row := range run.Rows {
 			if string(run.Vals.Bytes(i, run.Dict)) == "prod" {
-				matched = append(matched, cgfile.Interval{Lo: owner, Hi: owner + 1})
+				matched = append(matched, cgfile.Interval{Lo: row, Hi: row + 1})
 			}
 		}
 	}

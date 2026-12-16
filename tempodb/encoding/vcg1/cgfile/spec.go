@@ -13,7 +13,7 @@ const (
 
 // Row-major semi-structured entry columns.
 const (
-	AtOwner = iota
+	AtRow = iota
 	AtKey
 	AtVType
 	AtStr

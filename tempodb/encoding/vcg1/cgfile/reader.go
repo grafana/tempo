@@ -170,22 +170,22 @@ func (q *Request) Group(t, gi int) (*Group, error) {
 }
 
 // Km returns the key-major flushes of keymap l, decoded once per request.
-func (q *Request) Km(l int) ([]KmFlush, error) {
+func (q *Request) Km(km int) ([]KmFlush, error) {
 	if q.km == nil {
 		q.km = make([][]KmFlush, q.F.NumKeyMaps())
 		q.kmDone = make([]bool, q.F.NumKeyMaps())
 	}
-	if l < 0 || l >= len(q.km) {
-		return nil, fmt.Errorf("cgfile: no keymap %d", l)
+	if km < 0 || km >= len(q.km) {
+		return nil, fmt.Errorf("cgfile: no keymap %d", km)
 	}
-	if !q.kmDone[l] {
-		k, err := q.F.DecodeKm(l)
+	if !q.kmDone[km] {
+		k, err := q.F.DecodeKm(km)
 		if err != nil {
 			return nil, err
 		}
-		q.km[l], q.kmDone[l] = k, true
+		q.km[km], q.kmDone[km] = k, true
 	}
-	return q.km[l], nil
+	return q.km[km], nil
 }
 
 // Load reads, in ONE wave, the selected pages (with the dictionaries of their chunks) and

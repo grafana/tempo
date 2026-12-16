@@ -93,8 +93,8 @@ func TestKmSection(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, km, 1)
 	k := km[0]
-	require.Equal(t, uint32(0), k.Owner0)
-	require.Equal(t, uint32(297083), k.Owners)
+	require.Equal(t, uint32(0), k.Row0)
+	require.Equal(t, uint32(297083), k.Rows)
 	require.Equal(t, int64(1352379857), k.Off)
 	require.Equal(t, int64(312876), k.Len)
 	require.Len(t, k.Runs, 4)
@@ -116,13 +116,13 @@ func TestRunHeader(t *testing.T) {
 	copy(b, []byte{0x0c, 0x02, 0xc4, 0x0b, 0x01, 0x1c, 0x02, 0x03, 0x01, 0x79, 0x02, 0xe7, 0x11})
 	rb, err := ParseRunHeader(b, 1000)
 	require.NoError(t, err)
-	require.Equal(t, int64(1013), rb.Owner.Off)
-	require.Equal(t, uint32(1476), rb.Owner.Len)
+	require.Equal(t, int64(1013), rb.Row.Off)
+	require.Equal(t, uint32(1476), rb.Row.Len)
 	require.Equal(t, DictDesc{Off: 1013 + 1476, Len: 28, Entries: 2}, rb.Dict)
 	require.NotNil(t, rb.Val)
 	require.Equal(t, uint8(EncRLEDict), rb.Val.Encoding())
-	require.Len(t, rb.Links, 1)
-	require.Equal(t, uint32(2279), rb.Links[0].Len)
+	require.Len(t, rb.Carry, 1)
+	require.Equal(t, uint32(2279), rb.Carry[0].Len)
 }
 
 type memReader struct {
@@ -401,7 +401,7 @@ func TestDecodeAndWireErrors(t *testing.T) {
 		Groups:     [][]GroupDef{{{Name: "g", Cols: []int{0}}}},
 		Keys:       [][]string{{"k"}},
 		Rows:       []uint32{1},
-		Semi:       []SemiInfo{{OwnerTable: 0, Col: 0, EntriesTable: 0, ElemsTable: 0, KeyMapIndex: 0}},
+		Semi:       []SemiInfo{{Table: 0, Col: 0, EntriesTable: 0, ElemsTable: 0, KeyMapIndex: 0}},
 		tableNames: []string{"t"},
 		cols:       [][]ColSpec{{col("c", PhysInt64)}},
 		loc:        [][]colLoc{{{gi: 0, k: 0}}},

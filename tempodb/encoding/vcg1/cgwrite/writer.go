@@ -3,6 +3,7 @@ package cgwrite
 import (
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -224,144 +225,108 @@ func (w *fileWriter) EndRow(t int) error {
 	return w.tables[t].endRow(w)
 }
 
-// AddSemiStr appends a string entry to semi-structured column semiIdx (both row-major and
-// key-major copies if present).
-func (w *fileWriter) AddSemiStr(semiIdx int, owner uint32, links [2]int32, key string, val []byte) error {
+// AddSemi appends one semi-structured key-value entry to semi-structured column semiIdx
+// (writing to both row-major and key-major copies if present).
+func (w *fileWriter) AddSemi(semiIdx int, row uint32, carry [2]int32, key string, val SemiValue) error {
+	// Normalize empty typed arrays to VTEmptyArr.
+	switch val.Type {
+	case cg.VTStrArr:
+		if len(val.arr.([][]byte)) == 0 {
+			val = SemiNone(cg.VTEmptyArr)
+		}
+	case cg.VTIntArr:
+		if len(val.arr.([]int64)) == 0 {
+			val = SemiNone(cg.VTEmptyArr)
+		}
+	case cg.VTDoubleArr:
+		if len(val.arr.([]float64)) == 0 {
+			val = SemiNone(cg.VTEmptyArr)
+		}
+	case cg.VTBoolArr:
+		if len(val.arr.([]bool)) == 0 {
+			val = SemiNone(cg.VTEmptyArr)
+		}
+	}
+
 	if semiIdx < len(w.semiEntries) {
 		et := w.semiEntries[semiIdx]
-		et.i32(cg.AtOwner, int32(owner))
+		attrRow := int32(w.rows[et.t])
+		et.i32(cg.AtRow, int32(row))
 		et.bytes(cg.AtKey, []byte(key))
-		et.i32(cg.AtVType, cg.VTStr)
-		et.bytes(cg.AtStr, val)
+		et.i32(cg.AtVType, int32(val.Type))
+		if val.Type == cg.VTStr {
+			et.bytes(cg.AtStr, val.str)
+		} else {
+			et.null(cg.AtStr)
+		}
 		et.null(cg.AtStrRaw)
-		et.null(cg.AtInt)
-		et.null(cg.AtDbl)
-		et.null(cg.AtBool)
+		if val.Type == cg.VTInt {
+			et.i64(cg.AtInt, int64(val.num))
+		} else {
+			et.null(cg.AtInt)
+		}
+		if val.Type == cg.VTDouble {
+			et.f64(cg.AtDbl, math.Float64frombits(val.num))
+		} else {
+			et.null(cg.AtDbl)
+		}
+		if val.Type == cg.VTBool {
+			et.bool(cg.AtBool, val.num != 0)
+		} else {
+			et.null(cg.AtBool)
+		}
 		et.null(cg.AtUnsupported)
 		if err := et.endRow(w); err != nil {
 			return err
 		}
+
+		if el := w.semiElems[semiIdx]; val.Type >= cg.VTStrArr && val.Type <= cg.VTBoolArr {
+			if err := w.appendSemiElems(el, attrRow, val); err != nil {
+				return err
+			}
+		}
 	}
+
 	if semiIdx < len(w.km) {
 		k := w.km[semiIdx]
-		k.addStr(k.key(key), int32(owner), links, string(val))
+		kid := k.key(key)
+		switch val.Type {
+		case cg.VTStr:
+			k.addStr(kid, int32(row), carry, string(val.str))
+		case cg.VTInt:
+			k.addInt(kid, int32(row), carry, int64(val.num))
+		case cg.VTDouble:
+			k.addDbl(kid, int32(row), carry, math.Float64frombits(val.num))
+		case cg.VTBool:
+			k.addBool(kid, int32(row), carry, val.num != 0)
+		case cg.VTStrArr:
+			for _, v := range val.arr.([][]byte) {
+				k.addStr(kid, int32(row), carry, string(v))
+			}
+		case cg.VTIntArr:
+			for _, v := range val.arr.([]int64) {
+				k.addInt(kid, int32(row), carry, v)
+			}
+		case cg.VTDoubleArr:
+			for _, v := range val.arr.([]float64) {
+				k.addDbl(kid, int32(row), carry, v)
+			}
+		case cg.VTBoolArr:
+			for _, v := range val.arr.([]bool) {
+				k.addBool(kid, int32(row), carry, v)
+			}
+		default:
+			k.addNone(kid, val.Type, int32(row), carry)
+		}
 		return w.maybeFlushKm()
 	}
 	return nil
 }
 
-// AddSemiInt appends an int64 entry to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiInt(semiIdx int, owner uint32, links [2]int32, key string, val int64) error {
-	if semiIdx < len(w.semiEntries) {
-		et := w.semiEntries[semiIdx]
-		et.i32(cg.AtOwner, int32(owner))
-		et.bytes(cg.AtKey, []byte(key))
-		et.i32(cg.AtVType, cg.VTInt)
-		et.null(cg.AtStr)
-		et.null(cg.AtStrRaw)
-		et.i64(cg.AtInt, val)
-		et.null(cg.AtDbl)
-		et.null(cg.AtBool)
-		et.null(cg.AtUnsupported)
-		if err := et.endRow(w); err != nil {
-			return err
-		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		k.addInt(k.key(key), int32(owner), links, val)
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiDouble appends a float64 entry to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiDouble(semiIdx int, owner uint32, links [2]int32, key string, val float64) error {
-	if semiIdx < len(w.semiEntries) {
-		et := w.semiEntries[semiIdx]
-		et.i32(cg.AtOwner, int32(owner))
-		et.bytes(cg.AtKey, []byte(key))
-		et.i32(cg.AtVType, cg.VTDouble)
-		et.null(cg.AtStr)
-		et.null(cg.AtStrRaw)
-		et.null(cg.AtInt)
-		et.f64(cg.AtDbl, val)
-		et.null(cg.AtBool)
-		et.null(cg.AtUnsupported)
-		if err := et.endRow(w); err != nil {
-			return err
-		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		k.addDbl(k.key(key), int32(owner), links, val)
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiBool appends a boolean entry to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiBool(semiIdx int, owner uint32, links [2]int32, key string, val bool) error {
-	if semiIdx < len(w.semiEntries) {
-		et := w.semiEntries[semiIdx]
-		et.i32(cg.AtOwner, int32(owner))
-		et.bytes(cg.AtKey, []byte(key))
-		et.i32(cg.AtVType, cg.VTBool)
-		et.null(cg.AtStr)
-		et.null(cg.AtStrRaw)
-		et.null(cg.AtInt)
-		et.null(cg.AtDbl)
-		et.bool(cg.AtBool, val)
-		et.null(cg.AtUnsupported)
-		if err := et.endRow(w); err != nil {
-			return err
-		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		k.addBool(k.key(key), int32(owner), links, val)
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiNone appends a value-less entry (e.g. VTEmptyArr, VTEmpty) to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiNone(semiIdx int, owner uint32, links [2]int32, key string, vtype uint8) error {
-	if semiIdx < len(w.semiEntries) {
-		et := w.semiEntries[semiIdx]
-		et.i32(cg.AtOwner, int32(owner))
-		et.bytes(cg.AtKey, []byte(key))
-		et.i32(cg.AtVType, int32(vtype))
-		et.null(cg.AtStr)
-		et.null(cg.AtStrRaw)
-		et.null(cg.AtInt)
-		et.null(cg.AtDbl)
-		et.null(cg.AtBool)
-		et.null(cg.AtUnsupported)
-		if err := et.endRow(w); err != nil {
-			return err
-		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		k.addNone(k.key(key), vtype, int32(owner), links)
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiStrArray appends a string-array entry and its elements to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiStrArray(semiIdx int, owner uint32, links [2]int32, key string, vals [][]byte) error {
-	if len(vals) == 0 {
-		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
-	}
-	if semiIdx < len(w.semiEntries) {
-		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTStrArr)
-		if err != nil {
-			return err
-		}
-		el := w.semiElems[semiIdx]
-		for _, v := range vals {
+func (w *fileWriter) appendSemiElems(el *tableW, attrRow int32, val SemiValue) error {
+	switch val.Type {
+	case cg.VTStrArr:
+		for _, v := range val.arr.([][]byte) {
 			el.i32(cg.ElAttrRow, attrRow)
 			el.bytes(cg.ElStr, v)
 			el.null(cg.ElStrRaw)
@@ -372,30 +337,8 @@ func (w *fileWriter) AddSemiStrArray(semiIdx int, owner uint32, links [2]int32, 
 				return err
 			}
 		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		kid := k.key(key)
-		for _, v := range vals {
-			k.addStr(kid, int32(owner), links, string(v))
-		}
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiIntArray appends an int64-array entry and its elements to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiIntArray(semiIdx int, owner uint32, links [2]int32, key string, vals []int64) error {
-	if len(vals) == 0 {
-		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
-	}
-	if semiIdx < len(w.semiEntries) {
-		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTIntArr)
-		if err != nil {
-			return err
-		}
-		el := w.semiElems[semiIdx]
-		for _, v := range vals {
+	case cg.VTIntArr:
+		for _, v := range val.arr.([]int64) {
 			el.i32(cg.ElAttrRow, attrRow)
 			el.null(cg.ElStr)
 			el.null(cg.ElStrRaw)
@@ -406,30 +349,8 @@ func (w *fileWriter) AddSemiIntArray(semiIdx int, owner uint32, links [2]int32, 
 				return err
 			}
 		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		kid := k.key(key)
-		for _, v := range vals {
-			k.addInt(kid, int32(owner), links, v)
-		}
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiDoubleArray appends a float64-array entry and its elements to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiDoubleArray(semiIdx int, owner uint32, links [2]int32, key string, vals []float64) error {
-	if len(vals) == 0 {
-		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
-	}
-	if semiIdx < len(w.semiEntries) {
-		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTDoubleArr)
-		if err != nil {
-			return err
-		}
-		el := w.semiElems[semiIdx]
-		for _, v := range vals {
+	case cg.VTDoubleArr:
+		for _, v := range val.arr.([]float64) {
 			el.i32(cg.ElAttrRow, attrRow)
 			el.null(cg.ElStr)
 			el.null(cg.ElStrRaw)
@@ -440,30 +361,8 @@ func (w *fileWriter) AddSemiDoubleArray(semiIdx int, owner uint32, links [2]int3
 				return err
 			}
 		}
-	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		kid := k.key(key)
-		for _, v := range vals {
-			k.addDbl(kid, int32(owner), links, v)
-		}
-		return w.maybeFlushKm()
-	}
-	return nil
-}
-
-// AddSemiBoolArray appends a bool-array entry and its elements to semi-structured column semiIdx.
-func (w *fileWriter) AddSemiBoolArray(semiIdx int, owner uint32, links [2]int32, key string, vals []bool) error {
-	if len(vals) == 0 {
-		return w.AddSemiNone(semiIdx, owner, links, key, cg.VTEmptyArr)
-	}
-	if semiIdx < len(w.semiEntries) {
-		attrRow, err := w.addSemiArrayHeader(semiIdx, owner, key, cg.VTBoolArr)
-		if err != nil {
-			return err
-		}
-		el := w.semiElems[semiIdx]
-		for _, v := range vals {
+	case cg.VTBoolArr:
+		for _, v := range val.arr.([]bool) {
 			el.i32(cg.ElAttrRow, attrRow)
 			el.null(cg.ElStr)
 			el.null(cg.ElStrRaw)
@@ -475,30 +374,7 @@ func (w *fileWriter) AddSemiBoolArray(semiIdx int, owner uint32, links [2]int32,
 			}
 		}
 	}
-	if semiIdx < len(w.km) {
-		k := w.km[semiIdx]
-		kid := k.key(key)
-		for _, v := range vals {
-			k.addBool(kid, int32(owner), links, v)
-		}
-		return w.maybeFlushKm()
-	}
 	return nil
-}
-
-func (w *fileWriter) addSemiArrayHeader(semiIdx int, owner uint32, key string, vtype uint8) (int32, error) {
-	et := w.semiEntries[semiIdx]
-	attrRow := int32(w.rows[et.t])
-	et.i32(cg.AtOwner, int32(owner))
-	et.bytes(cg.AtKey, []byte(key))
-	et.i32(cg.AtVType, int32(vtype))
-	et.null(cg.AtStr)
-	et.null(cg.AtStrRaw)
-	et.null(cg.AtInt)
-	et.null(cg.AtDbl)
-	et.null(cg.AtBool)
-	et.null(cg.AtUnsupported)
-	return attrRow, et.endRow(w)
 }
 
 // MemBytes estimates the writer's currently buffered in-memory bytes.

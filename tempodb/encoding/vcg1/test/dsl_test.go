@@ -269,25 +269,25 @@ func (rw *rowWriter) semiLinks(semiIdx int, owner int, links [2]int32, key strin
 	var err error
 	switch x := val.(type) {
 	case string:
-		err = rw.w.AddSemiStr(semiIdx, uint32(owner), links, key, []byte(x))
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiStr([]byte(x)))
 	case []byte:
-		err = rw.w.AddSemiStr(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiStr(x))
 	case int:
-		err = rw.w.AddSemiInt(semiIdx, uint32(owner), links, key, int64(x))
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiInt(int64(x)))
 	case int64:
-		err = rw.w.AddSemiInt(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiInt(x))
 	case float64:
-		err = rw.w.AddSemiDouble(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiDouble(x))
 	case bool:
-		err = rw.w.AddSemiBool(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiBool(x))
 	case [][]byte:
-		err = rw.w.AddSemiStrArray(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiStrArray(x))
 	case []int64:
-		err = rw.w.AddSemiIntArray(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiIntArray(x))
 	case []float64:
-		err = rw.w.AddSemiDoubleArray(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiDoubleArray(x))
 	case []bool:
-		err = rw.w.AddSemiBoolArray(semiIdx, uint32(owner), links, key, x)
+		err = rw.w.AddSemi(semiIdx, uint32(owner), links, key, cgwrite.SemiBoolArray(x))
 	default:
 		rw.t.Fatalf("unsupported semi value type %T for key %q", val, key)
 	}
@@ -296,7 +296,7 @@ func (rw *rowWriter) semiLinks(semiIdx int, owner int, links [2]int32, key strin
 
 func (rw *rowWriter) semiNone(semiIdx int, owner int, key string, vtype uint8) {
 	rw.t.Helper()
-	require.NoError(rw.t, rw.w.AddSemiNone(semiIdx, uint32(owner), [2]int32{}, key, vtype))
+	require.NoError(rw.t, rw.w.AddSemi(semiIdx, uint32(owner), [2]int32{}, key, cgwrite.SemiNone(vtype)))
 }
 
 func opt[T any](ok bool, v T) any {
@@ -457,7 +457,7 @@ func (f *testFile) kmRuns(level int, key string) []*cg.RunData {
 	for fi, fl := range km {
 		a, b := fl.KeyRuns(keyID)
 		for ri := a; ri < b; ri++ {
-			refs = append(refs, cg.RunRef{Level: level, Flush: fi, Run: ri})
+			refs = append(refs, cg.RunRef{Km: level, Flush: fi, Run: ri})
 		}
 	}
 	require.NotEmpty(f.t, refs, fmt.Sprintf("no runs for key %q", key))
