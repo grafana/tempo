@@ -81,7 +81,7 @@ func assembleTrace(request *cg.Request, rowRanges *traceRowRanges) (*tempopb.Tra
 
 	var attrs [NumLevels][][]*v1.KeyValue
 	for l := 0; l < NumLevels; l++ {
-		attrs[l] = levelAttrs(request, g, l, rowRanges)
+		attrs[l] = levelAttrs(g, l, rowRanges)
 	}
 	if g.err != nil {
 		return nil, g.err
@@ -107,7 +107,7 @@ func assembleTrace(request *cg.Request, rowRanges *traceRowRanges) (*tempopb.Tra
 			Attributes:             ra,
 			DroppedAttributesCount: uint32(g.int(TResources, ResDropped, r)),
 		}}
-		c0, c1 := children(request, g, TResources, ResFirstScope, r, res, sc)
+		c0, c1 := children(g, TResources, ResFirstScope, r, res, sc)
 		rs.ScopeSpans = make([]*v1_trace.ScopeSpans, 0, c1-c0)
 		for c := c0; c < c1; c++ {
 			ss := &v1_trace.ScopeSpans{Scope: &v1.InstrumentationScope{
@@ -116,7 +116,7 @@ func assembleTrace(request *cg.Request, rowRanges *traceRowRanges) (*tempopb.Tra
 				DroppedAttributesCount: uint32(g.int(TScopes, ScDropped, c)),
 				Attributes:             attrs[LScope][c-sc.Lo],
 			}}
-			s0, s1 := children(request, g, TScopes, ScFirstSpan, c, sc, sp)
+			s0, s1 := children(g, TScopes, ScFirstSpan, c, sc, sp)
 			ss.Spans = make([]*v1_trace.Span, 0, s1-s0)
 			for s := s0; s < s1; s++ {
 				ss.Spans = append(ss.Spans, span(request, g, s, rowRanges, traceID, byLeft, &attrs))
@@ -137,7 +137,7 @@ func (g *rowGetter) bytesOr(t, c int, r uint32) []byte {
 }
 
 // children is the child rows of parent row p (in parents), clipped to the trace's child rows.
-func children(request *cg.Request, g *rowGetter, pt, c int, p uint32, parents, kids cg.Interval) (uint32, uint32) {
+func children(g *rowGetter, pt, c int, p uint32, parents, kids cg.Interval) (uint32, uint32) {
 	a := uint32(g.int(pt, c, p))
 	b := kids.Hi
 	if p+1 < parents.Hi {
@@ -175,7 +175,7 @@ func span(request *cg.Request, g *rowGetter, s uint32, rowRanges *traceRowRanges
 		DroppedLinksCount:      uint32(g.int(TSpans, SpDroppedLinks, s)),
 	}
 	ev, ln := rowRanges[TEvents], rowRanges[TLinks]
-	if e0, e1 := children(request, g, TSpans, SpFirstEvent, s, sp, ev); e1 > e0 {
+	if e0, e1 := children(g, TSpans, SpFirstEvent, s, sp, ev); e1 > e0 {
 		out.Events = make([]*v1_trace.Span_Event, 0, e1-e0)
 		for e := e0; e < e1; e++ {
 			out.Events = append(out.Events, &v1_trace.Span_Event{
@@ -186,7 +186,7 @@ func span(request *cg.Request, g *rowGetter, s uint32, rowRanges *traceRowRanges
 			})
 		}
 	}
-	if k0, k1 := children(request, g, TSpans, SpFirstLink, s, sp, ln); k1 > k0 {
+	if k0, k1 := children(g, TSpans, SpFirstLink, s, sp, ln); k1 > k0 {
 		out.Links = make([]*v1_trace.Span_Link, 0, k1-k0)
 		for k := k0; k < k1; k++ {
 			out.Links = append(out.Links, &v1_trace.Span_Link{
@@ -203,7 +203,7 @@ func span(request *cg.Request, g *rowGetter, s uint32, rowRanges *traceRowRanges
 
 // levelAttrs returns the attributes of every owner row of level l in the trace, indexed by
 // owner row - first owner row.
-func levelAttrs(request *cg.Request, g *rowGetter, l int, rowRanges *traceRowRanges) [][]*v1.KeyValue {
+func levelAttrs(g *rowGetter, l int, rowRanges *traceRowRanges) [][]*v1.KeyValue {
 	own := rowRanges[OwnerTable[l]]
 	out := make([][]*v1.KeyValue, own.Hi-own.Lo)
 	ta, te := AttrsTable(l), ElemsTable(l)

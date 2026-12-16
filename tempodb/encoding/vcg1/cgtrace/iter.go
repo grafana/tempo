@@ -297,25 +297,20 @@ func (it *TraceIterator) str(t, c int, r uint32) string {
 	return zstr(b)
 }
 
-func (it *TraceIterator) f64(t, c int, r uint32) (float64, bool) {
+func (it *TraceIterator) f64(t, c int, r uint32) float64 {
 	v, i, _ := it.at(t, c, r)
 	if v == nil || v.IsNull(i) {
-		return 0, false
+		return 0
 	}
-	return v.Floats[i], true
+	return v.Floats[i]
 }
 
-func (it *TraceIterator) bool(t, c int, r uint32) (bool, bool) {
+func (it *TraceIterator) bool(t, c int, r uint32) bool {
 	v, i, _ := it.at(t, c, r)
 	if v == nil || v.IsNull(i) {
-		return false, false
+		return false
 	}
-	return v.Bools[i], true
-}
-
-func (it *TraceIterator) isNull(t, c int, r uint32) bool {
-	v, i, _ := it.at(t, c, r)
-	return v == nil || v.IsNull(i)
+	return v.Bools[i]
 }
 
 func zstr(b []byte) string {
@@ -519,11 +514,11 @@ func (it *TraceIterator) attr(l int, a uint32, te int) vparquet5.Attribute {
 		it.ints.push(it.i64(ta, cg.AtInt, a))
 		at.ValueInt = it.ints.end()
 	case cg.VTDouble:
-		v, _ := it.f64(ta, cg.AtDbl, a)
+		v := it.f64(ta, cg.AtDbl, a)
 		it.dbls.push(v)
 		at.ValueDouble = it.dbls.end()
 	case cg.VTBool:
-		v, _ := it.bool(ta, cg.AtBool, a)
+		v := it.bool(ta, cg.AtBool, a)
 		it.bools.push(v)
 		at.ValueBool = it.bools.end()
 	case cg.VTStrArr, cg.VTIntArr, cg.VTDoubleArr, cg.VTBoolArr, cg.VTEmptyArr:
@@ -548,10 +543,10 @@ func (it *TraceIterator) attr(l int, a uint32, te int) vparquet5.Attribute {
 			case cg.VTIntArr:
 				it.ints.push(it.i64(te, cg.ElInt, e))
 			case cg.VTDoubleArr:
-				v, _ := it.f64(te, cg.ElDbl, e)
+				v := it.f64(te, cg.ElDbl, e)
 				it.dbls.push(v)
 			case cg.VTBoolArr:
-				v, _ := it.bool(te, cg.ElBool, e)
+				v := it.bool(te, cg.ElBool, e)
 				it.bools.push(v)
 			}
 			it.elemRow[l]++

@@ -138,7 +138,7 @@ func TestWriterAndFindTraceByID(t *testing.T) {
 
 	for i := 0; i < len(traces); i += 5 {
 		wantID := util.PadTraceIDTo16Bytes(traces[i].id)
-		gotTrace, stats, err := cgtrace.FindTraceByID(reader, ctx, wantID)
+		gotTrace, stats, err := cgtrace.FindTraceByID(ctx, reader, wantID)
 		require.NoError(t, err)
 		require.NotNil(t, gotTrace, "trace %d not found", i)
 		require.Greater(t, stats.Requests, int64(0))
@@ -163,7 +163,7 @@ func TestWriterAndFindTraceByID(t *testing.T) {
 		require.Equal(t, wantSpans, gotSpans)
 	}
 
-	missing, _, err := cgtrace.FindTraceByID(reader, ctx, make([]byte, 16))
+	missing, _, err := cgtrace.FindTraceByID(ctx, reader, make([]byte, 16))
 	require.NoError(t, err)
 	require.Nil(t, missing)
 }

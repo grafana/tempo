@@ -12,12 +12,12 @@ import (
 
 // FindTraceByID reads the footer and rebuilds the trace with traceID, or returns nil if the
 // block does not hold it. cg.Stats covers every backend request of the lookup, footer included.
-func FindTraceByID(reader *cg.Reader, ctx context.Context, traceID []byte) (*tempopb.Trace, cg.Stats, error) {
+func FindTraceByID(ctx context.Context, reader *cg.Reader, traceID []byte) (*tempopb.Trace, cg.Stats, error) {
 	request, err := reader.NewRequest(ctx)
 	if err != nil {
 		return nil, cg.Stats{}, err
 	}
-	trace, err := FindTraceByIDWithRequest(request, ctx, traceID)
+	trace, err := FindTraceByIDWithRequest(ctx, request, traceID)
 	return trace, request.Stats(), err
 }
 
@@ -27,8 +27,8 @@ type traceRowRanges [NumTables]cg.Interval
 // FindTraceByIDWithRequest locates the trace row using trace_id page zones, then walks down
 // the hierarchy one wave per level: trace row, service stats / resources / spans (+ resource &
 // span attribute pages), scopes / events / links (+ their attribute pages), and array elements.
-func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID []byte) (*tempopb.Trace, error) {
-	traceRow, found, err := findTraceRow(request, ctx, traceID)
+func FindTraceByIDWithRequest(ctx context.Context, request *cg.Request, traceID []byte) (*tempopb.Trace, error) {
+	traceRow, found, err := findTraceRow(ctx, request, traceID)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -51,11 +51,11 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 
 	// Wave: service stats, resources, spans, and resource/span attribute pages.
 	resAttrsTable, spanAttrsTable := AttrsTable(LResource), AttrsTable(LSpan)
-	resAttrIntervals, err := matchingPageIntervals(request, resAttrsTable, cg.AtRow, rowRanges[TResources])
+	resAttrIntervals, err := matchingPageIntervals(request, resAttrsTable, rowRanges[TResources])
 	if err != nil {
 		return nil, err
 	}
-	spanAttrIntervals, err := matchingPageIntervals(request, spanAttrsTable, cg.AtRow, rowRanges[TSpans])
+	spanAttrIntervals, err := matchingPageIntervals(request, spanAttrsTable, rowRanges[TSpans])
 	if err != nil {
 		return nil, err
 	}
@@ -77,10 +77,10 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 	if rowRanges[TLinks], err = childRowRange(request, TSpans, SpFirstLink, rowRanges[TSpans], TLinks); err != nil {
 		return nil, err
 	}
-	if rowRanges[resAttrsTable], err = matchingRowRange(request, resAttrsTable, cg.AtRow, resAttrIntervals, rowRanges[TResources]); err != nil {
+	if rowRanges[resAttrsTable], err = matchingRowRange(request, resAttrsTable, resAttrIntervals, rowRanges[TResources]); err != nil {
 		return nil, err
 	}
-	if rowRanges[spanAttrsTable], err = matchingRowRange(request, spanAttrsTable, cg.AtRow, spanAttrIntervals, rowRanges[TSpans]); err != nil {
+	if rowRanges[spanAttrsTable], err = matchingRowRange(request, spanAttrsTable, spanAttrIntervals, rowRanges[TSpans]); err != nil {
 		return nil, err
 	}
 
@@ -92,7 +92,7 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 	}
 	levelIntervals := map[int][]cg.Interval{}
 	for _, level := range []int{LScope, LEvent, LLink} {
-		intervals, err := matchingPageIntervals(request, AttrsTable(level), cg.AtRow, rowRanges[OwnerTable[level]])
+		intervals, err := matchingPageIntervals(request, AttrsTable(level), rowRanges[OwnerTable[level]])
 		if err != nil {
 			return nil, err
 		}
@@ -103,7 +103,7 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 		return nil, err
 	}
 	for _, level := range []int{LScope, LEvent, LLink} {
-		if rowRanges[AttrsTable(level)], err = matchingRowRange(request, AttrsTable(level), cg.AtRow, levelIntervals[level], rowRanges[OwnerTable[level]]); err != nil {
+		if rowRanges[AttrsTable(level)], err = matchingRowRange(request, AttrsTable(level), levelIntervals[level], rowRanges[OwnerTable[level]]); err != nil {
 			return nil, err
 		}
 	}
@@ -112,7 +112,7 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 	selections = selections[:0]
 	elemIntervals := [NumLevels][]cg.Interval{}
 	for level := 0; level < NumLevels; level++ {
-		if elemIntervals[level], err = matchingPageIntervals(request, ElemsTable(level), cg.ElAttrRow, rowRanges[AttrsTable(level)]); err != nil {
+		if elemIntervals[level], err = matchingPageIntervals(request, ElemsTable(level), rowRanges[AttrsTable(level)]); err != nil {
 			return nil, err
 		}
 		selections = append(selections, cg.RowSel{T: ElemsTable(level), Ivs: elemIntervals[level]})
@@ -121,7 +121,7 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 		return nil, err
 	}
 	for level := 0; level < NumLevels; level++ {
-		if rowRanges[ElemsTable(level)], err = matchingRowRange(request, ElemsTable(level), cg.ElAttrRow, elemIntervals[level], rowRanges[AttrsTable(level)]); err != nil {
+		if rowRanges[ElemsTable(level)], err = matchingRowRange(request, ElemsTable(level), elemIntervals[level], rowRanges[AttrsTable(level)]); err != nil {
 			return nil, err
 		}
 	}
@@ -130,7 +130,7 @@ func FindTraceByIDWithRequest(request *cg.Request, ctx context.Context, traceID 
 
 // findTraceRow returns the traces row of traceID: candidate pages by their bytes zone, then a
 // binary search (trace IDs are sorted across the file).
-func findTraceRow(request *cg.Request, ctx context.Context, traceID []byte) (uint32, bool, error) {
+func findTraceRow(ctx context.Context, request *cg.Request, traceID []byte) (uint32, bool, error) {
 	col, err := request.Column(TTraces, TrTraceID)
 	if err != nil || col.Group == nil {
 		return 0, false, err
@@ -210,11 +210,11 @@ func requiredIntAt(col *cg.Column, rowIdx uint32) (int64, error) {
 
 // matchingPageIntervals returns the row intervals of pages in tableIdx whose sorted row-reference
 // column colIdx may hold a value in targetRows.
-func matchingPageIntervals(request *cg.Request, tableIdx, colIdx int, targetRows cg.Interval) ([]cg.Interval, error) {
+func matchingPageIntervals(request *cg.Request, tableIdx int, targetRows cg.Interval) ([]cg.Interval, error) {
 	if targetRows.Lo >= targetRows.Hi || request.Rows(tableIdx) == 0 {
 		return nil, nil
 	}
-	col, err := request.Column(tableIdx, colIdx)
+	col, err := request.Column(tableIdx, cg.AtRow)
 	if err != nil {
 		return nil, err
 	}
@@ -229,11 +229,11 @@ func matchingPageIntervals(request *cg.Request, tableIdx, colIdx int, targetRows
 
 // matchingRowRange returns the contiguous row range within loadedIntervals whose colIdx value
 // lies in targetRows.
-func matchingRowRange(request *cg.Request, tableIdx, colIdx int, loadedIntervals []cg.Interval, targetRows cg.Interval) (cg.Interval, error) {
+func matchingRowRange(request *cg.Request, tableIdx int, loadedIntervals []cg.Interval, targetRows cg.Interval) (cg.Interval, error) {
 	if len(loadedIntervals) == 0 || targetRows.Lo >= targetRows.Hi {
 		return cg.Interval{}, nil
 	}
-	col, err := request.Column(tableIdx, colIdx)
+	col, err := request.Column(tableIdx, cg.AtRow)
 	if err != nil {
 		return cg.Interval{}, err
 	}
