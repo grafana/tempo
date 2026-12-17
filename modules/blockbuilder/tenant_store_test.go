@@ -3,6 +3,7 @@ package blockbuilder
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"io"
 	"testing"
@@ -372,7 +373,7 @@ func TestTenantStoreFlushFingerprints(t *testing.T) {
 
 			rows := make([]*vparquet5.Trace, storedMeta.TotalObjects)
 			n, err := gr.Read(rows)
-			if err != nil && err != io.EOF {
+			if err != nil && !errors.Is(err, io.EOF) {
 				require.NoError(t, err)
 			}
 			rows = rows[:n]

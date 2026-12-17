@@ -67,13 +67,11 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 	} else {
 		// Need to convert from proto->parquet obj
 		var (
-			buffer       = &Trace{}
-			connected    bool
-			resMapping   = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeResource)
-			spanMapping  = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeSpan)
-			eventMapping = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeEvent)
-		)
-		var (
+			buffer              = &Trace{}
+			connected           bool
+			resMapping          = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeResource)
+			spanMapping         = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeSpan)
+			eventMapping        = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeEvent)
 			computeFingerprints = newMeta.Options[TraceSignatureVersionOption] == TraceSignatureVersionV1
 			fingerprinter       tracefingerprint.Fingerprinter
 		)
