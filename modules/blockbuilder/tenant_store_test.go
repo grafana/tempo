@@ -1,17 +1,26 @@
 package blockbuilder
 
 import (
+	"bytes"
 	"context"
 	"flag"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/google/uuid"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/pkg/util/test"
 	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
+	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
+	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet4"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
+	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )
@@ -285,4 +294,97 @@ func TestTenantStoreFlushCancelledDoesNotLeakIterator(t *testing.T) {
 	require.Error(t, err)
 
 	goleak.VerifyNone(t, before, goleak.IgnoreTopFunction("testing.(*T).Run"))
+}
+
+func TestTenantStoreFlushFingerprints(t *testing.T) {
+	startTime := time.Now().Add(-time.Hour).Truncate(time.Second)
+	spanStart := uint64(startTime.UnixNano())
+	spanEnd := uint64(startTime.Add(time.Second).UnixNano())
+
+	tests := []struct {
+		name              string
+		blockVersion      string
+		configuredVersion string
+		wantOption        string
+	}{
+		{
+			name:              "none omits fingerprints",
+			blockVersion:      vparquet5.VersionString,
+			configuredVersion: common.TraceFingerprintVersionNone,
+		},
+		{
+			name:              "v1 writes matching fingerprints",
+			blockVersion:      vparquet5.VersionString,
+			configuredVersion: tracefingerprint.Version,
+			wantOption:        vparquet5.TraceSignatureVersionV1,
+		},
+		{
+			name:              "vParquet4 ignores v1 setting",
+			blockVersion:      vparquet4.VersionString,
+			configuredVersion: tracefingerprint.Version,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			backendDir := t.TempDir()
+			store := newStoreAtPath(ctx, t, backendDir, log.NewNopLogger())
+
+			ts, err := getTenantStore(t, startTime, 5*time.Minute, 5*time.Minute)
+			require.NoError(t, err)
+			enc, err := encoding.FromVersionForWrites(tt.blockVersion)
+			require.NoError(t, err)
+			ts.enc = enc
+			ts.cfg.Version = tt.blockVersion
+			ts.cfg.TraceFingerprintVersion = tt.configuredVersion
+
+			req := test.MakePushBytesRequest(t, 3, nil, spanStart, spanEnd)
+			for i := range req.Traces {
+				require.NoError(t, ts.AppendTrace(req.Ids[i], req.Traces[i].Slice, startTime))
+			}
+
+			require.NoError(t, ts.Flush(ctx, store, store, store))
+			store.PollNow(ctx)
+
+			metas := store.BlockMetas(ts.tenantID)
+			require.Len(t, metas, 1)
+
+			rawR, _, _, err := local.New(&local.Config{Path: backendDir})
+			require.NoError(t, err)
+			rawReader := backend.NewReader(rawR)
+			storedMeta, err := rawReader.BlockMeta(ctx, uuid.UUID(metas[0].BlockID), metas[0].TenantID)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantOption, storedMeta.Options[vparquet5.TraceSignatureVersionOption])
+			if tt.wantOption == "" {
+				require.NotContains(t, storedMeta.Options, vparquet5.TraceSignatureVersionOption)
+				return
+			}
+
+			data, err := rawReader.Read(ctx, vparquet5.DataFileName, uuid.UUID(storedMeta.BlockID), storedMeta.TenantID, nil)
+			require.NoError(t, err)
+			_, _, readerOpts := vparquet5.SchemaWithDynamicChanges(vparquet5.TraceSchemaConfig{
+				DedicatedColumns: storedMeta.DedicatedColumns,
+				Options:          storedMeta.Options,
+			})
+			gr := parquet.NewGenericReader[*vparquet5.Trace](bytes.NewReader(data), readerOpts...)
+			defer gr.Close()
+
+			rows := make([]*vparquet5.Trace, storedMeta.TotalObjects)
+			n, err := gr.Read(rows)
+			if err != nil && err != io.EOF {
+				require.NoError(t, err)
+			}
+			rows = rows[:n]
+			require.Len(t, rows, len(req.Traces))
+
+			var f tracefingerprint.Fingerprinter
+			for _, row := range rows {
+				want := f.Fingerprint(vparquet5.ParquetTraceToTempopbTrace(storedMeta, row))
+				require.Equal(t, tracefingerprint.StatusComputed, want.Status)
+				require.Equal(t, want.ShingleCount, row.Similarity.ShingleCount)
+				require.Equal(t, want.Fingerprint, row.Similarity.Signature)
+			}
+		})
+	}
 }

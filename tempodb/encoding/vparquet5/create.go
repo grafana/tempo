@@ -41,15 +41,6 @@ func (b *backendWriter) Close() error {
 var maxRowGroupSizeBytes int64 = 800 * 1024 * 1024
 
 func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.BlockMeta, i common.Iterator, r backend.Reader, to backend.Writer) (*backend.BlockMeta, error) {
-	if cfg.ComputeTraceFingerprints {
-		if meta.Options[TraceSignatureVersionOption] != TraceSignatureVersionV1 {
-			return nil, fmt.Errorf("computing trace fingerprints needs the block option %s=%s", TraceSignatureVersionOption, TraceSignatureVersionV1)
-		}
-		if _, ok := i.(*commonIterator); ok {
-			return nil, errors.New("trace fingerprints can only be computed from protobuf traces")
-		}
-	}
-
 	s, newMeta := newStreamingBlock(ctx, cfg, meta, r, to, tempo_io.NewBufferedWriter)
 
 	var next func(context.Context) error
@@ -82,7 +73,7 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 			eventMapping = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeEvent)
 		)
 		var fingerprints *traceFingerprinter
-		if cfg.ComputeTraceFingerprints {
+		if newMeta.Options[TraceSignatureVersionOption] == TraceSignatureVersionV1 {
 			fingerprints = newTraceFingerprinter(newMeta, resMapping)
 		}
 		next = func(context.Context) error {
@@ -105,9 +96,11 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 				dataquality.WarnRootlessTrace(meta.TenantID, dataquality.PhaseTraceWalToComplete)
 			}
 
-			// buffer is reused across traces, so Similarity is set on every one.
+			// buffer is reused across traces, so Similarity is always set or cleared.
 			if fingerprints != nil {
 				buffer.Similarity = fingerprints.similarity(tr, buffer)
+			} else {
+				buffer.Similarity = TraceSimilarity{}
 			}
 
 			err = s.Add(buffer, 0, 0) // start and end time are set outside
@@ -202,7 +195,7 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		to:                to,
 		index:             &index{},
 		withNoCompactFlag: cfg.CreateWithNoCompactFlag,
-		similarityBytes:   estimatedSimilarityBytes(cfg),
+		similarityBytes:   estimatedSimilarityBytes(newMeta),
 	}, newMeta
 }
 

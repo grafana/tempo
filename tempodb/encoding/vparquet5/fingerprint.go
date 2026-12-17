@@ -4,7 +4,6 @@ import (
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb/backend"
-	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
 
 // newTraceSimilarity returns the stored columns for r. The columns cannot be
@@ -21,18 +20,18 @@ func newTraceSimilarity(r tracefingerprint.Result) TraceSimilarity {
 const similaritySize = tracefingerprint.Size + 4 // signature and uint32 shingle count
 
 // estimatedSimilarityBytes returns how much the Similarity columns add to the
-// size estimate of a trace written with cfg. A computed fingerprint is random
+// size estimate of a trace written for meta. A computed fingerprint is random
 // and does not compress, so it counts at full size rather than the 1 byte per
-// 20 used for other values. Unsigned rows store zeros, which compress away.
-func estimatedSimilarityBytes(cfg *common.BlockConfig) int {
-	if !cfg.ComputeTraceFingerprints {
+// 20 used for other values. Unsigned blocks omit the columns.
+func estimatedSimilarityBytes(meta *backend.BlockMeta) int {
+	if meta.Options[TraceSignatureVersionOption] != TraceSignatureVersionV1 {
 		return 0
 	}
 	return similaritySize
 }
 
-// traceFingerprinter computes the Similarity columns when CreateBlock is
-// asked to with BlockConfig.ComputeTraceFingerprints.
+// traceFingerprinter computes the Similarity columns when CreateBlock writes a
+// block with the minhash=v1 option.
 type traceFingerprinter struct {
 	f    tracefingerprint.Fingerprinter
 	meta *backend.BlockMeta

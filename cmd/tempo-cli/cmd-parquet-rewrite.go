@@ -104,7 +104,6 @@ func (cmd *parquetRewrite) writeBlock(enc encoding.VersionedEncoding, meta *back
 	if err != nil {
 		return err
 	}
-	blockCfg.ComputeTraceFingerprints = options[vparquet5.TraceSignatureVersionOption] == vparquet5.TraceSignatureVersionV1
 
 	newMeta := *meta
 	newMeta.Version = enc.Version()
