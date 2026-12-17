@@ -677,6 +677,7 @@ storage:
                   name: http.status_code
                   type: int
                   options: []
+            trace_fingerprint_version: none
         search:
             chunk_size_bytes: 1000000
             prefetch_trace_count: 1000
