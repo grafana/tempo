@@ -1,0 +1,6 @@
+change_type: change
+component: tempo
+note: Use OpenTelemetry probability sampling by default when ratio-based or Jaeger remote sampling is configured for Tempo's own traces.
+subtext: Set `DSKIT_TRACING_PROBABILITY_SAMPLING=false` to keep the previous sampling behavior.
+issues: []
+user: ruslan-mikhailov

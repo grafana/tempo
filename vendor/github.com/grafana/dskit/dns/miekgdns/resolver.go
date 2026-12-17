@@ -54,6 +54,7 @@ type Resolver struct {
 	confPath     string
 	reloadPeriod time.Duration
 	stop         chan struct{}
+	workers      sync.WaitGroup
 
 	mtx  sync.RWMutex
 	conf *dns.ClientConfig
@@ -85,6 +86,7 @@ func NewResolverWithClient(resolvConf string, logger log.Logger, reloadPeriod ti
 	}
 
 	// Attempt to reload configuration periodically. If the reloads fail, old values are used.
+	r.workers.Add(1)
 	go r.loop()
 	return r
 }
@@ -92,6 +94,7 @@ func NewResolverWithClient(resolvConf string, logger log.Logger, reloadPeriod ti
 // Stop stops periodic tasks run by the Resolver. The resolver should not be used after it is stopped.
 func (r *Resolver) Stop() {
 	close(r.stop)
+	r.workers.Wait()
 }
 
 func (r *Resolver) IsNotFound(error) bool {
@@ -218,6 +221,8 @@ func (r *Resolver) query(ctx context.Context, conf *dns.ClientConfig, name strin
 
 // loop periodically reloads configuration from resolv.conf until the resolver is stopped.
 func (r *Resolver) loop() {
+	defer r.workers.Done()
+
 	ticker := time.NewTicker(r.reloadPeriod)
 	defer ticker.Stop()
 

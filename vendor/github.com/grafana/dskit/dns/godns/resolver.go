@@ -15,6 +15,10 @@ type Resolver struct {
 	*net.Resolver
 }
 
+func (*Resolver) Stop() {
+	// no-op
+}
+
 // IsNotFound checkout if DNS record is not found.
 func (r *Resolver) IsNotFound(err error) bool {
 	if err == nil {
