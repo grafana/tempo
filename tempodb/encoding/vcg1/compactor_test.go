@@ -24,7 +24,6 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgtrace"
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/internal/cgtest"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
@@ -56,12 +55,13 @@ func (it *rowsIter) NextRow(context.Context) (*vparquet5.Trace, error) {
 	it.i++
 	return it.rows[it.i-1], nil
 }
+
 func (it *rowsIter) Next(context.Context) (common.ID, *tempopb.Trace, error) { return nil, nil, io.EOF }
 func (it *rowsIter) Close()                                                  {}
 
 // createBoth writes the same rows (fresh vParquet5 rows of the proto traces) as a vCG1 and a
 // vParquet5 block.
-func createBoth(t *testing.T, s store, traces []cgtest.Trace, level uint32, dc backend.DedicatedColumns) (cgMeta, vpMeta *backend.BlockMeta) {
+func createBoth(t *testing.T, s store, traces []testTrace, level uint32) (cgMeta, vpMeta *backend.BlockMeta) {
 	ctx := context.Background()
 	conv := vparquet5.NewTraceConverter()
 	mk := func() []*vparquet5.Trace {
@@ -73,7 +73,6 @@ func createBoth(t *testing.T, s store, traces []cgtest.Trace, level uint32, dc b
 	}
 	meta := func(v string) *backend.BlockMeta {
 		m := backend.NewBlockMeta("tenant", uuid.New(), v)
-		m.DedicatedColumns = dc
 		m.TotalObjects = int64(len(traces))
 		m.StartTime = time.Unix(1_700_000_000+int64(level)*10, 0)
 		m.EndTime = m.StartTime.Add(time.Hour)
@@ -102,8 +101,8 @@ func createBoth(t *testing.T, s store, traces []cgtest.Trace, level uint32, dc b
 // split cuts traces into k overlapping inputs: most traces go to one input, every 7th trace
 // is copied whole into two inputs, and every 5th has its spans spread over all inputs with
 // some spans in two of them (partial traces whose combine dedupes spans).
-func split(traces []cgtest.Trace, k int) [][]cgtest.Trace {
-	out := make([][]cgtest.Trace, k)
+func split(traces []testTrace, k int) [][]testTrace {
+	out := make([][]testTrace, k)
 	for i, tr := range traces {
 		switch {
 		case i%5 == 0:
@@ -141,12 +140,12 @@ func split(traces []cgtest.Trace, k int) [][]cgtest.Trace {
 			}
 			for p := range parts {
 				if len(parts[p].ResourceSpans) > 0 {
-					out[p] = append(out[p], cgtest.Trace{ID: tr.ID, Trace: proto.Clone(parts[p]).(*tempopb.Trace)})
+					out[p] = append(out[p], testTrace{ID: tr.ID, Trace: proto.Clone(parts[p]).(*tempopb.Trace)})
 				}
 			}
 		case i%7 == 0:
 			out[i%k] = append(out[i%k], tr)
-			out[(i+1)%k] = append(out[(i+1)%k], cgtest.Trace{ID: tr.ID, Trace: proto.Clone(tr.Trace).(*tempopb.Trace)})
+			out[(i+1)%k] = append(out[(i+1)%k], testTrace{ID: tr.ID, Trace: proto.Clone(tr.Trace).(*tempopb.Trace)})
 		default:
 			out[i%k] = append(out[i%k], tr)
 		}
@@ -205,7 +204,7 @@ func (r *recorder) semantic() []int {
 	return []int{r.combined, r.traceN, r.traceBytes, r.discardedCalls, r.discardedSpans, r.deduped, r.dedupN, r.disc, r.rootless}
 }
 
-func traceIDs(parts [][]cgtest.Trace) [][]byte {
+func traceIDs(parts [][]testTrace) [][]byte {
 	seen := map[string]bool{}
 	var out [][]byte
 	for _, p := range parts {
@@ -219,7 +218,7 @@ func traceIDs(parts [][]cgtest.Trace) [][]byte {
 	return out
 }
 
-func sortedInput(p []cgtest.Trace) []cgtest.Trace {
+func sortedInput(p []testTrace) []testTrace {
 	sort.SliceStable(p, func(a, b int) bool { return bytes.Compare(p[a].ID, p[b].ID) < 0 })
 	return p
 }
@@ -230,11 +229,11 @@ type compaction struct {
 }
 
 // compactBoth compacts the inputs with both compactors.
-func compactBoth(t *testing.T, s store, parts [][]cgtest.Trace, maxBytes int, outputBlocks uint8, dropped map[string]bool) compaction {
+func compactBoth(t *testing.T, s store, parts [][]testTrace, maxBytes int, outputBlocks uint8, dropped map[string]bool) compaction {
 	ctx := context.Background()
 	var cgIn, vpIn []*backend.BlockMeta
 	for i, p := range parts {
-		cm, vm := createBoth(t, s, sortedInput(p), uint32(i%2), nil)
+		cm, vm := createBoth(t, s, sortedInput(p), uint32(i%2))
 		cgIn, vpIn = append(cgIn, cm), append(vpIn, vm)
 	}
 	out := compaction{rcg: &recorder{dropped: dropped}, rvp: &recorder{dropped: dropped}}
@@ -283,7 +282,7 @@ func checkMetas(t *testing.T, c compaction) {
 // TestCompactorMatchesVP5 compacts overlapping inputs with duplicated and partial traces with
 // both compactors and compares the outputs and the callbacks.
 func TestCompactorMatchesVP5(t *testing.T) {
-	traces := cgtest.Traces(3000, 11)
+	traces := makeTestTraces(3000, 11)
 	for _, tc := range []struct {
 		name         string
 		k            int
@@ -333,14 +332,14 @@ func TestCompactorMatchesVP5(t *testing.T) {
 				got := find(t, s, c.cg, id)
 				require.NotNil(t, want)
 				require.NotNil(t, got)
-				require.Equal(t, cgtest.Canon(want), cgtest.Canon(got), "trace %d %x", i, id)
+				require.Equal(t, canonicalTrace(want), canonicalTrace(got), "trace %d %x", i, id)
 			}
 		})
 	}
 }
 
 func TestCompactorDropObject(t *testing.T) {
-	traces := cgtest.Traces(600, 5)
+	traces := makeTestTraces(600, 5)
 	parts := split(traces, 2)
 	dropped := map[string]bool{}
 	for i, tr := range traces {
@@ -359,25 +358,25 @@ func TestCompactorDropObject(t *testing.T) {
 			require.Nil(t, got, "trace %d", i)
 			continue
 		}
-		require.Equal(t, cgtest.Canon(find(t, s, c.vp, tr.ID)), cgtest.Canon(got), "trace %d", i)
+		require.Equal(t, canonicalTrace(find(t, s, c.vp, tr.ID)), canonicalTrace(got), "trace %d", i)
 	}
 }
 
 func TestCompactorEmptyInputs(t *testing.T) {
-	traces := cgtest.Traces(200, 9)
+	traces := makeTestTraces(200, 9)
 	s := newStore(t)
 	t.Run("one empty input", func(t *testing.T) {
-		c := compactBoth(t, s, [][]cgtest.Trace{nil, traces, nil}, 0, 1, nil)
+		c := compactBoth(t, s, [][]testTrace{nil, traces, nil}, 0, 1, nil)
 		checkMetas(t, c)
 		require.Len(t, c.cg, 1)
 		require.Equal(t, int64(len(traces)), c.cg[0].TotalObjects)
 		require.Equal(t, c.rvp.semantic(), c.rcg.semantic())
 		for _, tr := range traces[:50] {
-			require.Equal(t, cgtest.Canon(find(t, s, c.vp, tr.ID)), cgtest.Canon(find(t, s, c.cg, tr.ID)))
+			require.Equal(t, canonicalTrace(find(t, s, c.vp, tr.ID)), canonicalTrace(find(t, s, c.cg, tr.ID)))
 		}
 	})
 	t.Run("all empty", func(t *testing.T) {
-		c := compactBoth(t, s, [][]cgtest.Trace{nil, nil}, 0, 1, nil)
+		c := compactBoth(t, s, [][]testTrace{nil, nil}, 0, 1, nil)
 		require.Empty(t, c.cg)
 		require.Empty(t, c.vp)
 	})
@@ -390,7 +389,7 @@ func TestCompactorEmptyInputs(t *testing.T) {
 		// vparquet5 divides by zero here; vCG1 writes one block
 		var in []*backend.BlockMeta
 		for _, p := range split(traces, 2) {
-			cm, _ := createBoth(t, s, sortedInput(p), 0, nil)
+			cm, _ := createBoth(t, s, sortedInput(p), 0)
 			in = append(in, cm)
 		}
 		out, err := vcg1.NewCompactor((&recorder{}).opts(0, 0)).Compact(context.Background(), log.NewNopLogger(), s.r, s.w, in)
@@ -403,8 +402,8 @@ func TestCompactorEmptyInputs(t *testing.T) {
 // TestCompactorDuplicateIDs: an id in every input, identical rows (taken as is, no combine) and
 // different rows (combined once, whatever the number of inputs).
 func TestCompactorDuplicateIDs(t *testing.T) {
-	traces := cgtest.Traces(50, 13)
-	same := [][]cgtest.Trace{traces, traces, traces}
+	traces := makeTestTraces(50, 13)
+	same := [][]testTrace{traces, traces, traces}
 	s := newStore(t)
 	c := compactBoth(t, s, same, 0, 1, nil)
 	require.Equal(t, 0, c.rcg.combined)
@@ -418,16 +417,16 @@ func TestCompactorDuplicateIDs(t *testing.T) {
 	require.Equal(t, int64(len(traces)), c.cg[0].TotalObjects)
 	for _, tr := range traces {
 		got := find(t, s, c.cg, tr.ID)
-		require.Equal(t, cgtest.Canon(find(t, s, c.vp, tr.ID)), cgtest.Canon(got))
+		require.Equal(t, canonicalTrace(find(t, s, c.vp, tr.ID)), canonicalTrace(got))
 	}
 }
 
 func TestCompactorCancel(t *testing.T) {
-	traces := cgtest.Traces(3000, 3)
+	traces := makeTestTraces(3000, 3)
 	s := newStore(t)
 	var in []*backend.BlockMeta
 	for _, p := range split(traces, 2) {
-		cm, _ := createBoth(t, s, sortedInput(p), 0, nil)
+		cm, _ := createBoth(t, s, sortedInput(p), 0)
 		in = append(in, cm)
 	}
 	t.Run("before", func(t *testing.T) {
@@ -450,9 +449,9 @@ func TestCompactorCancel(t *testing.T) {
 }
 
 func TestCompactorRefusesMixedInputs(t *testing.T) {
-	traces := cgtest.Traces(20, 1)
+	traces := makeTestTraces(20, 1)
 	s := newStore(t)
-	cm, vm := createBoth(t, s, traces, 0, nil)
+	cm, vm := createBoth(t, s, traces, 0)
 	_, err := vcg1.NewCompactor((&recorder{}).opts(0, 1)).Compact(context.Background(), log.NewNopLogger(), s.r, s.w, []*backend.BlockMeta{cm, vm})
 	require.ErrorContains(t, err, "is vParquet5")
 }
@@ -475,9 +474,9 @@ func (r *cgReadCounter) ReadRange(ctx context.Context, name string, id uuid.UUID
 
 // TestFindTraceByIDBloom: an id the bloom rules out returns nil without reading block.cg.
 func TestFindTraceByIDBloom(t *testing.T) {
-	traces := cgtest.Traces(300, 2)
+	traces := makeTestTraces(300, 2)
 	s := newStore(t)
-	cm, _ := createBoth(t, s, traces, 0, nil)
+	cm, _ := createBoth(t, s, traces, 0)
 	cr := &cgReadCounter{Reader: s.r}
 	blk, err := encoding.OpenBlock(cm, cr)
 	require.NoError(t, err)

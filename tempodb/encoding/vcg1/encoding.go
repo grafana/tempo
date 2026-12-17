@@ -23,8 +23,8 @@ type Encoding struct{}
 func (Encoding) Version() string { return VersionString }
 
 // OpenBlock does no I/O: every request reads the footer itself.
-func (Encoding) OpenBlock(meta *backend.BlockMeta, r backend.Reader) (common.BackendBlock, error) {
-	return &backendBlock{meta: meta, r: r}, nil
+func (Encoding) OpenBlock(meta *backend.BlockMeta, reader backend.Reader) (common.BackendBlock, error) {
+	return &backendBlock{meta: meta, reader: reader}, nil
 }
 
 func (Encoding) NewCompactor(opts common.CompactionOptions) common.Compactor {

@@ -15,13 +15,75 @@ type ColumnSource struct {
 	Dict    *cg.Dict
 }
 
-// VisitColumn calls visit with the sources of column (t, c) over file rows [lo, hi), a batch
-// of pages at a time (decoded pages are dropped after their batch). visit returning true stops.
-func VisitColumn(q *cg.Request, ctx context.Context, t, c int, lo, hi uint32, _ bool, visit func(ColumnSource) bool) error {
+// VisitColumn calls visit with the sources of column (t, c) over file rows [lo, hi).
+// For dictionary-encoded byte chunks wholly inside [lo, hi), it loads a single page per chunk
+// to populate the chunk dictionary and visits the dictionary entries directly (avoiding
+// reading and decoding every page in the chunk). visit returning true stops.
+func VisitColumn(ctx context.Context, q *cg.Request, t, c int, lo, hi uint32, useDict bool, visit func(ColumnSource) bool) error {
 	col, err := q.Column(t, c)
 	if err != nil || col.Group == nil || lo >= hi {
 		return err
 	}
+	g := col.Group
+
+	// Fast path for byte columns with chunk dictionaries: load 1 probe page per dictionary-only
+	// chunk wholly inside [lo, hi) so cgfile merges the chunk's dictionary, then emit entries.
+	if useDict && col.Spec.Phys == cg.PhysBytes && len(g.Chunks) > 0 {
+		dictChunks := make([]bool, len(g.Chunks))
+		var probePages []int
+		pageOffset := 0
+		for ci := range g.Chunks {
+			ch := &g.Chunks[ci]
+			nPages := len(ch.Pages)
+			if nPages == 0 {
+				continue
+			}
+			firstRow := ch.Pages[0].First
+			lastPg := &ch.Pages[nPages-1]
+			lastRow := lastPg.First + lastPg.Rows
+			if firstRow >= lo && lastRow <= hi && ch.Dicts[col.K].Present() {
+				allDict := true
+				firstNonNull := -1
+				for i := range ch.Pages {
+					pg := &ch.Pages[i]
+					if col.AllNull(pageOffset + i) {
+						continue
+					}
+					if pg.Bufs[col.K].Encoding() != cg.EncRLEDict {
+						allDict = false
+						break
+					}
+					if firstNonNull < 0 {
+						firstNonNull = pageOffset + i
+					}
+				}
+				if allDict {
+					dictChunks[ci] = true
+					if firstNonNull >= 0 {
+						probePages = append(probePages, firstNonNull)
+					}
+				}
+			}
+			pageOffset += nPages
+		}
+		if len(probePages) > 0 {
+			prevLen := col.Dict().Len()
+			if err := q.Load(ctx, []cg.PageSel{{T: t, C: c, Pages: probePages}}, nil); err != nil {
+				return err
+			}
+			if curLen := col.Dict().Len(); curLen > prevLen {
+				if visit(ColumnSource{Entries: col.Dict().Values[prevLen:curLen]}) {
+					return nil
+				}
+			}
+		}
+		// Visit any remaining non-dict or boundary chunks page-by-page.
+		return visitPages(ctx, q, col, t, c, lo, hi, dictChunks, visit)
+	}
+	return visitPages(ctx, q, col, t, c, lo, hi, nil, visit)
+}
+
+func visitPages(ctx context.Context, q *cg.Request, col *cg.Column, t, c int, lo, hi uint32, skipChunk []bool, visit func(ColumnSource) bool) error {
 	g := col.Group
 	p0 := g.PageOf(lo)
 	if p0 < 0 {
@@ -31,6 +93,9 @@ func VisitColumn(q *cg.Request, ctx context.Context, t, c int, lo, hi uint32, _ 
 	for p := p0; p < len(g.Pages) && g.Pages[p].First < hi; {
 		var pages []int
 		for ; p < len(g.Pages) && g.Pages[p].First < hi && len(pages) < batchPages; p++ {
+			if skipChunk != nil && int(g.Pages[p].Chunk) < len(skipChunk) && skipChunk[g.Pages[p].Chunk] {
+				continue
+			}
 			if col.AllNull(p) {
 				continue
 			}
@@ -77,7 +142,7 @@ type RunValues struct {
 }
 
 // RunDistinct loads the requested key-major runs in one wave and returns their values.
-func RunDistinct(q *cg.Request, ctx context.Context, refs []cg.RunRef) ([]RunValues, error) {
+func RunDistinct(ctx context.Context, q *cg.Request, refs []cg.RunRef) ([]RunValues, error) {
 	if len(refs) == 0 {
 		return nil, nil
 	}

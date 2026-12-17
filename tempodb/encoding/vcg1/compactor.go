@@ -84,16 +84,16 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 			maxBlockEnd = m.EndTime
 		}
 
-		b := &backendBlock{meta: m, r: r}
-		rd, err := b.reader(0)
+		block := &backendBlock{meta: m, reader: r}
+		cgReader, err := block.openReader(0)
 		if err != nil {
 			return nil, fmt.Errorf("error opening block %s: %w", m.BlockID, err)
 		}
-		q, err := rd.NewRequest(ctx)
+		request, err := cgReader.NewRequest(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("error reading footer of block %s: %w", m.BlockID, err)
 		}
-		iters = append(iters, cgtrace.NewTraceIterator(rd, q.F))
+		iters = append(iters, cgtrace.NewTraceIterator(cgReader, request.F))
 	}
 
 	var (
@@ -261,10 +261,7 @@ func (m *merger) next(ctx context.Context) ([]byte, *vparquet5.Trace, error) {
 		}
 		m.rows = append(m.rows, row)
 	}
-	row, err := m.combine(m.rows)
-	if err != nil {
-		return nil, nil, fmt.Errorf("combining: %w", err)
-	}
+	row := m.combine(m.rows)
 	clear(m.rows)
 	if drop != nil && drop(lowestID) {
 		return lowestID, nil, nil
@@ -273,7 +270,7 @@ func (m *merger) next(ctx context.Context) ([]byte, *vparquet5.Trace, error) {
 }
 
 // combine is vparquet5's compactor combine over rebuilt rows.
-func (m *merger) combine(rows []*vparquet5.Trace) (*vparquet5.Trace, error) {
+func (m *merger) combine(rows []*vparquet5.Trace) *vparquet5.Trace {
 	opts := &m.c.opts
 	equal := true
 	for _, row := range rows[1:] {
@@ -282,7 +279,7 @@ func (m *merger) combine(rows []*vparquet5.Trace) (*vparquet5.Trace, error) {
 		}
 	}
 	if equal {
-		return rows[0], nil
+		return rows[0]
 	}
 
 	if opts.MaxBytesPerTrace > 0 {
@@ -297,7 +294,7 @@ func (m *merger) combine(rows []*vparquet5.Trace) (*vparquet5.Trace, error) {
 					opts.SpansDiscarded(countSpans(row))
 				}
 			}
-			return rows[0], nil
+			return rows[0]
 		}
 	}
 
@@ -319,5 +316,5 @@ func (m *merger) combine(rows []*vparquet5.Trace) (*vparquet5.Trace, error) {
 	if opts.ObjectsCombined != nil {
 		opts.ObjectsCombined(m.lvl, 1)
 	}
-	return tr, nil
+	return tr
 }

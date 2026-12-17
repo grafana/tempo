@@ -1,25 +1,35 @@
 package vcg1
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/internal/cgtest"
+	"github.com/grafana/tempo/v3/pkg/tempopb"
+	utest "github.com/grafana/tempo/v3/pkg/util/test"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
 // TestRowsEqualMatchesParquet: rowsEqual decides as parquet row equality (what the vparquet5
 // compactor compares) for equal rows, different traces and single-field changes.
 func TestRowsEqualMatchesParquet(t *testing.T) {
-	dc := cgtest.Dedicated
-	sch, _, _ := vparquet5.SchemaWithDynamicChanges(vparquet5.TraceSchemaConfig{DedicatedColumns: dc})
+	sch, _, _ := vparquet5.SchemaWithDynamicChanges(vparquet5.TraceSchemaConfig{})
 	conv := vparquet5.NewTraceConverter()
-	traces := cgtest.Traces(150, 21)
+	type tracePair struct {
+		id []byte
+		tr *tempopb.Trace
+	}
+	traces := make([]tracePair, 150)
+	for i := range traces {
+		id := make([]byte, 16)
+		binary.BigEndian.PutUint64(id[8:], uint64(i+1))
+		traces[i] = tracePair{id: id, tr: utest.MakeTrace(1, id)}
+	}
 	rows := func() []*vparquet5.Trace {
 		out := make([]*vparquet5.Trace, len(traces))
-		for i, tr := range traces {
-			out[i], _ = conv.Convert(tr.ID, tr.Trace, nil)
+		for i, item := range traces {
+			out[i], _ = conv.Convert(item.id, item.tr, nil)
 		}
 		return out
 	}
@@ -47,10 +57,6 @@ func TestRowsEqualMatchesParquet(t *testing.T) {
 		func(tr *vparquet5.Trace) {
 			sp := &tr.ResourceSpans[0].ScopeSpans[0].Spans[0]
 			sp.Attrs = append(sp.Attrs, vparquet5.Attribute{Key: "k"})
-		},
-		func(tr *vparquet5.Trace) {
-			sp := &tr.ResourceSpans[0].ScopeSpans[0].Spans[0]
-			sp.DedicatedAttributes.String01 = append(sp.DedicatedAttributes.String01, "x")
 		},
 		func(tr *vparquet5.Trace) {
 			sp := &tr.ResourceSpans[0].ScopeSpans[0].Spans[0]

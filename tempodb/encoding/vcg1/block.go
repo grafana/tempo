@@ -20,8 +20,8 @@ import (
 )
 
 type backendBlock struct {
-	meta *backend.BlockMeta
-	r    backend.Reader
+	meta   *backend.BlockMeta
+	reader backend.Reader
 }
 
 var _ common.BackendBlock = (*backendBlock)(nil)
@@ -37,104 +37,107 @@ func decoder() (*zstd.Decoder, error) {
 	return zstdDec, zstdErr
 }
 
-// reader opens block.cg (no I/O: the block meta carries the object and footer sizes). window
-// is the read window (<= 0: cgfile.DefaultWindow). Data reads go through the page cache role:
-// windows are aligned to chunk starts, so their keys repeat across queries.
-func (b *backendBlock) reader(window int) (*cgfile.Reader, error) {
-	if b.meta.Size_ == 0 || b.meta.FooterSize == 0 {
-		return nil, fmt.Errorf("vCG1 block %s: meta has no size/footerSize", b.meta.BlockID)
+// openReader opens block.cg (no I/O: the block meta carries the object and footer sizes).
+// Data reads go through the page cache role: windows are aligned to chunk starts, so their
+// keys repeat across queries.
+func (block *backendBlock) openReader(readWindow int) (*cgfile.Reader, error) {
+	if block.meta.Size_ == 0 || block.meta.FooterSize == 0 {
+		return nil, fmt.Errorf("vCG1 block %s: meta has no size/footerSize", block.meta.BlockID)
 	}
 	dec, err := decoder()
 	if err != nil {
 		return nil, err
 	}
-	rr := cgtrace.BackendRangeReader{R: b.r, Name: cgtrace.ObjectName, BlockID: uuid.UUID(b.meta.BlockID), TenantID: b.meta.TenantID, CacheInfo: &backend.CacheInfo{Meta: b.meta, Role: cache.RoleParquetPage}}
+	rangeReader := cgtrace.BackendRangeReader{
+		R:         block.reader,
+		Name:      cgtrace.ObjectName,
+		BlockID:   uuid.UUID(block.meta.BlockID),
+		TenantID:  block.meta.TenantID,
+		CacheInfo: &backend.CacheInfo{Meta: block.meta, Role: cache.RoleParquetPage},
+	}
 	opts := []cgfile.Option{cgfile.WithDecoder(dec)}
-	if window > 0 {
-		opts = append(opts, cgfile.WithWindow(int64(window)))
+	if readWindow > 0 {
+		opts = append(opts, cgfile.WithWindow(int64(readWindow)))
 	}
-	return cgfile.OpenKnown(rr, int64(b.meta.Size_), b.meta.FooterSize, opts...)
+	return cgfile.OpenKnown(rangeReader, int64(block.meta.Size_), block.meta.FooterSize, opts...)
 }
 
-// request starts a request on the block: one read of exactly the footer and trailer, whose
-// sizes the block meta carries, through the footer cache role (as vparquet5 reads its footer:
-// every job on the block and every trace-by-ID lookup past the bloom starts with it). Reads
-// use the options' read buffer size as the window.
-func (b *backendBlock) request(ctx context.Context, opts common.SearchOptions) (*cgfile.Request, error) {
-	rd, err := b.reader(opts.ReadBufferSize)
+// request starts a request on the block: one read of the footer and trailer through the footer
+// cache role, using opts.ReadBufferSize as the read window.
+func (block *backendBlock) request(ctx context.Context, opts common.SearchOptions) (*cgfile.Request, error) {
+	cgReader, err := block.openReader(opts.ReadBufferSize)
 	if err != nil {
 		return nil, err
 	}
-	n := int(b.meta.FooterSize)
-	buf := make([]byte, n+cgfile.TrailerLen)
-	ci := &backend.CacheInfo{Meta: b.meta, Role: cache.RoleParquetFooter}
-	if err := b.r.ReadRange(ctx, cgtrace.ObjectName, uuid.UUID(b.meta.BlockID), b.meta.TenantID, b.meta.Size_-uint64(len(buf)), buf, ci); err != nil {
-		return nil, fmt.Errorf("vCG1 block %s: reading footer: %w", b.meta.BlockID, err)
+	footerLen := int(block.meta.FooterSize)
+	buf := make([]byte, footerLen+cgfile.TrailerLen)
+	cacheInfo := &backend.CacheInfo{Meta: block.meta, Role: cache.RoleParquetFooter}
+	if err := block.reader.ReadRange(ctx, cgtrace.ObjectName, uuid.UUID(block.meta.BlockID), block.meta.TenantID, block.meta.Size_-uint64(len(buf)), buf, cacheInfo); err != nil {
+		return nil, fmt.Errorf("vCG1 block %s: reading footer: %w", block.meta.BlockID, err)
 	}
-	t, err := cgfile.ParseTrailer(buf[n:])
+	trailer, err := cgfile.ParseTrailer(buf[footerLen:])
 	if err != nil {
 		return nil, err
 	}
-	if t.FooterLen != b.meta.FooterSize {
-		return nil, fmt.Errorf("vCG1 block %s: footer is %d bytes, meta says %d", b.meta.BlockID, t.FooterLen, b.meta.FooterSize)
+	if trailer.FooterLen != block.meta.FooterSize {
+		return nil, fmt.Errorf("vCG1 block %s: footer is %d bytes, meta says %d", block.meta.BlockID, trailer.FooterLen, block.meta.FooterSize)
 	}
 	dec, err := decoder()
 	if err != nil {
 		return nil, err
 	}
-	f, err := cgfile.DecodeFooter(dec, buf[:n])
+	footer, err := cgfile.DecodeFooter(dec, buf[:footerLen])
 	if err != nil {
 		return nil, err
 	}
-	q := rd.NewRequestWithFooter(f)
-	q.CountRead(len(buf))
-	return q, nil
+	request := cgReader.NewRequestWithFooter(footer)
+	request.CountRead(len(buf))
+	return request, nil
 }
 
-func (b *backendBlock) BlockMeta() *backend.BlockMeta { return b.meta }
+func (block *backendBlock) BlockMeta() *backend.BlockMeta { return block.meta }
 
-func (b *backendBlock) Validate(ctx context.Context) error { return validate(ctx, b.meta, b.r) }
+func (block *backendBlock) Validate(ctx context.Context) error {
+	return validate(ctx, block.meta, block.reader)
+}
 
-// checkBloom reports whether the block's bloom filter may hold id: the bloom shard of the id,
-// read as vparquet5 reads it (through the bloom cache role).
-func (b *backendBlock) checkBloom(ctx context.Context, id common.ID) (bool, error) {
-	name := common.BloomName(common.ShardKeyForTraceID(id, int(b.meta.BloomShardCount)))
-	raw, err := b.r.Read(ctx, name, uuid.UUID(b.meta.BlockID), b.meta.TenantID, &backend.CacheInfo{Meta: b.meta, Role: cache.RoleBloom})
+// checkBloom reports whether the block's bloom filter may hold id.
+func (block *backendBlock) checkBloom(ctx context.Context, id common.ID) (bool, error) {
+	name := common.BloomName(common.ShardKeyForTraceID(id, int(block.meta.BloomShardCount)))
+	raw, err := block.reader.Read(ctx, name, uuid.UUID(block.meta.BlockID), block.meta.TenantID, &backend.CacheInfo{Meta: block.meta, Role: cache.RoleBloom})
 	if err != nil {
-		return false, fmt.Errorf("error retrieving bloom %s (%s, %s): %w", name, b.meta.TenantID, b.meta.BlockID, err)
+		return false, fmt.Errorf("error retrieving bloom %s (%s, %s): %w", name, block.meta.TenantID, block.meta.BlockID, err)
 	}
 	filter := &bloom.BloomFilter{}
 	if _, err := filter.ReadFrom(bytes.NewReader(raw)); err != nil {
-		return false, fmt.Errorf("error parsing bloom (%s, %s): %w", b.meta.TenantID, b.meta.BlockID, err)
+		return false, fmt.Errorf("error parsing bloom (%s, %s): %w", block.meta.TenantID, block.meta.BlockID, err)
 	}
 	return filter.Test(id), nil
 }
 
-// FindTraceByID checks the bloom filter first (as vparquet5 does: in production a lookup fans
-// out over every block of the time range, and the bloom rules most of them out without
-// touching block.cg), then reads the footer and the trace.
-func (b *backendBlock) FindTraceByID(ctx context.Context, id common.ID, opts common.SearchOptions) (*tempopb.TraceByIDResponse, error) {
-	found, err := b.checkBloom(ctx, id)
+// FindTraceByID checks the bloom filter first, then reads the footer and the trace.
+func (block *backendBlock) FindTraceByID(ctx context.Context, id common.ID, opts common.SearchOptions) (*tempopb.TraceByIDResponse, error) {
+	found, err := block.checkBloom(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
 		return nil, nil
 	}
-	return b.findTraceByIDNoBloom(ctx, id, opts)
+	return block.findTraceByIDNoBloom(ctx, id, opts)
 }
 
-func (b *backendBlock) findTraceByIDNoBloom(ctx context.Context, id common.ID, opts common.SearchOptions) (*tempopb.TraceByIDResponse, error) {
+func (block *backendBlock) findTraceByIDNoBloom(ctx context.Context, id common.ID, opts common.SearchOptions) (*tempopb.TraceByIDResponse, error) {
 	if opts.TraceByIDReadBufferSize > 0 {
 		opts.ReadBufferSize = opts.TraceByIDReadBufferSize
 	}
-	q, err := b.request(ctx, opts)
+	request, err := block.request(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	tr, err := cgtrace.FindTraceByIDWithRequest(ctx, q, util.PadTraceIDTo16Bytes(id))
+	trace, err := cgtrace.FindTraceByIDWithRequest(ctx, request, util.PadTraceIDTo16Bytes(id))
 	if err != nil {
 		return nil, err
 	}
-	return &tempopb.TraceByIDResponse{Trace: tr, Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: uint64(q.Stats().Bytes)}}, nil
+	return &tempopb.TraceByIDResponse{Trace: trace, Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: uint64(request.Stats().Bytes)}}, nil
 }

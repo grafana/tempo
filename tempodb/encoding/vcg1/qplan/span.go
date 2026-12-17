@@ -1,4 +1,4 @@
-package vcg1
+package qplan
 
 // The span type and its methods are vparquet5's (block_traceql.go), kept verbatim so attribute
 // lookup precedence and structural results are identical.
@@ -6,11 +6,14 @@ package vcg1
 import (
 	"sort"
 	"sync"
-	"unsafe"
 
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 )
+
+func sameBackingSlice(a, b []traceql.Span) bool {
+	return len(a) > 0 && len(b) > 0 && &a[0] == &b[0]
+}
 
 type attrVal struct {
 	a traceql.Attribute
@@ -367,7 +370,7 @@ func (s *span) DescendantOf(lhs, rhs []traceql.Span, falseForAll, invert, union 
 func descendantOfUnion(lhs, rhs []traceql.Span, invert bool, buffer []traceql.Span) []traceql.Span {
 	// union is harder b/c we have to find all matches on both the left and rhs
 	sort.Slice(lhs, func(i, j int) bool { return lhs[i].(*span).nestedSetLeft < lhs[j].(*span).nestedSetLeft })
-	if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
+	if !sameBackingSlice(lhs, rhs) { // if these are pointing to the same slice, no reason to sort again
 		sort.Slice(rhs, func(i, j int) bool { return rhs[i].(*span).nestedSetLeft < rhs[j].(*span).nestedSetLeft })
 	}
 
@@ -450,7 +453,7 @@ func (s *span) SiblingOf(lhs, rhs []traceql.Span, falseForAll, union bool, buffe
 	if union {
 		// union is more difficult b/c we have to find all matches on both the left and rhs
 		sort.Slice(lhs, func(i, j int) bool { return lhs[i].(*span).nestedSetParent < lhs[j].(*span).nestedSetParent })
-		if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
+		if !sameBackingSlice(lhs, rhs) { // if these are pointing to the same slice, no reason to sort again
 			sort.Slice(rhs, func(i, j int) bool { return rhs[i].(*span).nestedSetParent < rhs[j].(*span).nestedSetParent })
 		}
 
@@ -526,7 +529,7 @@ func (s *span) ChildOf(lhs, rhs []traceql.Span, falseForAll, invert, union bool,
 
 		// the engine will sometimes pass the same slice for both lhs and rhs. this occurs for {} > {}.
 		// if lhs is the same slice as rhs we need to make a copy of the slice to sort them by different values
-		if unsafe.SliceData(lhs) == unsafe.SliceData(rhs) {
+		if sameBackingSlice(lhs, rhs) {
 			rhs = append([]traceql.Span{}, rhs...)
 		}
 
@@ -738,18 +741,6 @@ func nestedSetManyManyLoop(lhs, rhs []traceql.Span, isValid func(*span) bool, is
 	return buffer
 }
 
-func (s *span) setInstrumentationAttrs(attrs []attrVal) {
-	s.instrumentationAttrs = append(s.instrumentationAttrs, attrs...)
-}
-
-func (s *span) setResourceAttrs(attrs []attrVal) {
-	s.resourceAttrs = append(s.resourceAttrs, attrs...)
-}
-
-func (s *span) setTraceAttrs(attrs []attrVal) {
-	s.traceAttrs = append(s.traceAttrs, attrs...)
-}
-
 // attributesMatched counts all attributes in the map as well as metadata fields like start/end/id
 func (s *span) attributesMatched() int {
 	count := 0
@@ -799,83 +790,6 @@ func (s *span) attributesMatched() int {
 	}
 
 	return count
-}
-
-func (s *span) hasAtLeast(numAttributes int) bool {
-	count := 0
-	if s.startTimeUnixNanos != 0 {
-		count++
-		if count >= numAttributes {
-			return true
-		}
-	}
-	// don't count duration nanos b/c it is added to the attributes as well as the span struct
-	// if s.durationNanos != 0 {
-	// 	count++
-	// }
-	if len(s.id) > 0 {
-		count++
-		if count >= numAttributes {
-			return true
-		}
-	}
-	if s.nestedSetLeft > 0 || s.nestedSetRight > 0 || s.nestedSetParent != 0 { // nestedSetParent can be -1 meaning it is a root span
-		count++
-		if count >= numAttributes {
-			return true
-		}
-	}
-	// todo: attributesMatced is called a lot. we could cache this count on set
-	for _, st := range s.spanAttrs {
-		if st.s.Type != traceql.TypeNil {
-			count++
-			if count >= numAttributes {
-				return true
-			}
-		}
-	}
-	for _, st := range s.resourceAttrs {
-		if st.s.Type != traceql.TypeNil {
-			count++
-			if count >= numAttributes {
-				return true
-			}
-		}
-	}
-	for _, st := range s.traceAttrs {
-		if st.s.Type != traceql.TypeNil {
-			count++
-			if count >= numAttributes {
-				return true
-			}
-		}
-	}
-	for _, st := range s.eventAttrs {
-		if st.s.Type != traceql.TypeNil {
-			count++
-			if count >= numAttributes {
-				return true
-			}
-		}
-	}
-	for _, st := range s.linkAttrs {
-		if st.s.Type != traceql.TypeNil {
-			count++
-			if count >= numAttributes {
-				return true
-			}
-		}
-	}
-	for _, st := range s.instrumentationAttrs {
-		if st.s.Type != traceql.TypeNil {
-			count++
-			if count >= numAttributes {
-				return true
-			}
-		}
-	}
-
-	return false
 }
 
 // todo: this sync pool currently massively reduces allocations by pooling spans for certain queries.

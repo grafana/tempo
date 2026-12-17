@@ -16,7 +16,6 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	cg "github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgfile"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgtrace"
-	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/internal/cgtest"
 )
 
 // roleRecorder records the cache role of every read of block.cg.
@@ -45,9 +44,9 @@ func (r *roleRecorder) ReadRange(ctx context.Context, name string, id uuid.UUID,
 // trailer through the footer cache role; data reads carry no cache role.
 func TestFooterReadUsesFooterCache(t *testing.T) {
 	ctx := context.Background()
-	traces := cgtest.Traces(300, 4)
+	traces := makeTestTraces(300, 4)
 	s := newStore(t)
-	cm, _ := createBoth(t, s, traces, 0, nil)
+	cm, _ := createBoth(t, s, traces, 0)
 	rec := &roleRecorder{Reader: s.r}
 	blk, err := encoding.OpenBlock(cm, rec)
 	require.NoError(t, err)
@@ -80,9 +79,9 @@ func TestFooterReadUsesFooterCache(t *testing.T) {
 // different queries either are the same request or do not overlap (stable cache keys).
 func TestDataReadsUsePageCache(t *testing.T) {
 	ctx := context.Background()
-	traces := cgtest.Traces(600, 5)
+	traces := makeTestTraces(600, 5)
 	s := newStore(t)
-	cm := func() *backend.BlockMeta { m, _ := createBoth(t, s, traces, 0, nil); return m }()
+	cm := func() *backend.BlockMeta { m, _ := createBoth(t, s, traces, 0); return m }()
 	footerOff := cm.Size_ - uint64(cm.FooterSize) - cg.TrailerLen
 
 	type read struct{ off, n uint64 }

@@ -1,10 +1,9 @@
-package vcg1
+package qplan
 
 import (
 	"context"
 	"fmt"
 	"sort"
-	"unsafe"
 
 	"github.com/parquet-go/parquet-go"
 
@@ -32,8 +31,6 @@ func (w *window) dropPages() {
 		w.q.DropPagesBefore(t, w.keep[t])
 	}
 }
-
-func (w *window) n(t int) uint32 { return w.hi[t] - w.lo[t] }
 
 func (w *window) all(t int) []cg.Interval { return []cg.Interval{{Lo: w.lo[t], Hi: w.hi[t]}} }
 
@@ -122,50 +119,105 @@ func (it *windowIter) next(ctx context.Context) (*window, error) {
 		return nil, nil
 	}
 
-	// Stream traces.first_* one page at a time to find the trace boundary where spans >= windowSpans
-	// (always advancing at least 1 trace).
+	// Step across tmeta (traces.first_span) page boundaries using ONLY footer zone metadata
+	// (0 data I/O on tmeta!) until spans >= windowSpans.
 	colSpan, err := it.q.Column(cgtrace.TTraces, cgtrace.TrFirstSpan)
 	if err != nil {
 		return nil, err
 	}
-	nextT := t0 + 1
-	for nextT < nTraces {
-		p := colSpan.Group.PageOf(nextT)
-		if p < 0 {
+	colRes, err := it.q.Column(cgtrace.TTraces, cgtrace.TrFirstResource)
+	if err != nil {
+		return nil, err
+	}
+
+	nextT := nTraces
+	var hiSpan, hiRes uint32
+	haveMetaBounds := false
+	startPage := colSpan.Group.PageOf(t0)
+	if startPage < 0 {
+		startPage = 0
+	}
+	for p := startPage + 1; p < colSpan.NumPages(); p++ {
+		pg := colSpan.Page(p)
+		if pg.First <= t0 {
+			continue
+		}
+		zSpan := colSpan.Zone(p)
+		zRes := colRes.Zone(p)
+		if zSpan.Kind != cg.ZoneInt || zRes.Kind != cg.ZoneInt {
+			// Fallback to data-page scan if zone metadata is missing.
+			nextT = t0 + 1
+			haveMetaBounds = false
 			break
 		}
-		if colSpan.Values(p) == nil {
-			if err := it.q.Load(ctx, []cg.PageSel{{T: cgtrace.TTraces, C: cgtrace.TrFirstSpan, Pages: []int{p}}}, nil); err != nil {
-				return nil, err
-			}
-		}
-		pg := colSpan.Page(p)
-		pgEnd := min(pg.First+pg.Rows, nTraces)
-		hit := false
-		for ; nextT < pgEnd; nextT++ {
-			sp, _, err := colSpan.Int(nextT)
-			if err != nil {
-				return nil, err
-			}
-			if uint32(sp)-it.cur[cgtrace.TSpans] >= windowSpans {
-				hit = true
-				break
-			}
-		}
-		if hit {
+		if uint32(zSpan.Min)-it.cur[cgtrace.TSpans] >= windowSpans {
+			nextT = pg.First
+			hiSpan = uint32(zSpan.Min)
+			hiRes = uint32(zRes.Min)
+			haveMetaBounds = true
 			break
 		}
 	}
 
 	var hi [7]uint32
 	hi[cgtrace.TTraces] = nextT
-	if nextT >= nTraces {
-		for i, ct := range traceChildTables {
+	switch {
+	case nextT >= nTraces:
+		for _, ct := range traceChildTables {
 			hi[ct] = it.q.Rows(ct)
-			_ = i
 		}
 		it.done = true
-	} else {
+	case haveMetaBounds:
+		hi[cgtrace.TSpans] = hiSpan
+		hi[cgtrace.TResources] = hiRes
+		// Resolve the remaining 4 child tables from tcuts (never reading tmeta!).
+		tcutsCols := []struct {
+			col   int
+			table int
+		}{
+			{cgtrace.TrFirstStat, cgtrace.TServiceStats},
+			{cgtrace.TrFirstScope, cgtrace.TScopes},
+			{cgtrace.TrFirstEvent, cgtrace.TEvents},
+			{cgtrace.TrFirstLink, cgtrace.TLinks},
+		}
+		var needCols []int
+		for _, tc := range tcutsCols {
+			col, err := it.q.Column(cgtrace.TTraces, tc.col)
+			if err != nil {
+				return nil, err
+			}
+			// If nextT is also a page start in tcuts with an int zone, read directly from footer (0 I/O!).
+			if p := col.Group.PageOf(nextT); p >= 0 && col.Page(p).First == nextT && col.Zone(p).Kind == cg.ZoneInt {
+				hi[tc.table] = uint32(col.Zone(p).Min)
+				continue
+			}
+			needCols = append(needCols, tc.col)
+		}
+		if len(needCols) > 0 {
+			if err := it.q.LoadRows(ctx, []cg.RowSel{{
+				T:    cgtrace.TTraces,
+				Cols: needCols,
+				Ivs:  []cg.Interval{{Lo: nextT, Hi: nextT + 1}},
+			}}); err != nil {
+				return nil, err
+			}
+			for _, tc := range tcutsCols {
+				if hi[tc.table] != 0 {
+					continue
+				}
+				col, err := it.q.Column(cgtrace.TTraces, tc.col)
+				if err != nil {
+					return nil, err
+				}
+				v, _, err := col.Int(nextT)
+				if err != nil {
+					return nil, err
+				}
+				hi[tc.table] = uint32(v)
+			}
+		}
+	default:
+		// Fallback when zone metadata is unavailable: read trace row nextT.
 		if err := it.q.LoadRows(ctx, []cg.RowSel{{
 			T:    cgtrace.TTraces,
 			Cols: traceFirstCols[:],
@@ -264,8 +316,6 @@ func (l *loader) col(t, c int, ivs []cg.Interval) {
 
 func (l *loader) allRows(t, c int) { l.col(t, c, l.w.all(t)) }
 
-func (l *loader) run(refs ...cg.RunRef) { l.runs = append(l.runs, refs...) }
-
 func (l *loader) exec(ctx context.Context) error {
 	var ps []cg.PageSel
 	for k, ivs := range l.cols {
@@ -294,19 +344,6 @@ func mergeIvs(ivs []cg.Interval) []cg.Interval {
 			continue
 		}
 		out = append(out, iv)
-	}
-	return out
-}
-
-// rowIvs turns ascending file rows into intervals.
-func rowIvs(rows []uint32) []cg.Interval {
-	var out []cg.Interval
-	for _, r := range rows {
-		if n := len(out); n > 0 && out[n-1].Hi >= r {
-			out[n-1].Hi = max(out[n-1].Hi, r+1)
-			continue
-		}
-		out = append(out, cg.Interval{Lo: r, Hi: r + 1})
 	}
 	return out
 }
@@ -382,41 +419,6 @@ func valueOf(v *cg.Values, i int, d *cg.Dict) parquet.Value {
 	}
 }
 
-// bstr is a zero-copy string over immutable decoded bytes (they live as long as the request
-// holds them or a string points into them).
 func bstr(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	return unsafe.String(unsafe.SliceData(b), len(b))
-}
-
-// firsts returns the parent offset column (t, c) over the window's parent rows as window-local
-// child offsets, with the window end of the child table appended.
-func (w *window) firsts(t, c, child int) ([]uint32, error) {
-	k, err := w.cursor(t, c)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]uint32, 0, w.n(t)+1)
-	for r := w.lo[t]; r < w.hi[t]; r++ {
-		out = append(out, uint32(k.int(r))-w.lo[child])
-	}
-	return append(out, w.n(child)), nil
-}
-
-// parentOf maps ascending window-local child rows to their parents through a firsts array.
-type parentOf struct {
-	first []uint32
-	p     int
-}
-
-func (p *parentOf) of(child uint32) uint32 {
-	if p.p > 0 && child < p.first[p.p] {
-		p.p = sort.Search(len(p.first), func(i int) bool { return p.first[i] > child }) - 1
-	}
-	for p.p+1 < len(p.first)-1 && p.first[p.p+1] <= child {
-		p.p++
-	}
-	return uint32(p.p)
+	return string(b)
 }

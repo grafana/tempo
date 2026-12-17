@@ -81,33 +81,29 @@ func (b *walBlock) addSegment(seg *walSegment) {
 	b.flushed = append(b.flushed, seg)
 }
 
-// parseWALName parses <blockID>+<tenantID>+vCG1.
-func parseWALName(filename string) (uuid.UUID, string, string, error) {
+// parseWALName validates <blockID>+<tenantID>+vCG1.
+func parseWALName(filename string) error {
 	splits := strings.Split(filename, "+")
 	if len(splits) != 3 {
-		return uuid.UUID{}, "", "", fmt.Errorf("unable to parse %s: unexpected number of segments", filename)
+		return fmt.Errorf("unable to parse %s: unexpected number of segments", filename)
 	}
-	id, err := uuid.Parse(splits[0])
-	if err != nil {
-		return uuid.UUID{}, "", "", fmt.Errorf("unable to parse %s: error parsing uuid: %w", filename, err)
+	if _, err := uuid.Parse(splits[0]); err != nil {
+		return fmt.Errorf("unable to parse %s: error parsing uuid: %w", filename, err)
 	}
-	tenant := splits[1]
-	if len(tenant) == 0 {
-		return uuid.UUID{}, "", "", fmt.Errorf("unable to parse %s: 0 length tenant", filename)
+	if len(splits[1]) == 0 {
+		return fmt.Errorf("unable to parse %s: 0 length tenant", filename)
 	}
-	version := splits[2]
-	if version != VersionString {
-		return uuid.UUID{}, "", "", fmt.Errorf("unable to parse %s: unexpected version %s", filename, version)
+	if splits[2] != VersionString {
+		return fmt.Errorf("unable to parse %s: unexpected version %s", filename, splits[2])
 	}
-	return id, tenant, version, nil
+	return nil
 }
 
 func ownsWALBlock(entry fs.DirEntry) bool {
 	if !entry.IsDir() {
 		return false
 	}
-	_, _, _, err := parseWALName(entry.Name())
-	return err == nil
+	return parseWALName(entry.Name()) == nil
 }
 
 func createWALBlock(meta *backend.BlockMeta, path, dataEncoding string, ingestionSlack time.Duration) (*walBlock, error) {
@@ -149,7 +145,7 @@ func createWALBlock(meta *backend.BlockMeta, path, dataEncoding string, ingestio
 }
 
 func openWALBlock(filename, path string, ingestionSlack, _ time.Duration) (common.WALBlock, error, error) {
-	if _, _, _, err := parseWALName(filename); err != nil {
+	if err := parseWALName(filename); err != nil {
 		return nil, nil, err
 	}
 
@@ -249,7 +245,7 @@ func openWALSegment(segPath string, parentMeta *backend.BlockMeta) (*walSegment,
 
 	seg := &walSegment{
 		path:  segPath,
-		block: &backendBlock{meta: &segMeta, r: &walFileReader{path: segPath}},
+		block: &backendBlock{meta: &segMeta, reader: &walFileReader{path: segPath}},
 	}
 	return seg, nTraces, st.Size(), nil
 }
@@ -390,7 +386,7 @@ func (b *walBlock) Flush() error {
 
 	b.addSegment(&walSegment{
 		path:  segPath,
-		block: &backendBlock{meta: &segMeta, r: &walFileReader{path: segPath}},
+		block: &backendBlock{meta: &segMeta, reader: &walFileReader{path: segPath}},
 	})
 	b.flushedSize += int64(res.Size)
 	return nil
@@ -436,7 +432,7 @@ func (b *walBlock) Iterator(ctx context.Context) (common.Iterator, error) {
 	segs := b.readSegments()
 	iters := make([]*cgtrace.TraceIterator, 0, len(segs))
 	for _, seg := range segs {
-		rd, err := seg.block.reader(0)
+		rd, err := seg.block.openReader(0)
 		if err != nil {
 			for _, it := range iters {
 				it.Close()

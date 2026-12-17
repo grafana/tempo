@@ -1,4 +1,4 @@
-package vcg1
+package qplan
 
 // Condition checks and predicate construction are vparquet5's (block_traceql.go,
 // coalesce_conditions.go), so every value is tested by exactly the predicate Tempo builds.
@@ -63,31 +63,6 @@ func checkConditions(conditions []traceql.Condition) error {
 	}
 
 	return nil
-}
-
-func operandType(operands traceql.Operands) traceql.StaticType {
-	if len(operands) > 0 {
-		return operands[0].Type
-	}
-	return traceql.TypeNil
-}
-
-func isMatchingColumnType(colType, opType traceql.StaticType) bool {
-	if colType == opType {
-		return true
-	}
-	switch opType {
-	case traceql.TypeStringArray:
-		return colType == traceql.TypeString
-	case traceql.TypeIntArray:
-		return colType == traceql.TypeInt
-	case traceql.TypeFloatArray:
-		return colType == traceql.TypeFloat
-	case traceql.TypeBooleanArray:
-		return colType == traceql.TypeBoolean
-	default:
-		return false
-	}
 }
 
 // spansetIterator turns the parquet iterator into the final
@@ -481,16 +456,6 @@ func createBoolPredicate(op traceql.Operator, operands traceql.Operands) (parque
 		}
 	default:
 		return nil, fmt.Errorf("oparand is not bool or bool array: %+v", operands[0].EncodeToString(false))
-	}
-}
-func orIfNeeded(preds []parquetquery.Predicate) parquetquery.Predicate {
-	switch len(preds) {
-	case 0:
-		return nil
-	case 1:
-		return preds[0]
-	default:
-		return parquetquery.NewOrPredicate(preds...)
 	}
 }
 
