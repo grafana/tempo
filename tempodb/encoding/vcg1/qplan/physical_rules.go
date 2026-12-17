@@ -71,7 +71,7 @@ func PruneMissingKeys(node PhysicalNode, _ *cg.Request) (PhysicalNode, error) {
 func PruneByZoneMaps(node PhysicalNode, req *cg.Request) (PhysicalNode, error) {
 	switch n := node.(type) {
 	case PhysicalColumnScan:
-		if n.KeepNull || n.Pred == nil {
+		if n.KeepNull {
 			return n, nil
 		}
 		col, err := req.Column(n.Table, n.Col)
@@ -83,7 +83,7 @@ func PruneByZoneMaps(node PhysicalNode, req *cg.Request) (PhysicalNode, error) {
 			if col.AllNull(pi) {
 				continue
 			}
-			if !n.Pred.MatchZone(col.Zone(pi)) {
+			if n.Pred != nil && !n.Pred.MatchZone(col.Zone(pi)) {
 				continue
 			}
 			kept = append(kept, pi)

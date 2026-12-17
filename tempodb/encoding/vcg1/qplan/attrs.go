@@ -89,6 +89,11 @@ func pointCopy(ctx context.Context, win *window, semiSection int, owners []uint3
 			result[owner] = append(result[owner], attr)
 		}
 	}
+	for _, colIdx := range cols {
+		if cursors[colIdx].err != nil {
+			return nil, cursors[colIdx].err
+		}
+	}
 	if len(arrayAttrRows) == 0 || win.q.Rows(elemsTable) == 0 {
 		return result, nil
 	}
@@ -121,6 +126,11 @@ func pointCopy(ctx context.Context, win *window, semiSection int, owners []uint3
 					break
 				}
 			}
+		}
+	}
+	for colIdx := range elemCursors {
+		if elemCursors[colIdx].err != nil {
+			return nil, elemCursors[colIdx].err
 		}
 	}
 	return result, nil

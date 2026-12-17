@@ -279,6 +279,9 @@ func (tagCtx *tagQueryContext) parentIDValues(callback func(traceql.Static) bool
 				missingRows = append(missingRows, row)
 			}
 		}
+		if parentCursor.err != nil {
+			return false, parentCursor.err
+		}
 		var derived map[uint32][]byte
 		if len(missingRows) > 0 {
 			if derived, err = deriveParentIDs(tagCtx.ctx, tagCtx.request, missingRows); err != nil {
@@ -287,6 +290,9 @@ func (tagCtx *tagQueryContext) parentIDValues(callback func(traceql.Static) bool
 		}
 		for row := win.lo[cgtrace.TSpans]; row < win.hi[cgtrace.TSpans]; row++ {
 			parentBytes, ok := parentCursor.bytes(row)
+			if parentCursor.err != nil {
+				return false, parentCursor.err
+			}
 			if !ok {
 				parentBytes = derived[row]
 			}
@@ -330,10 +336,13 @@ func (tagCtx *tagQueryContext) keyMajorValues(entityTable int, key string, callb
 			return false, err
 		}
 		for _, runValues := range runBatch {
-			for _, entry := range runValues.Entries {
-				if callback(traceql.NewStaticString(string(entry))) {
-					return true, nil
+			if len(runValues.Entries) > 0 {
+				for _, entry := range runValues.Entries {
+					if callback(traceql.NewStaticString(string(entry))) {
+						return true, nil
+					}
 				}
+				continue
 			}
 			if values := runValues.Vals; values != nil {
 				for rowIdx := 0; rowIdx < values.N; rowIdx++ {

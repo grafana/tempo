@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,7 +48,6 @@ type walBlock struct {
 	decoder        model.ObjectDecoder // nil when opened read-only via openWALBlock
 	ingestionSlack time.Duration
 	conv           *vparquet5.TraceConverter
-	est            *sizeEstimator
 
 	mtx           sync.Mutex
 	pending       []*vparquet5.Trace
@@ -125,7 +125,6 @@ func createWALBlock(meta *backend.BlockMeta, path, dataEncoding string, ingestio
 		decoder:        dec,
 		ingestionSlack: ingestionSlack,
 		conv:           vparquet5.NewTraceConverter(),
-		est:            newSizeEstimator(),
 	}
 
 	if err := os.MkdirAll(b.walPath(), 0o700); err != nil {
@@ -168,7 +167,6 @@ func openWALBlock(filename, path string, ingestionSlack, _ time.Duration) (commo
 		path:           path,
 		ingestionSlack: ingestionSlack,
 		conv:           vparquet5.NewTraceConverter(),
-		est:            newSizeEstimator(),
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -182,6 +180,9 @@ func openWALBlock(filename, path string, ingestionSlack, _ time.Duration) (commo
 		if entry.IsDir() || name == backend.MetaName || name == backend.DeletedMetaName || strings.HasSuffix(name, ".tmp") {
 			continue
 		}
+		if segNum, parseErr := strconv.Atoi(name); parseErr == nil && segNum > b.nextSeg {
+			b.nextSeg = segNum
+		}
 		segPath := filepath.Join(dir, name)
 		seg, nTraces, segSize, err := openWALSegment(segPath, b.meta)
 		if err != nil {
@@ -191,7 +192,6 @@ func openWALBlock(filename, path string, ingestionSlack, _ time.Duration) (commo
 		b.flushed = append(b.flushed, seg)
 		b.flushedSize += segSize
 		b.meta.TotalObjects += int64(nTraces)
-		b.nextSeg++
 	}
 
 	return b, warnings.Err(), nil
@@ -271,7 +271,7 @@ func (b *walBlock) Validate(context.Context) error {
 
 func (b *walBlock) Append(id common.ID, buff []byte, start, end uint32, adjustIngestionSlack bool) error {
 	if b.decoder == nil {
-		return nil
+		return fmt.Errorf("vCG1 wal block %s is read-only", b.meta.BlockID)
 	}
 	tr, err := b.decoder.PrepareForRead(buff)
 	if err != nil {
@@ -282,7 +282,7 @@ func (b *walBlock) Append(id common.ID, buff []byte, start, end uint32, adjustIn
 
 func (b *walBlock) AppendTrace(id common.ID, tr *tempopb.Trace, start, end uint32, adjustIngestionSlack bool) error {
 	if b.decoder == nil {
-		return nil
+		return fmt.Errorf("vCG1 wal block %s is read-only", b.meta.BlockID)
 	}
 	idCopy := append([]byte(nil), id...)
 	row, connected := b.conv.Convert(idCopy, tr, nil)
@@ -300,7 +300,7 @@ func (b *walBlock) AppendTrace(id common.ID, tr *tempopb.Trace, start, end uint3
 	defer b.mtx.Unlock()
 	b.pending = append(b.pending, row)
 	b.meta.ObjectAdded(start, end)
-	b.unflushedSize += int64(b.est.ProtoSize(row))
+	b.unflushedSize += int64(estimateProtoSize(row))
 	return nil
 }
 
@@ -313,16 +313,14 @@ func (b *walBlock) Flush() error {
 	}
 
 	rows := b.pending
-	b.pending = nil
-	b.unflushedSize = 0
 
 	// Sort by trace ID and combine duplicates within this flush batch so the segment is valid CG.
 	sort.SliceStable(rows, func(i, j int) bool {
 		return bytes.Compare(rows[i].TraceID, rows[j].TraceID) < 0
 	})
 
-	b.nextSeg++
-	segPath := b.segmentPath(b.nextSeg)
+	nextSeg := b.nextSeg + 1
+	segPath := b.segmentPath(nextSeg)
 	tmpPath := segPath + ".tmp"
 
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -376,6 +374,10 @@ func (b *walBlock) Flush() error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("error renaming vCG1 wal segment: %w", err)
 	}
+
+	b.pending = nil
+	b.unflushedSize = 0
+	b.nextSeg = nextSeg
 
 	segMeta := *b.meta
 	segMeta.Version = VersionString
@@ -452,7 +454,6 @@ func (b *walBlock) Iterator(ctx context.Context) (common.Iterator, error) {
 	mg := &merger{
 		c:     NewCompactor(common.CompactionOptions{}),
 		iters: iters,
-		est:   b.est,
 	}
 	return &walIterator{meta: b.meta, iters: iters, mg: mg}, nil
 }
@@ -516,18 +517,28 @@ func (b *walBlock) Search(ctx context.Context, req *tempopb.SearchRequest, opts 
 	defer span.End()
 
 	var combined *tempopb.SearchResponse
+	seen := make(map[string]struct{})
 	for _, seg := range b.readSegments() {
 		resp, err := seg.block.Search(ctx, req, opts)
 		if err != nil {
 			return nil, err
 		}
 		if combined == nil {
-			combined = resp
+			combined = &tempopb.SearchResponse{Metrics: resp.Metrics}
 		} else {
-			combined.Traces = append(combined.Traces, resp.Traces...)
 			combined.Metrics.InspectedTraces += resp.Metrics.InspectedTraces
 			combined.Metrics.InspectedBytes += resp.Metrics.InspectedBytes
 			combined.Metrics.InspectedSpans += resp.Metrics.InspectedSpans
+		}
+		for _, tr := range resp.Traces {
+			if _, dup := seen[tr.TraceID]; dup {
+				continue
+			}
+			seen[tr.TraceID] = struct{}{}
+			combined.Traces = append(combined.Traces, tr)
+			if req.Limit > 0 && len(combined.Traces) >= int(req.Limit) {
+				return combined, nil
+			}
 		}
 	}
 	if combined == nil {

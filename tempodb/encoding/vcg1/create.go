@@ -34,6 +34,7 @@ type appender struct {
 	blockID  uuid.UUID
 	tenantID string
 	tracker  backend.AppendTracker
+	closed   bool
 	onWrite  func(n int) // optional: called after every append
 }
 
@@ -46,7 +47,14 @@ func (a *appender) Write(p []byte) (int, error) {
 	return len(p), err
 }
 
-func (a *appender) Close() error { return a.w.CloseAppend(a.ctx, a.tracker) }
+func (a *appender) Close() error {
+	if a.closed || a.tracker == nil {
+		a.closed = true
+		return nil
+	}
+	a.closed = true
+	return a.w.CloseAppend(a.ctx, a.tracker)
+}
 
 var _ io.WriteCloser = (*appender)(nil)
 
@@ -133,6 +141,12 @@ func (b *blockWriter) complete(ctx context.Context) (*backend.BlockMeta, error) 
 	return m, nil
 }
 
+func (b *blockWriter) abort() {
+	if b != nil && b.out != nil {
+		_ = b.out.Close()
+	}
+}
+
 // CreateBlock writes the traces of i (in trace-ID order, as vparquet5.CreateBlock expects) as a
 // CG block: block.cg streamed through to's appends, bloom filters as vParquet5 writes them, and
 // the block meta.
@@ -141,6 +155,7 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 	if err != nil {
 		return nil, err
 	}
+	defer bw.abort()
 	conv := vparquet5.NewTraceConverter()
 	rows, _ := i.(RowIterator)
 	for {

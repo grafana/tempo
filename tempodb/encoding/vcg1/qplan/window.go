@@ -2,7 +2,6 @@ package qplan
 
 import (
 	"context"
-	"fmt"
 	"sort"
 
 	"github.com/parquet-go/parquet-go"
@@ -181,7 +180,8 @@ func (it *windowIter) next(ctx context.Context) (*window, error) {
 			{cgtrace.TrFirstLink, cgtrace.TLinks},
 		}
 		var needCols []int
-		for _, tc := range tcutsCols {
+		resolved := make([]bool, len(tcutsCols))
+		for i, tc := range tcutsCols {
 			col, err := it.q.Column(cgtrace.TTraces, tc.col)
 			if err != nil {
 				return nil, err
@@ -189,6 +189,7 @@ func (it *windowIter) next(ctx context.Context) (*window, error) {
 			// If nextT is also a page start in tcuts with an int zone, read directly from footer (0 I/O!).
 			if p := col.Group.PageOf(nextT); p >= 0 && col.Page(p).First == nextT && col.Zone(p).Kind == cg.ZoneInt {
 				hi[tc.table] = uint32(col.Zone(p).Min)
+				resolved[i] = true
 				continue
 			}
 			needCols = append(needCols, tc.col)
@@ -201,8 +202,8 @@ func (it *windowIter) next(ctx context.Context) (*window, error) {
 			}}); err != nil {
 				return nil, err
 			}
-			for _, tc := range tcutsCols {
-				if hi[tc.table] != 0 {
+			for i, tc := range tcutsCols {
+				if resolved[i] {
 					continue
 				}
 				col, err := it.q.Column(cgtrace.TTraces, tc.col)
@@ -257,7 +258,7 @@ func (it *windowIter) buildWindow(lo, hi [7]uint32) *window {
 }
 
 // waveRunner owns the shared per-query window iterator and decoded-run tracking across
-// Search (fetch.go), Metrics (fetchspans.go), and Tag Autocomplete (tags_autocomplete.go).
+// Search (iterators.go), Metrics (iterators.go), and Tag Autocomplete (tags_autocomplete.go).
 type waveRunner struct {
 	q    *cg.Request
 	wit  *windowIter
@@ -354,6 +355,7 @@ type cursor struct {
 	c          *cg.Column
 	v          *cg.Values
 	first, end uint32
+	err        error
 }
 
 func (w *window) cursor(t, c int) (*cursor, error) {
@@ -365,10 +367,14 @@ func (w *window) cursor(t, c int) (*cursor, error) {
 }
 
 func (k *cursor) at(r uint32) (*cg.Values, int) {
+	if k.err != nil {
+		return nil, 0
+	}
 	if k.v == nil || r < k.first || r >= k.end {
 		v, i, err := k.c.At(r)
 		if err != nil {
-			panic(fmt.Sprintf("vCG1: %v", err))
+			k.err = err
+			return nil, 0
 		}
 		k.v, k.first, k.end = v, v.First, v.First+uint32(v.N)
 		return v, i
@@ -378,13 +384,16 @@ func (k *cursor) at(r uint32) (*cg.Values, int) {
 
 func (k *cursor) int(r uint32) int64 {
 	v, i := k.at(r)
+	if v == nil {
+		return 0
+	}
 	return v.Ints[i]
 }
 
 // bytes returns the value of a byte-array row (nil, false for null).
 func (k *cursor) bytes(r uint32) ([]byte, bool) {
 	v, i := k.at(r)
-	if v.IsNull(i) {
+	if v == nil || v.IsNull(i) {
 		return nil, false
 	}
 	return v.Bytes(i, k.c.Dict()), true
@@ -398,6 +407,9 @@ func (k *cursor) str(r uint32) string {
 // value returns row r as a parquet value of the column's physical type.
 func (k *cursor) value(r uint32) parquet.Value {
 	v, i := k.at(r)
+	if v == nil {
+		return parquet.Value{}
+	}
 	return valueOf(v, i, k.c.Dict())
 }
 

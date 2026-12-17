@@ -15,8 +15,8 @@ import (
 
 // Search answers a tag search (a request without a TraceQL query) as vparquet5 does, by running
 // the equivalent TraceQL query through Fetch:
-//   - service.name, name, root.name, root.service.name and string dedicated columns match by
-//     substring; status.code by status; int dedicated columns by value when the tag is an int;
+//   - service.name, name, root.name, and root.service.name match by substring; status.code by
+//     status;
 //   - every other tag matches a string attribute of a span or its resource exactly;
 //   - min/max duration bound the trace duration, start/end the trace time range.
 //

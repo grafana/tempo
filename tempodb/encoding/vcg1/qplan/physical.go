@@ -14,7 +14,7 @@ import (
 // PhysicalNode is a footer-bound, executable plan node.
 type PhysicalNode interface {
 	collectIO(pages *[]cg.PageSel, runs *[]cg.RunRef)
-	eval(req *cg.Request) ([]uint32, error)
+	eval(ctx context.Context, req *cg.Request) ([]uint32, error)
 	describe() string
 	children() []PhysicalNode
 	withChildren(kids []PhysicalNode) PhysicalNode
@@ -44,19 +44,19 @@ func explainPhysIndent(b *strings.Builder, node PhysicalNode, depth int) {
 // PhysicalEmpty yields 0 rows with 0 I/O.
 type PhysicalEmpty struct{}
 
-func (PhysicalEmpty) collectIO(*[]cg.PageSel, *[]cg.RunRef)      {}
-func (PhysicalEmpty) eval(*cg.Request) ([]uint32, error)         { return nil, nil }
-func (PhysicalEmpty) describe() string                           { return "PhysicalEmpty" }
-func (PhysicalEmpty) children() []PhysicalNode                   { return nil }
-func (e PhysicalEmpty) withChildren([]PhysicalNode) PhysicalNode { return e }
+func (PhysicalEmpty) collectIO(*[]cg.PageSel, *[]cg.RunRef)               {}
+func (PhysicalEmpty) eval(context.Context, *cg.Request) ([]uint32, error) { return nil, nil }
+func (PhysicalEmpty) describe() string                                    { return "PhysicalEmpty" }
+func (PhysicalEmpty) children() []PhysicalNode                            { return nil }
+func (e PhysicalEmpty) withChildren([]PhysicalNode) PhysicalNode          { return e }
 
 // PhysicalRowList yields a caller-supplied sorted row list with 0 Wave 1 I/O.
 type PhysicalRowList struct {
 	Rows []uint32
 }
 
-func (PhysicalRowList) collectIO(*[]cg.PageSel, *[]cg.RunRef) {}
-func (n PhysicalRowList) eval(*cg.Request) ([]uint32, error)  { return n.Rows, nil }
+func (PhysicalRowList) collectIO(*[]cg.PageSel, *[]cg.RunRef)                 {}
+func (n PhysicalRowList) eval(context.Context, *cg.Request) ([]uint32, error) { return n.Rows, nil }
 func (n PhysicalRowList) describe() string {
 	return fmt.Sprintf("PhysicalRowList(rows=%d)", len(n.Rows))
 }
@@ -74,7 +74,7 @@ func (n PhysicalScanAll) describe() string {
 }
 func (PhysicalScanAll) children() []PhysicalNode                   { return nil }
 func (n PhysicalScanAll) withChildren([]PhysicalNode) PhysicalNode { return n }
-func (n PhysicalScanAll) eval(*cg.Request) ([]uint32, error) {
+func (n PhysicalScanAll) eval(context.Context, *cg.Request) ([]uint32, error) {
 	if n.Interval.Lo >= n.Interval.Hi {
 		return nil, nil
 	}
@@ -114,7 +114,7 @@ func (n PhysicalColumnScan) collectIO(pages *[]cg.PageSel, _ *[]cg.RunRef) {
 	}
 }
 
-func (n PhysicalColumnScan) eval(req *cg.Request) ([]uint32, error) {
+func (n PhysicalColumnScan) eval(_ context.Context, req *cg.Request) ([]uint32, error) {
 	col, err := req.Column(n.Table, n.Col)
 	if err != nil {
 		return nil, err
@@ -177,7 +177,7 @@ func (n PhysicalKeyMajorScan) collectIO(_ *[]cg.PageSel, runs *[]cg.RunRef) {
 	*runs = append(*runs, n.Runs...)
 }
 
-func (n PhysicalKeyMajorScan) eval(req *cg.Request) ([]uint32, error) {
+func (n PhysicalKeyMajorScan) eval(_ context.Context, req *cg.Request) ([]uint32, error) {
 	var out []uint32
 	for _, ref := range n.Runs {
 		rd := req.Run(ref)
@@ -266,8 +266,8 @@ func (n PhysicalFetch) collectIO(pages *[]cg.PageSel, runs *[]cg.RunRef) {
 	*runs = append(*runs, n.Runs...)
 }
 
-func (n PhysicalFetch) eval(req *cg.Request) ([]uint32, error) {
-	return n.Child.eval(req)
+func (n PhysicalFetch) eval(ctx context.Context, req *cg.Request) ([]uint32, error) {
+	return n.Child.eval(ctx, req)
 }
 
 func (n PhysicalScopeLift) collectIO(pages *[]cg.PageSel, runs *[]cg.RunRef) {
@@ -275,8 +275,8 @@ func (n PhysicalScopeLift) collectIO(pages *[]cg.PageSel, runs *[]cg.RunRef) {
 	*pages = append(*pages, n.OffsetSels...)
 }
 
-func (n PhysicalScopeLift) eval(req *cg.Request) ([]uint32, error) {
-	srcRows, err := n.Child.eval(req)
+func (n PhysicalScopeLift) eval(ctx context.Context, req *cg.Request) ([]uint32, error) {
+	srcRows, err := n.Child.eval(ctx, req)
 	if err != nil || len(srcRows) == 0 {
 		return nil, err
 	}
@@ -463,7 +463,7 @@ func (n PhysicalTraceTimeScan) collectIO(pages *[]cg.PageSel, _ *[]cg.RunRef) {
 	}
 }
 
-func (n PhysicalTraceTimeScan) eval(req *cg.Request) ([]uint32, error) {
+func (n PhysicalTraceTimeScan) eval(_ context.Context, req *cg.Request) ([]uint32, error) {
 	startCol, err := req.Column(cgtrace.TTraces, cgtrace.TrStart)
 	if err != nil {
 		return nil, err
@@ -524,7 +524,7 @@ func (n PhysicalDerivedParentScan) collectIO(pages *[]cg.PageSel, _ *[]cg.RunRef
 	}
 }
 
-func (n PhysicalDerivedParentScan) eval(req *cg.Request) ([]uint32, error) {
+func (n PhysicalDerivedParentScan) eval(ctx context.Context, req *cg.Request) ([]uint32, error) {
 	if n.Interval.Lo >= n.Interval.Hi {
 		return nil, nil
 	}
@@ -532,7 +532,7 @@ func (n PhysicalDerivedParentScan) eval(req *cg.Request) ([]uint32, error) {
 	for i := range rows {
 		rows[i] = n.Interval.Lo + uint32(i)
 	}
-	vec, err := materializeDerivedParentID(context.Background(), req, rows)
+	vec, err := materializeDerivedParentID(ctx, req, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -578,8 +578,8 @@ func (n PhysicalProject) collectIO(pages *[]cg.PageSel, runs *[]cg.RunRef) {
 	n.Child.collectIO(pages, runs)
 }
 
-func (n PhysicalProject) eval(req *cg.Request) ([]uint32, error) {
-	return n.Child.eval(req)
+func (n PhysicalProject) eval(ctx context.Context, req *cg.Request) ([]uint32, error) {
+	return n.Child.eval(ctx, req)
 }
 
 // rowsToIntervals collapses sorted row IDs into contiguous half-open [Lo, Hi) intervals.
@@ -634,11 +634,11 @@ func (n PhysicalCombine) collectIO(pages *[]cg.PageSel, runs *[]cg.RunRef) {
 	}
 }
 
-func (n PhysicalCombine) eval(req *cg.Request) ([]uint32, error) {
+func (n PhysicalCombine) eval(ctx context.Context, req *cg.Request) ([]uint32, error) {
 	if len(n.Kids) == 0 {
 		return nil, nil
 	}
-	acc, err := n.Kids[0].eval(req)
+	acc, err := n.Kids[0].eval(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -646,7 +646,7 @@ func (n PhysicalCombine) eval(req *cg.Request) ([]uint32, error) {
 		if (n.Op == OpAnd || n.Op == OpDifference) && len(acc) == 0 {
 			return nil, nil
 		}
-		next, err := ch.eval(req)
+		next, err := ch.eval(ctx, req)
 		if err != nil {
 			return nil, err
 		}
@@ -884,7 +884,7 @@ func Execute(ctx context.Context, req *cg.Request, plan PhysicalNode) ([]uint32,
 			return nil, err
 		}
 	}
-	rows, err := plan.eval(req)
+	rows, err := plan.eval(ctx, req)
 	if err != nil || len(rows) == 0 {
 		return rows, err
 	}
@@ -1560,9 +1560,15 @@ func deriveParentIDs(ctx context.Context, req *cg.Request, spanRows []uint32) (m
 	for tr, iv := range trRange {
 		m := make(map[int64][]byte, iv.Hi-iv.Lo)
 		for r := iv.Lo; r < iv.Hi; r++ {
-			l, _, _ := leftCol.Int(r)
+			l, _, err := leftCol.Int(r)
+			if err != nil {
+				return nil, err
+			}
 			if _, exists := m[l]; !exists {
-				b, _, _ := idCol.Bytes(r)
+				b, _, err := idCol.Bytes(r)
+				if err != nil {
+					return nil, err
+				}
 				m[l] = append([]byte(nil), b...)
 			}
 		}
@@ -1570,7 +1576,10 @@ func deriveParentIDs(ctx context.Context, req *cg.Request, spanRows []uint32) (m
 	}
 	out := make(map[uint32][]byte, len(spanRows))
 	for i, s := range spanRows {
-		pid, _, _ := pidCol.Int(s)
+		pid, _, err := pidCol.Int(s)
+		if err != nil {
+			return nil, err
+		}
 		if pid <= 0 {
 			out[s] = []byte{}
 			continue
@@ -1642,9 +1651,18 @@ func materializeServiceStats(ctx context.Context, req *cg.Request, traceRows []u
 	for _, rg := range ranges {
 		m := make(map[string]traceql.ServiceStats, rg.hi-rg.lo)
 		for r := rg.lo; r < rg.hi; r++ {
-			nm, _, _ := nameCol.Bytes(r)
-			cnt, _, _ := cntCol.Int(r)
-			ec, _, _ := errCol.Int(r)
+			nm, _, err := nameCol.Bytes(r)
+			if err != nil {
+				return nil, err
+			}
+			cnt, _, err := cntCol.Int(r)
+			if err != nil {
+				return nil, err
+			}
+			ec, _, err := errCol.Int(r)
+			if err != nil {
+				return nil, err
+			}
 			m[string(nm)] = traceql.ServiceStats{SpanCount: uint32(cnt), ErrorCount: uint32(ec)}
 		}
 		out[rg.tr] = m

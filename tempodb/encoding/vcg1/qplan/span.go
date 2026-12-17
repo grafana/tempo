@@ -792,13 +792,6 @@ func (s *span) attributesMatched() int {
 	return count
 }
 
-// todo: this sync pool currently massively reduces allocations by pooling spans for certain queries.
-// it currently catches spans discarded:
-// - in the span collector
-// - in the batch collector
-// - while converting to spanmeta
-// to be fully effective it needs to catch spans thrown away in the query engine. perhaps filter spans
-// can return a slice of dropped and kept spansets?
 var spanPool = sync.Pool{
 	New: func() interface{} {
 		return &span{}
@@ -851,7 +844,7 @@ func putSpanset(ss *traceql.Spanset) {
 	ss.Scalar = traceql.NewStaticNil()
 	ss.StartTimeUnixNanos = 0
 	ss.TraceID = nil
-	clear(ss.ServiceStats)
+	ss.ServiceStats = nil
 	ss.Spans = ss.Spans[:0]
 
 	spansetPool.Put(ss)

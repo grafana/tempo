@@ -5,27 +5,20 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
-// sizeEstimator estimates the proto size of a *vparquet5.Trace under a block's dedicated-column
-// config (matching vParquet5's MaxBytesPerTrace and TraceWritten accounting).
-type sizeEstimator struct{}
-
-func newSizeEstimator() *sizeEstimator { return &sizeEstimator{} }
-
+// estimateProtoSize estimates the proto size of a *vparquet5.Trace (matching vParquet5's
+// MaxBytesPerTrace and TraceWritten accounting).
 const (
-	nullCost      = 2
-	attrLeaves    = 7
-	linkLeaves    = 11
-	statsLeaves   = 3
-	scopeLeaves   = 11
-	resBaseLeaves = 9
+	nullCost         = 2
+	attrLeaves       = 7
+	linkLeaves       = 11
+	statsLeaves      = 3
+	scopeLeaves      = 11
+	resBaseLeaves    = 9
+	eventLeaves      = 3 + attrLeaves
+	spanLeaves       = 20 + attrLeaves + eventLeaves + linkLeaves
+	scopeSpansLeaves = scopeLeaves + spanLeaves + 1
+	rsLeaves         = resBaseLeaves + scopeSpansLeaves
 )
-
-func (e *sizeEstimator) eventLeaves() int { return 3 + attrLeaves }
-func (e *sizeEstimator) spanLeaves() int {
-	return 20 + attrLeaves + e.eventLeaves() + linkLeaves
-}
-func (e *sizeEstimator) scopeSpansLeaves() int { return scopeLeaves + e.spanLeaves() + 1 }
-func (e *sizeEstimator) rsLeaves() int         { return resBaseLeaves + e.scopeSpansLeaves() }
 
 func bytesCost(n int) int { return 1 + n }
 
@@ -74,7 +67,7 @@ func attrsCost(as []vparquet5.Attribute) int {
 	return n
 }
 
-func (e *sizeEstimator) ProtoSize(tr *vparquet5.Trace) int {
+func estimateProtoSize(tr *vparquet5.Trace) int {
 	n := bytesCost(len(tr.TraceID)) + bytesCost(len(tr.TraceIDText)) + 3*2 +
 		bytesCost(len(tr.RootServiceName)) + bytesCost(len(tr.RootSpanName))
 	if len(tr.ServiceStats) == 0 {
@@ -84,36 +77,36 @@ func (e *sizeEstimator) ProtoSize(tr *vparquet5.Trace) int {
 		n += bytesCost(len(tr.ServiceStats[i].ServiceName)) + 2 + 2
 	}
 	if len(tr.ResourceSpans) == 0 {
-		return n + e.rsLeaves()*nullCost
+		return n + rsLeaves*nullCost
 	}
 	for i := range tr.ResourceSpans {
 		rs := &tr.ResourceSpans[i]
 		n += bytesCost(len(rs.Resource.ServiceName)) + attrsCost(rs.Resource.Attrs) + 2
 		if len(rs.ScopeSpans) == 0 {
-			n += e.scopeSpansLeaves() * nullCost
+			n += scopeSpansLeaves * nullCost
 			continue
 		}
 		for j := range rs.ScopeSpans {
 			ss := &rs.ScopeSpans[j]
 			n += bytesCost(len(ss.Scope.Name)) + bytesCost(len(ss.Scope.Version)) + attrsCost(ss.Scope.Attrs) + 2 + 2
 			if len(ss.Spans) == 0 {
-				n += e.spanLeaves() * nullCost
+				n += spanLeaves * nullCost
 				continue
 			}
 			for k := range ss.Spans {
-				n += e.spanCost(&ss.Spans[k])
+				n += spanCost(&ss.Spans[k])
 			}
 		}
 	}
 	return n
 }
 
-func (e *sizeEstimator) spanCost(s *vparquet5.Span) int {
+func spanCost(s *vparquet5.Span) int {
 	n := bytesCost(len(s.SpanID)) + bytesCost(len(s.ParentSpanID)) + bytesCost(len(s.Name)) +
 		bytesCost(len(s.TraceState)) + bytesCost(len(s.StatusMessage)) + 8*2 + 3*2 + 4*2
 	n += attrsCost(s.Attrs)
 	if len(s.Events) == 0 {
-		n += e.eventLeaves() * nullCost
+		n += eventLeaves * nullCost
 	}
 	for i := range s.Events {
 		ev := &s.Events[i]

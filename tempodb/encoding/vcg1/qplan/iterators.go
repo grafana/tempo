@@ -53,6 +53,11 @@ func Fetch(ctx context.Context, request *cg.Request, req traceql.FetchSpansReque
 // FetchSpans runs the 4-step qplan pipeline (build -> optimize -> ExecuteBatch per window ->
 // serialize to traceql.Span) for span-oriented TraceQL metrics queries.
 func FetchSpans(ctx context.Context, request *cg.Request, req traceql.FetchSpansRequest) (traceql.FetchSpansOnlyResponse, error) {
+	if err := checkConditions(req.Conditions); err != nil {
+		return traceql.FetchSpansOnlyResponse{}, fmt.Errorf("conditions invalid: %w", err)
+	}
+	coalesceConditions(&req)
+
 	firstPass, err := buildTraceQLSpec(req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, false, true)
 	if err != nil {
 		return traceql.FetchSpansOnlyResponse{}, err
@@ -115,7 +120,10 @@ type traceIter struct {
 
 var _ traceql.SpansetIterator = (*traceIter)(nil)
 
-func (iter *traceIter) Next(context.Context) (*traceql.Spanset, error) {
+func (iter *traceIter) Next(ctx context.Context) (*traceql.Spanset, error) {
+	if ctx == nil {
+		ctx = iter.ctx
+	}
 	for iter.outputIdx >= len(iter.output) {
 		iter.output, iter.outputIdx = iter.output[:0], 0
 		if iter.pendingIdx < len(iter.pending) {
@@ -128,7 +136,10 @@ func (iter *traceIter) Next(context.Context) (*traceql.Spanset, error) {
 				for _, spanset := range resultGroup {
 					spansets = append(spansets, spanset)
 					for _, rawSpan := range spanset.Spans {
-						sp := rawSpan.(*span)
+						sp, ok := rawSpan.(*span)
+						if !ok {
+							continue
+						}
 						sp.cbSpanset = spanset
 						survivingSpans = append(survivingSpans, sp)
 					}
@@ -140,7 +151,7 @@ func (iter *traceIter) Next(context.Context) (*traceql.Spanset, error) {
 			for table := 0; table < 7; table++ {
 				winRanges[table] = cg.Interval{Lo: iter.win.lo[table], Hi: iter.win.hi[table]}
 			}
-			if err := attachPass2(iter.ctx, iter.request, survivingSpans, iter.secondPass, winRanges); err != nil {
+			if err := attachPass2(ctx, iter.request, iter.runner, survivingSpans, iter.secondPass, winRanges); err != nil {
 				return nil, err
 			}
 			iter.output = append(iter.output, spansets...)
@@ -154,7 +165,7 @@ func (iter *traceIter) Next(context.Context) (*traceql.Spanset, error) {
 		if iter.done {
 			return nil, nil
 		}
-		win, err := iter.runner.nextWindow(iter.ctx)
+		win, err := iter.runner.nextWindow(ctx)
 		if err != nil || win == nil {
 			return nil, err
 		}
@@ -171,7 +182,7 @@ func (iter *traceIter) Next(context.Context) (*traceql.Spanset, error) {
 			continue
 		}
 		trackPhysicalRuns(iter.runner, phys)
-		batch, err := ExecuteBatch(iter.ctx, iter.request, phys)
+		batch, err := ExecuteBatch(ctx, iter.request, phys)
 		if err != nil || batch.Len() == 0 {
 			if err != nil {
 				return nil, err
@@ -234,7 +245,10 @@ type spanIter struct {
 
 var _ traceql.SpanIterator = (*spanIter)(nil)
 
-func (iter *spanIter) Next(context.Context) (traceql.Span, error) {
+func (iter *spanIter) Next(ctx context.Context) (traceql.Span, error) {
+	if ctx == nil {
+		ctx = iter.ctx
+	}
 	if len(iter.callbackBuf.Spans) == 0 {
 		iter.callbackBuf.Spans = make([]traceql.Span, 1)
 	}
@@ -284,7 +298,7 @@ func (iter *spanIter) Next(context.Context) (traceql.Span, error) {
 		if iter.done {
 			return nil, nil
 		}
-		win, err := iter.runner.nextWindow(iter.ctx)
+		win, err := iter.runner.nextWindow(ctx)
 		if err != nil || win == nil {
 			return nil, err
 		}
@@ -301,7 +315,7 @@ func (iter *spanIter) Next(context.Context) (traceql.Span, error) {
 			continue
 		}
 		trackPhysicalRuns(iter.runner, phys)
-		batch, err := ExecuteBatch(iter.ctx, iter.request, phys)
+		batch, err := ExecuteBatch(ctx, iter.request, phys)
 		if err != nil || batch.Len() == 0 {
 			if err != nil {
 				return nil, err
@@ -349,7 +363,7 @@ func (iter *spanIter) Next(context.Context) (traceql.Span, error) {
 			return nil, err
 		}
 		trackPhysicalRuns(iter.runner, secondPhys)
-		secondBatch, err := ExecuteBatch(iter.ctx, iter.request, secondPhys)
+		secondBatch, err := ExecuteBatch(ctx, iter.request, secondPhys)
 		if err != nil {
 			return nil, err
 		}
@@ -373,7 +387,7 @@ func trackPhysicalRuns(runner *waveRunner, phys PhysicalNode) {
 
 // attachPass2 executes a Pass 2 ProjectNode over ONLY the surviving span rows and enriches
 // those spans (and their trace headers) via serializeSpans.
-func attachPass2(ctx context.Context, request *cg.Request, surviving []*span, secondPass *traceQLSpec, rowRanges [7]cg.Interval) error {
+func attachPass2(ctx context.Context, request *cg.Request, runner *waveRunner, surviving []*span, secondPass *traceQLSpec, rowRanges [7]cg.Interval) error {
 	if len(surviving) == 0 || secondPass == nil {
 		return nil
 	}
@@ -396,6 +410,9 @@ func attachPass2(ctx context.Context, request *cg.Request, surviving []*span, se
 	phys, err := Bind(Optimize(proj), request, rowRanges)
 	if err != nil {
 		return err
+	}
+	if runner != nil {
+		trackPhysicalRuns(runner, phys)
 	}
 	batch, err := ExecuteBatch(ctx, request, phys)
 	if err != nil || batch.Len() == 0 {

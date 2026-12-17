@@ -1,6 +1,7 @@
 package qplan
 
 import (
+	"fmt"
 	"sort"
 
 	"github.com/grafana/tempo/v3/tempodb/encoding/vcg1/cgtrace"
@@ -23,7 +24,7 @@ var DefaultLogicalRules = []LogicalRule{
 }
 
 // MergeAdjacentProjects collapses Project(P2, Project(P1, X)) into a single Project(P1 ∪ P2, X)
-// when both projects target the same entity table and no EngineFilterNode sits between them
+// when both projects target the same entity table and no callback sits between them
 // (e.g., `{} | rate() by (resource.plan)` where Pass 1 and Pass 2 load in one coalesced fetch).
 func MergeAdjacentProjects(node LogicalNode) LogicalNode {
 	outer, ok := node.(ProjectNode)
@@ -45,15 +46,19 @@ func MergeAdjacentProjects(node LogicalNode) LogicalNode {
 	if outerTable != innerTable {
 		return node
 	}
+	type itemKey struct {
+		desc   string
+		outTag string
+	}
 	merged := make([]ProjectItem, 0, len(inner.Items)+len(outer.Items))
-	seen := make(map[string]struct{}, len(inner.Items)+len(outer.Items))
+	seen := make(map[itemKey]struct{}, len(inner.Items)+len(outer.Items))
 	for _, item := range inner.Items {
-		key := item.describe()
+		key := itemKey{desc: item.describe(), outTag: fmt.Sprintf("%#v", item.OutTag)}
 		seen[key] = struct{}{}
 		merged = append(merged, item)
 	}
 	for _, item := range outer.Items {
-		key := item.describe()
+		key := itemKey{desc: item.describe(), outTag: fmt.Sprintf("%#v", item.OutTag)}
 		if _, dup := seen[key]; dup {
 			continue
 		}
@@ -333,6 +338,23 @@ func SimplifyEmpty(node LogicalNode) LogicalNode {
 	return node
 }
 
+// dedupSignature returns a canonical structural key for DeduplicateScans that includes fields
+// omitted from human-readable Explain output (such as KeyMajorFilterNode.VTypes).
+func dedupSignature(node LogicalNode) string {
+	sig := node.String()
+	if km, ok := node.(KeyMajorFilterNode); ok && len(km.VTypes) > 0 {
+		sig += fmt.Sprintf("[vtypes=%v]", km.VTypes)
+	}
+	kids := node.Children()
+	if len(kids) == 0 {
+		return sig
+	}
+	for _, ch := range kids {
+		sig += "(" + dedupSignature(ch) + ")"
+	}
+	return sig
+}
+
 // DeduplicateScans drops identical sibling leaves under a CombineNode.
 func DeduplicateScans(node LogicalNode) LogicalNode {
 	comb, ok := node.(CombineNode)
@@ -342,7 +364,7 @@ func DeduplicateScans(node LogicalNode) LogicalNode {
 	seen := make(map[string]struct{}, len(comb.Kids))
 	out := make([]LogicalNode, 0, len(comb.Kids))
 	for _, ch := range comb.Kids {
-		sig := Explain(ch)
+		sig := dedupSignature(ch)
 		if _, dup := seen[sig]; dup {
 			continue
 		}

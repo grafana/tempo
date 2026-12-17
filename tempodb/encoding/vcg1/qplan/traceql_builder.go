@@ -39,7 +39,7 @@ const (
 	roleRowMajor                    // all row-major attrs of scope -> scope slice
 )
 
-// outField is the opaque OutTag attached to each ProjectItem by tql_builder.go and consumed
+// outField is the opaque OutTag attached to each ProjectItem by traceql_builder.go and consumed
 // exclusively by serialize.go (qplan execution never inspects it).
 type outField struct {
 	role      outRole
@@ -251,8 +251,10 @@ func lowerTraceQLCondition(
 			if !isFilter {
 				return nil, false, nil
 			}
+			// Rounded start columns store bucket indices, whereas c.Operands are exact nanoseconds.
+			// Always filter against the exact SpStart column.
 			p, err := wrapIntPred(c.Op, c.Operands)
-			return ColumnFilterNode{Table: cgtrace.TSpans, Col: cid, Pred: p, KeepNull: c.Op == traceql.OpNotExists}, true, err
+			return ColumnFilterNode{Table: cgtrace.TSpans, Col: cgtrace.SpStart, Pred: p, KeepNull: c.Op == traceql.OpNotExists}, true, err
 
 		case traceql.IntrinsicName:
 			addCol(cgtrace.TSpans, cgtrace.SpName, outField{role: roleAttr, attr: traceql.IntrinsicNameAttribute, scope: traceql.AttributeScopeSpan})
@@ -488,13 +490,30 @@ func lowerTraceQLCondition(
 		}
 		if isNilComparison(c) {
 			spanNE := KeyMajorFilterNode{Table: cgtrace.TSpans, Key: c.Attribute.Name, NotExists: true}
-			resNE := KeyMajorFilterNode{Table: cgtrace.TResources, Key: c.Attribute.Name, NotExists: true}
+			var resNE LogicalNode
+			if c.Attribute.Name == vparquet5.LabelServiceName {
+				// ResServiceName is stored as "" (empty string) when resource.service.name is absent.
+				eqEmpty, err := wrapStrPred(traceql.OpEqual, traceql.Operands{traceql.NewStaticString("")})
+				if err != nil {
+					return nil, false, err
+				}
+				resNE = CombineNode{Op: OpOr, Kids: []LogicalNode{
+					ColumnFilterNode{Table: cgtrace.TResources, Col: cgtrace.ResServiceName, KeepNull: true},
+					ColumnFilterNode{Table: cgtrace.TResources, Col: cgtrace.ResServiceName, Pred: eqEmpty},
+				}}
+			} else {
+				resNE = KeyMajorFilterNode{Table: cgtrace.TResources, Key: c.Attribute.Name, NotExists: true}
+			}
 			return CombineNode{Op: OpAnd, Kids: []LogicalNode{spanNE, resNE}}, true, nil
 		}
 		if isNotNilComparison(c) {
 			branches := []LogicalNode{KeyMajorFilterNode{Table: cgtrace.TSpans, Key: c.Attribute.Name}}
 			if c.Attribute.Name == vparquet5.LabelServiceName {
-				branches = append(branches, ColumnFilterNode{Table: cgtrace.TResources, Col: cgtrace.ResServiceName})
+				neqEmpty, err := wrapStrPred(traceql.OpNotEqual, traceql.Operands{traceql.NewStaticString("")})
+				if err != nil {
+					return nil, false, err
+				}
+				branches = append(branches, ColumnFilterNode{Table: cgtrace.TResources, Col: cgtrace.ResServiceName, Pred: neqEmpty})
 			} else {
 				branches = append(branches, KeyMajorFilterNode{Table: cgtrace.TResources, Key: c.Attribute.Name})
 			}

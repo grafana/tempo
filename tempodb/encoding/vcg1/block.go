@@ -33,7 +33,12 @@ var (
 )
 
 func decoder() (*zstd.Decoder, error) {
-	zstdOnce.Do(func() { zstdDec, zstdErr = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0)) })
+	zstdOnce.Do(func() {
+		zstdDec, zstdErr = zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(0),
+			zstd.WithDecoderMaxMemory(cgfile.DefaultMaxDecodedBytes),
+		)
+	})
 	return zstdDec, zstdErr
 }
 
@@ -70,6 +75,9 @@ func (block *backendBlock) request(ctx context.Context, opts common.SearchOption
 		return nil, err
 	}
 	footerLen := int(block.meta.FooterSize)
+	if uint64(footerLen)+cgfile.TrailerLen > block.meta.Size_ || uint64(footerLen) > cgfile.DefaultMaxDecodedBytes {
+		return nil, fmt.Errorf("vCG1 block %s: invalid footer size %d (block size %d)", block.meta.BlockID, block.meta.FooterSize, block.meta.Size_)
+	}
 	buf := make([]byte, footerLen+cgfile.TrailerLen)
 	cacheInfo := &backend.CacheInfo{Meta: block.meta, Role: cache.RoleParquetFooter}
 	if err := block.reader.ReadRange(ctx, cgtrace.ObjectName, uuid.UUID(block.meta.BlockID), block.meta.TenantID, block.meta.Size_-uint64(len(buf)), buf, cacheInfo); err != nil {

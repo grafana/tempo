@@ -65,7 +65,6 @@ func checkConditions(conditions []traceql.Condition) error {
 	return nil
 }
 
-// spansetIterator turns the parquet iterator into the final
 func createExistencePredicate(op traceql.Operator) (pred parquetquery.Predicate, handled bool) {
 	switch op {
 	case traceql.OpNone:
@@ -82,6 +81,9 @@ func createExistencePredicate(op traceql.Operator) (pred parquetquery.Predicate,
 func createPredicate(op traceql.Operator, operands traceql.Operands) (parquetquery.Predicate, error) {
 	if pred, handled := createExistencePredicate(op); handled {
 		return pred, nil
+	}
+	if len(operands) == 0 {
+		return nil, fmt.Errorf("operands cannot be empty")
 	}
 
 	switch operands[0].Type {
@@ -101,6 +103,9 @@ func createPredicate(op traceql.Operator, operands traceql.Operands) (parquetque
 func createStringPredicate(op traceql.Operator, operands traceql.Operands) (parquetquery.Predicate, error) {
 	if pred, handled := createExistencePredicate(op); handled {
 		return pred, nil
+	}
+	if len(operands) == 0 {
+		return nil, fmt.Errorf("operands cannot be empty")
 	}
 
 	switch operands[0].Type {
@@ -149,6 +154,9 @@ func createStringPredicate(op traceql.Operator, operands traceql.Operands) (parq
 func createBytesPredicate(op traceql.Operator, operands traceql.Operands, isSpan bool) (parquetquery.Predicate, error) {
 	if pred, handled := createExistencePredicate(op); handled {
 		return pred, nil
+	}
+	if len(operands) == 0 {
+		return nil, fmt.Errorf("operands cannot be empty")
 	}
 
 	switch operands[0].Type {
@@ -389,6 +397,9 @@ func createFloatPredicate(op traceql.Operator, operands traceql.Operands) (parqu
 	if pred, handled := createExistencePredicate(op); handled {
 		return pred, nil
 	}
+	if len(operands) == 0 {
+		return nil, fmt.Errorf("operands cannot be empty")
+	}
 
 	switch operands[0].Type {
 	case traceql.TypeFloat:
@@ -429,6 +440,9 @@ func createFloatPredicate(op traceql.Operator, operands traceql.Operands) (parqu
 func createBoolPredicate(op traceql.Operator, operands traceql.Operands) (parquetquery.Predicate, error) {
 	if pred, handled := createExistencePredicate(op); handled {
 		return pred, nil
+	}
+	if len(operands) == 0 {
+		return nil, fmt.Errorf("operands cannot be empty")
 	}
 
 	switch operands[0].Type {

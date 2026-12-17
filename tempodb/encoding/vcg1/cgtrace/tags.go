@@ -28,7 +28,10 @@ func VisitColumn(ctx context.Context, q *cg.Request, t, c int, lo, hi uint32, us
 
 	// Fast path for byte columns with chunk dictionaries: load 1 probe page per dictionary-only
 	// chunk wholly inside [lo, hi) so cgfile merges the chunk's dictionary, then emit entries.
-	if useDict && col.Spec.Phys == cg.PhysBytes && len(g.Chunks) > 0 {
+	// Only use this fast path when no chunk dictionary has been merged into col.Dict() yet;
+	// otherwise chunks already loaded earlier on this request would already sit in Values[:prevLen]
+	// and be omitted when slicing Values[prevLen:curLen].
+	if useDict && col.Spec.Phys == cg.PhysBytes && len(g.Chunks) > 0 && col.Dict().Len() == 0 {
 		dictChunks := make([]bool, len(g.Chunks))
 		var probePages []int
 		pageOffset := 0

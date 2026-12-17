@@ -68,8 +68,8 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		}
 	}()
 	for _, m := range inputs {
-		// The block selector only groups blocks of one version and one dedicated-column
-		// config; a job mixing them is refused rather than misread.
+		// The block selector only groups blocks of one version; a job mixing versions is
+		// refused rather than misread.
 		if m.Version != VersionString {
 			return nil, fmt.Errorf("vCG1 compactor: block %s is %s, not %s", m.BlockID, m.Version, VersionString)
 		}
@@ -100,13 +100,13 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		replicationFactor   = inputs[0].ReplicationFactor
 		nextCompactionLevel = compactionLevel + 1
 		lvl                 = int(compactionLevel)
-		est                 = newSizeEstimator()
 		outputBlocks        = max(int64(c.opts.OutputBlocks), 1)
-		recordsPerBlock     = totalRecords / outputBlocks
-		mg                  = &merger{c: c, iters: iters, est: est, lvl: lvl, rf: int(replicationFactor)}
+		recordsPerBlock     = max(totalRecords/outputBlocks, 1)
+		mg                  = &merger{c: c, iters: iters, lvl: lvl, rf: int(replicationFactor)}
 		cur                 *blockWriter
 		pendingObjects      int // traces added since the last ObjectsWritten
 	)
+	defer func() { cur.abort() }()
 
 	// ObjectsWritten and BytesWritten are reported with every append of block.cg to the
 	// backend (vparquet5 reports them per flushed row group).
@@ -180,7 +180,7 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 		}
 
 		if c.opts.TraceWritten != nil {
-			c.opts.TraceWritten(lvl, est.ProtoSize(row))
+			c.opts.TraceWritten(lvl, estimateProtoSize(row))
 		}
 		if err := cur.add(row); err != nil {
 			return nil, err
@@ -206,7 +206,6 @@ func (c *Compactor) Compact(ctx context.Context, l log.Logger, r backend.Reader,
 type merger struct {
 	c     *Compactor
 	iters []*cgtrace.TraceIterator
-	est   *sizeEstimator
 	lvl   int
 	rf    int
 
@@ -285,7 +284,7 @@ func (m *merger) combine(rows []*vparquet5.Trace) *vparquet5.Trace {
 	if opts.MaxBytesPerTrace > 0 {
 		sum := 0
 		for _, row := range rows {
-			sum += m.est.ProtoSize(row)
+			sum += estimateProtoSize(row)
 		}
 		if sum > opts.MaxBytesPerTrace {
 			// trace too large to compact

@@ -30,7 +30,6 @@ func FetchTagNames(ctx context.Context, request *cg.Request, req traceql.FetchTa
 			return unfiltered()
 		}
 	}
-	defer func() { metricsCallback(uint64(request.Stats().Bytes)) }()
 
 	filter, hasFilter, err := buildGroupsFilter(req.ConditionGroups)
 	if err != nil {
@@ -39,6 +38,7 @@ func FetchTagNames(ctx context.Context, request *cg.Request, req traceql.FetchTa
 	if !hasFilter {
 		return unfiltered()
 	}
+	defer func() { metricsCallback(uint64(request.Stats().Bytes)) }()
 
 	sent := map[tagNameKey]struct{}{}
 	emitName := func(name string, scope traceql.AttributeScope) bool {
@@ -92,10 +92,17 @@ func FetchTagValues(ctx context.Context, request *cg.Request, req traceql.FetchT
 		if err := checkConditions(group); err != nil {
 			return fmt.Errorf("conditions invalid: %w", err)
 		}
-		// <= 1: the engine always adds an OpNone condition for the target tag itself.
-		if len(req.ConditionGroups) == 1 && len(group) <= 1 {
+		if len(req.ConditionGroups) == 1 && len(group) < 1 {
 			return unfiltered()
 		}
+	}
+
+	filter, hasFilter, err := buildGroupsFilter(req.ConditionGroups)
+	if err != nil {
+		return err
+	}
+	if !hasFilter {
+		return unfiltered()
 	}
 	defer func() { metricsCallback(uint64(request.Stats().Bytes)) }()
 
@@ -104,20 +111,17 @@ func FetchTagValues(ctx context.Context, request *cg.Request, req traceql.FetchT
 		return nil
 	}
 
+	const valOutTag = "val"
 	stopped := false
 	for _, target := range targets {
-		filter, hasFilter, err := buildGroupsFilter(req.ConditionGroups)
-		if err != nil {
-			return err
-		}
-		if !hasFilter {
-			return unfiltered()
-		}
 		project := ProjectNode{Table: target.table, Child: filter}
-		if target.isColumn {
-			project.Items = []ProjectItem{{Kind: SourceColumn, Table: target.table, Col: target.column, OutTag: "val"}}
-		} else {
-			project.Items = []ProjectItem{{Kind: SourceAttribute, Table: target.table, Key: target.key, OutTag: "val"}}
+		switch {
+		case target.intrinsic == traceql.IntrinsicParentID:
+			project.Items = []ProjectItem{{Kind: SourceDerivedParentID, OutTag: valOutTag}}
+		case target.isColumn:
+			project.Items = []ProjectItem{{Kind: SourceColumn, Table: target.table, Col: target.column, OutTag: valOutTag}}
+		default:
+			project.Items = []ProjectItem{{Kind: SourceAttribute, Table: target.table, Key: target.key, OutTag: valOutTag}}
 		}
 		logical := Optimize(project)
 		err = ExecuteWindowed(ctx, request, logical, func(batch *Batch) (bool, error) {
@@ -244,6 +248,13 @@ func buildGroupsFilter(groups [][]traceql.Condition) (LogicalNode, bool, error) 
 // conditionToFullLogical lowers a single TraceQL Condition to a LogicalNode on its entity table.
 func conditionToFullLogical(condition traceql.Condition) (LogicalNode, bool, error) {
 	if condition.Attribute.Intrinsic != traceql.IntrinsicNone {
+		if condition.Attribute.Intrinsic == traceql.IntrinsicParentID {
+			pred, err := wrapBytesPred(condition.Op, condition.Operands, true)
+			if err != nil {
+				return nil, false, err
+			}
+			return DerivedParentIDFilterNode{Pred: pred}, true, nil
+		}
 		colSpec, ok := intrinsicTagCols[condition.Attribute.Intrinsic]
 		if !ok {
 			return nil, false, nil
@@ -251,7 +262,23 @@ func conditionToFullLogical(condition traceql.Condition) (LogicalNode, bool, err
 		if condition.Op == traceql.OpNotExists {
 			return ColumnFilterNode{Table: colSpec.table, Col: colSpec.column, KeepNull: true}, true, nil
 		}
-		pred, err := NewTraceQLPredicate(condition.Op, condition.Operands)
+		var (
+			pred Predicate
+			err  error
+		)
+		switch condition.Attribute.Intrinsic {
+		case traceql.IntrinsicSpanID, traceql.IntrinsicLinkSpanID:
+			pred, err = wrapBytesPred(condition.Op, condition.Operands, true)
+		case traceql.IntrinsicTraceID, traceql.IntrinsicLinkTraceID:
+			pred, err = wrapBytesPred(condition.Op, condition.Operands, false)
+		case traceql.IntrinsicDuration, traceql.IntrinsicTraceDuration, traceql.IntrinsicEventTimeSinceStart:
+			pred, err = wrapDurationPred(condition.Op, condition.Operands)
+		case traceql.IntrinsicStatus, traceql.IntrinsicKind, traceql.IntrinsicSpanStartTime,
+			traceql.IntrinsicNestedSetLeft, traceql.IntrinsicNestedSetRight, traceql.IntrinsicNestedSetParent:
+			pred, err = wrapIntPred(condition.Op, condition.Operands)
+		default:
+			pred, err = wrapStrPred(condition.Op, condition.Operands)
+		}
 		if err != nil {
 			return nil, false, err
 		}
