@@ -1,0 +1,8 @@
+storage:
+  trace:
+    block:
+      version: vParquet5
+      trace_fingerprint_version: none
+
+block_builder:
+  consume_cycle_duration: 2s
