@@ -54,9 +54,6 @@ type parquetRewrite struct {
 // passed. It matches the ~100MB default used across Tempo (common.BlockConfig).
 const defaultRowGroupSizeBytes = 100 * 1024 * 1024
 
-// fingerprintNone is the --fingerprint value that writes no fingerprints.
-const fingerprintNone = "none"
-
 func (cmd *parquetRewrite) Run() error {
 	cmd.In = getPathToBlockDir(cmd.In)
 
@@ -276,9 +273,9 @@ func (cmd *parquetRewrite) outputOptions(meta *backend.BlockMeta) (map[string]st
 	case "":
 		if inputVersion != vparquet5.TraceSignatureVersionNone {
 			return nil, fmt.Errorf("the input block has trace fingerprints (version %s): pass --fingerprint=%s to recompute them or --fingerprint=%s to drop them",
-				inputVersion, vparquet5.TraceSignatureVersionV1, fingerprintNone)
+				inputVersion, vparquet5.TraceSignatureVersionV1, common.TraceFingerprintVersionNone)
 		}
-	case fingerprintNone:
+	case common.TraceFingerprintVersionNone:
 		delete(options, vparquet5.TraceSignatureVersionOption)
 	case vparquet5.TraceSignatureVersionV1:
 		if meta.Version != vparquet5.VersionString {
@@ -289,7 +286,7 @@ func (cmd *parquetRewrite) outputOptions(meta *backend.BlockMeta) (map[string]st
 		}
 		options[vparquet5.TraceSignatureVersionOption] = vparquet5.TraceSignatureVersionV1
 	default:
-		return nil, fmt.Errorf("unsupported --fingerprint %q, supported: %s, %s", cmd.Fingerprint, vparquet5.TraceSignatureVersionV1, fingerprintNone)
+		return nil, fmt.Errorf("unsupported --fingerprint %q, supported: %s, %s", cmd.Fingerprint, vparquet5.TraceSignatureVersionV1, common.TraceFingerprintVersionNone)
 	}
 	return options, nil
 }

@@ -24,12 +24,14 @@ import (
 	"github.com/grafana/tempo/v3/modules/storage"
 	"github.com/grafana/tempo/v3/pkg/ingest"
 	internalserver "github.com/grafana/tempo/v3/pkg/server"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/pkg/usagestats"
 	"github.com/grafana/tempo/v3/pkg/util"
 	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/backend/s3express"
+	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
 
 const defaultGRPCCompression = "snappy"
@@ -211,6 +213,13 @@ func (c *Config) CheckConfig() []ConfigWarning {
 		warnings = append(warnings, ConfigWarning{
 			Message: warning.Error(),
 			Explain: "Dedicated attribute column configuration contains an invalid configuration that will be ignored",
+		})
+	}
+
+	if err := common.ValidateTraceFingerprintVersion(c.StorageConfig.Trace.Block.TraceFingerprintVersion); err != nil {
+		warnings = append(warnings, ConfigWarning{
+			Message: err.Error(),
+			Explain: fmt.Sprintf("Tempo will not start with an invalid storage.trace.block.trace_fingerprint_version configuration; valid values are %s or %s", tracefingerprint.Version, common.TraceFingerprintVersionNone),
 		})
 	}
 
