@@ -67,49 +67,14 @@ func (rw *readerWriter) ClearBlock(blockID uuid.UUID, tenantID string) error {
 	path := backend.RootPath(blockID, tenantID, rw.cfg.Prefix) + "/"
 	level.Debug(rw.logger).Log("msg", "deleting block", "block path", path)
 
-	// ListObjects(bucket, prefix, marker, delimiter string, maxKeys int)
+	// Collect all pages before deleting anything.
+	// A failed listing must not leave a partially cleared block.
 	var objects []minio.ObjectInfo
-	useV2 := rw.useListV2.Load()
-
-	if !useV2 {
-		res, err := rw.core.ListObjects(rw.cfg.Bucket, path, "", "/", 0)
-		if isListV1Unsupported(err) {
-			useV2 = true
-		} else if err != nil {
-			return fmt.Errorf("error listing objects in bucket %s: %w", rw.cfg.Bucket, err)
-		} else {
-			objects = res.Contents
-		}
-	}
-
-	if useV2 {
-		token := ""
-		seen := make(map[string]struct{})
-
-		for {
-			res, err := rw.core.ListObjectsV2(rw.cfg.Bucket, path, "", token, "/", 0)
-
-			if err != nil {
-				return fmt.Errorf("error listing objects with ListObjectsV2 in bucket %s: %w", rw.cfg.Bucket, err)
-			}
-
-			objects = append(objects, res.Contents...)
-
-			if !res.IsTruncated {
-				break
-			}
-
-			next := res.NextContinuationToken
-
-			if _, exists := seen[next]; next == "" || exists {
-				return fmt.Errorf("truncated ListObjectsV2 response without a new continuation token")
-			}
-
-			seen[next] = struct{}{}
-			token = next
-		}
-
-		rw.useListV2.Store(true)
+	err := rw.listObjects(path, func(page []minio.ObjectInfo, _ []minio.CommonPrefix) {
+		objects = append(objects, page...)
+	})
+	if err != nil {
+		return fmt.Errorf("error listing objects in bucket %s: %w", rw.cfg.Bucket, err)
 	}
 
 	level.Debug(rw.logger).Log("msg", "listing objects", "found", len(objects))
