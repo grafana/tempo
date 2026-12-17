@@ -296,8 +296,15 @@ func (c *Compactor) finishBlock(ctx context.Context, block *streamingBlock, l lo
 
 	bytesFlushed, err := block.Complete()
 	if err != nil {
+		span.RecordError(err)
 		return fmt.Errorf("error completing block: %w", err)
 	}
+
+	fpVersion := block.meta.Options[TraceSignatureVersionOption]
+	if fpVersion == TraceSignatureVersionNone {
+		fpVersion = common.TraceFingerprintVersionNone
+	}
+	fpStats := block.fingerprintStats
 
 	level.Info(l).Log(
 		"msg", "wrote compacted block",
@@ -314,12 +321,28 @@ func (c *Compactor) finishBlock(ctx context.Context, block *streamingBlock, l lo
 		"footerSize", block.meta.FooterSize,
 		"replicationFactor", block.meta.ReplicationFactor,
 		"dedicatedColumns", fmt.Sprintf("%+v", block.meta.DedicatedColumns),
+		"fingerprint_version", fpVersion,
+		"fingerprint_computed", fpStats.Computed,
+		"fingerprint_preserved", fpStats.Preserved,
+		"fingerprint_empty", fpStats.Empty,
+		"fingerprint_unavailable", fpStats.Unavailable,
+		"fingerprint_duration", fpStats.Duration,
 	)
 
 	span.AddEvent("wrote compacted block")
 	span.SetAttributes(
 		attribute.String("blockID", block.meta.BlockID.String()),
+		attribute.String("fingerprint.version", fpVersion),
+		attribute.Int64("fingerprint.computed", fpStats.Computed),
+		attribute.Int64("fingerprint.preserved", fpStats.Preserved),
+		attribute.Int64("fingerprint.empty", fpStats.Empty),
+		attribute.Int64("fingerprint.unavailable", fpStats.Unavailable),
+		attribute.Int64("fingerprint.duration_ns", fpStats.Duration.Nanoseconds()),
 	)
+
+	if c.opts.FingerprintStats != nil {
+		c.opts.FingerprintStats(fpVersion, fpStats)
+	}
 
 	compactionLevel := int(block.meta.CompactionLevel) - 1
 	if c.opts.BytesWritten != nil {
