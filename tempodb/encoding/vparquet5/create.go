@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/grafana/tempo/v3/pkg/dataquality"
 	tempo_io "github.com/grafana/tempo/v3/pkg/io"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/parquet-go/parquet-go"
@@ -72,10 +73,10 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 			spanMapping  = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeSpan)
 			eventMapping = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeEvent)
 		)
-		var fingerprints *traceFingerprinter
-		if newMeta.Options[TraceSignatureVersionOption] == TraceSignatureVersionV1 {
-			fingerprints = newTraceFingerprinter(newMeta, resMapping)
-		}
+		var (
+			computeFingerprints = newMeta.Options[TraceSignatureVersionOption] == TraceSignatureVersionV1
+			fingerprinter       tracefingerprint.Fingerprinter
+		)
 		next = func(context.Context) error {
 			id, tr, err := i.Next(ctx)
 			if err != nil {
@@ -97,8 +98,8 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 			}
 
 			// buffer is reused across traces, so Similarity is always set or cleared.
-			if fingerprints != nil {
-				buffer.Similarity = fingerprints.similarity(tr, buffer)
+			if computeFingerprints {
+				buffer.Similarity = newTraceSimilarity(fingerprintParquetTrace(&fingerprinter, buffer, resMapping))
 			} else {
 				buffer.Similarity = TraceSimilarity{}
 			}
