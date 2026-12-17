@@ -27,6 +27,17 @@ var basicMetricsQueries = []struct {
 	{"rate-by-service", "{} | rate() by (resource.service.name)"},
 }
 
+// structuralSearchQueries cover structural (>>) and compound (&& with ||) search
+// queries where AllConditions is false.
+var structuralSearchQueries = []struct {
+	id    string
+	query string
+}{
+	{"structural/absent-resource-attr", `{ resource.bench.absent_attr = "absent-value" } >> { status = ok }`},
+	{"structural/absent-service", `{ resource.service.name = "bench-absent-service" } >> {}`},
+	{"compound/or-with-absent-required", `{ resource.bench.absent_attr = "absent-value" && (status = ok || status = error) }`},
+}
+
 // drilldownQueries mirror what Traces Drilldown runs when it opens.
 var drilldownQueries = []struct {
 	id    string
@@ -89,6 +100,9 @@ func fixedCases() []benchCase {
 
 	// The fetch path with nothing to prune by.
 	cases = append(cases, searchCase("search/nopredicate", "{}"))
+	for _, q := range structuralSearchQueries {
+		cases = append(cases, searchCase("search/"+q.id, q.query))
+	}
 
 	for _, q := range basicMetricsQueries {
 		cases = append(cases, metricsCase("metrics/"+q.id, q.query))

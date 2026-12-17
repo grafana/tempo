@@ -732,6 +732,10 @@ func TestPipelineExtractConditions(t *testing.T) {
 					newCondition(NewAttribute("foo2"), OpEqual, NewStaticString("b")),
 				},
 				AllConditions: true,
+				RequiredConditions: []Condition{
+					newCondition(NewAttribute("foo1"), OpEqual, NewStaticString("a")),
+					newCondition(NewAttribute("foo2"), OpEqual, NewStaticString("b")),
+				},
 			},
 		},
 		{
@@ -742,6 +746,9 @@ func TestPipelineExtractConditions(t *testing.T) {
 					newCondition(NewAttribute("namespace"), OpNone),
 				},
 				AllConditions: false,
+				RequiredConditions: []Condition{
+					newCondition(NewAttribute("foo"), OpEqual, NewStaticString("a")),
+				},
 			},
 		},
 		{
@@ -752,6 +759,9 @@ func TestPipelineExtractConditions(t *testing.T) {
 					newCondition(NewIntrinsic(IntrinsicDuration), OpNone),
 				},
 				AllConditions: false,
+				RequiredConditions: []Condition{
+					newCondition(NewAttribute("foo"), OpEqual, NewStaticString("a")),
+				},
 			},
 		},
 	}

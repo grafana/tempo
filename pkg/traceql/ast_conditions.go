@@ -161,3 +161,113 @@ func (a Attribute) extractConditions(request *FetchSpansRequest) {
 		Operands:  nil,
 	})
 }
+
+// extractTraceRequiredConditions collects conditions that must each be satisfied by
+// at least one span in a matching trace. Only positive, non-nil-matching conditions
+// are returned so callers can safely prune row groups or blocks where any condition
+// cannot match.
+func extractTraceRequiredConditions(p Pipeline) []Condition {
+	var out []Condition
+	extractRequiredFromPipeline(p, &out)
+	return out
+}
+
+func extractRequiredFromPipeline(p Pipeline, out *[]Condition) {
+	for _, element := range p.Elements {
+		if _, ok := element.(SelectOperation); ok {
+			return
+		}
+		extractRequiredFromElement(element, out)
+	}
+}
+
+func extractRequiredFromElement(el PipelineElement, out *[]Condition) {
+	switch e := el.(type) {
+	case Pipeline:
+		extractRequiredFromPipeline(e, out)
+	case *SpansetFilter:
+		if e != nil {
+			extractRequiredFromFieldExpr(e.Expression, out)
+		}
+	case SpansetOperation:
+		extractRequiredFromSpansetOp(e, out)
+	case *SpansetOperation:
+		if e != nil {
+			extractRequiredFromSpansetOp(*e, out)
+		}
+	}
+}
+
+func extractRequiredFromSpansetOp(o SpansetOperation, out *[]Condition) {
+	switch o.Op {
+	case OpSpansetAnd,
+		OpSpansetDescendant, OpSpansetAncestor,
+		OpSpansetChild, OpSpansetParent,
+		OpSpansetSibling,
+		OpSpansetUnionDescendant, OpSpansetUnionAncestor,
+		OpSpansetUnionChild, OpSpansetUnionParent,
+		OpSpansetUnionSibling:
+		extractRequiredFromElement(o.LHS, out)
+		extractRequiredFromElement(o.RHS, out)
+	case OpSpansetNotDescendant, OpSpansetNotAncestor,
+		OpSpansetNotChild, OpSpansetNotParent,
+		OpSpansetNotSibling:
+		// Negated structural ops return RHS spans not matching LHS; LHS may be empty.
+		extractRequiredFromElement(o.RHS, out)
+	}
+}
+
+func isPositiveRequiredOp(op Operator) bool {
+	switch op {
+	case OpEqual, OpIn, OpGreater, OpGreaterEqual, OpLess, OpLessEqual, OpRegex, OpRegexMatchAny:
+		return true
+	default:
+		return false
+	}
+}
+
+func extractRequiredFromFieldExpr(expr FieldExpression, out *[]Condition) {
+	switch e := expr.(type) {
+	case *BinaryOperation:
+		if e == nil {
+			return
+		}
+		if l, ok := e.LHS.(Attribute); ok {
+			if r, ok := e.RHS.(Static); ok {
+				if r.Type != TypeNil && isPositiveRequiredOp(e.Op) {
+					*out = append(*out, Condition{
+						Attribute: l,
+						Op:        e.Op,
+						Operands:  []Static{r},
+					})
+				}
+				return
+			}
+		}
+		if l, ok := e.LHS.(Static); ok {
+			if r, ok := e.RHS.(Attribute); ok {
+				if l.Type != TypeNil && e.Op == OpEqual {
+					*out = append(*out, Condition{
+						Attribute: r,
+						Op:        e.Op,
+						Operands:  []Static{l},
+					})
+				}
+				return
+			}
+		}
+		if e.Op == OpAnd {
+			extractRequiredFromFieldExpr(e.LHS, out)
+			extractRequiredFromFieldExpr(e.RHS, out)
+		}
+	case UnaryOperation:
+		if e.Op == OpExists {
+			if attr, ok := e.Expression.(Attribute); ok {
+				*out = append(*out, Condition{
+					Attribute: attr,
+					Op:        OpExists,
+				})
+			}
+		}
+	}
+}

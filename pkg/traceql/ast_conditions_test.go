@@ -496,3 +496,137 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractRequiredConditions(t *testing.T) {
+	tests := []struct {
+		name               string
+		query              string
+		allConditions      bool
+		requiredConditions []Condition
+	}{
+		{
+			name:               "single condition with allConditions true leaves RequiredConditions nil",
+			query:              `{ resource.a = "x" }`,
+			allConditions:      true,
+			requiredConditions: nil,
+		},
+		{
+			name:          "multi-condition allConditions true populates RequiredConditions",
+			query:         `{ resource.a = "x" && span.b = 1 }`,
+			allConditions: true,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "a"), OpEqual, NewStaticString("x")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpEqual, NewStaticInt(1)),
+			},
+		},
+		{
+			name:          "multi-condition allConditions true with unary NOT excludes negated term",
+			query:         `{ resource.a = "x" && !(span.b = "y") }`,
+			allConditions: true,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "a"), OpEqual, NewStaticString("x")),
+			},
+		},
+		{
+			name:          "structural descendant requires both sides",
+			query:         `{ resource.k8s.pod.labels.solution = "1w3bc6rcn1m" } >> { span.http.status_code = 500 }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "k8s.pod.labels.solution"), OpEqual, NewStaticString("1w3bc6rcn1m")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), OpEqual, NewStaticInt(500)),
+			},
+		},
+		{
+			name:          "structural descendant with empty rhs requires lhs",
+			query:         `{ resource.solution = "abc" } >> {}`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "solution"), OpEqual, NewStaticString("abc")),
+			},
+		},
+		{
+			name:          "structural child, parent, ancestor, sibling, and, union-descendant require both sides",
+			query:         `{ resource.a = "1" } > { span.b = "2" } &>> { span.c = "3" }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "a"), OpEqual, NewStaticString("1")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpEqual, NewStaticString("2")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "c"), OpEqual, NewStaticString("3")),
+			},
+		},
+		{
+			name:          "negated structural only requires rhs",
+			query:         `{ resource.a = "1" } !>> { span.b = "2" }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpEqual, NewStaticString("2")),
+			},
+		},
+		{
+			name:               "spanset union requires neither side",
+			query:              `{ resource.a = "1" } || { span.b = "2" }`,
+			allConditions:      false,
+			requiredConditions: nil,
+		},
+		{
+			name:          "conjunction with inner OR keeps required branch",
+			query:         `{ resource.a = "1" && (span.b = 2 || span.c = 3) }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "a"), OpEqual, NewStaticString("1")),
+			},
+		},
+		{
+			name:          "structural with inner OR keeps required conditions from each side",
+			query:         `{ resource.a = "1" && (span.b = 2 || span.c = 3) } >> { span.d = 4 }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "a"), OpEqual, NewStaticString("1")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "d"), OpEqual, NewStaticInt(4)),
+			},
+		},
+		{
+			name:          "negative and nil operators are excluded from required conditions",
+			query:         `{ resource.a != "1" && resource.b = nil && resource.c != nil && resource.d !~ "foo.*" } >> { span.e = "ok" }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "c"), OpExists),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "e"), OpEqual, NewStaticString("ok")),
+			},
+		},
+		{
+			name:          "unary NOT excludes inner conditions",
+			query:         `{ !(resource.a = "1") } >> { span.b = "2" }`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpEqual, NewStaticString("2")),
+			},
+		},
+		{
+			name:          "select stops required extraction for post-select elements",
+			query:         `{ resource.a = "1" } >> { span.b = "2" } | select(span.c)`,
+			allConditions: false,
+			requiredConditions: []Condition{
+				newCondition(NewScopedAttribute(AttributeScopeResource, false, "a"), OpEqual, NewStaticString("1")),
+				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "b"), OpEqual, NewStaticString("2")),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			expr, err := Parse(tt.query)
+			require.NoError(t, err)
+
+			subReq := expr.extractConditions(FetchSpansRequest{AllConditions: true})
+			require.Len(t, subReq, 1)
+			var req FetchSpansRequest
+			for _, v := range subReq {
+				req = v
+			}
+
+			assert.Equal(t, tt.allConditions, req.AllConditions)
+			assert.Equal(t, tt.requiredConditions, req.RequiredConditions)
+		})
+	}
+}

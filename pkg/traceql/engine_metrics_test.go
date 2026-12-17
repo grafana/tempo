@@ -774,6 +774,13 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 						Operands:  Operands{NewStaticString("foo")},
 					},
 				},
+				RequiredConditions: []Condition{
+					{
+						Attribute: IntrinsicNameAttribute,
+						Op:        OpEqual,
+						Operands:  Operands{NewStaticString("foo")},
+					},
+				},
 				SecondPassConditions: []Condition{
 					{
 						Attribute: IntrinsicNameAttribute,

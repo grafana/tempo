@@ -326,6 +326,10 @@ func (p Pipeline) extractConditions(req *FetchSpansRequest) {
 			forceSecondPass = true
 		}
 	}
+
+	if !req.AllConditions || len(req.Conditions) > 1 {
+		req.RequiredConditions = extractTraceRequiredConditions(p)
+	}
 }
 
 func extractToSecondPass(req *FetchSpansRequest, element PipelineElement) {

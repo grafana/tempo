@@ -104,6 +104,13 @@ type FetchSpansRequest struct {
 	// all criteria.
 	AllConditions bool
 
+	// RequiredConditions holds positive, non-nil-matching conditions that must each
+	// be satisfied by at least one span in a matching trace. Populated when
+	// AllConditions is false or when multiple conditions are present so storage
+	// layers can safely prune row groups or short-circuit blocks without relying
+	// on raw Conditions (which may include un-negated terms from unary NOT).
+	RequiredConditions []Condition
+
 	// Sampling
 	// There are two methods of sampling: trace-level samples a subset of traces,
 	// either skipping them or returning them in full.  Span-level samples a

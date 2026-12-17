@@ -1672,7 +1672,16 @@ func (i *spansetIterator) Close() {
 //                                                            |
 //                                                            V
 
-func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
+func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (traceql.SpansetIterator, error) {
+	if len(req.RequiredConditions) > 0 {
+		return fetchWithRowGroupPruning[*traceql.Spanset](pf, rowGroups, req, dc, func(rgs []parquet.RowGroup) (*spansetIterator, error) {
+			return fetchRowGroups(ctx, req, pf, rgs, dc)
+		})
+	}
+	return fetchRowGroups(ctx, req, pf, rowGroups, dc)
+}
+
+func fetchRowGroups(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
 	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)

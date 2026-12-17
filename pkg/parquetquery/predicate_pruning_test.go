@@ -36,88 +36,58 @@ func TestKeepHelpersMatchValueOracle(t *testing.T) {
 	cases := []struct {
 		name      string
 		predicate Predicate
-		writeData func(w *parquet.Writer) //nolint:all
+		file      *parquet.File
 	}{
 		{
 			name:      "dict string IN, match present",
 			predicate: NewStringInPredicate([]string{"abc", "acd"}),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testDictString{"abc"}))
-				require.NoError(t, w.Write(&testDictString{"acd"}))
-				require.NoError(t, w.Write(&testDictString{"cde"}))
-			},
+			file:      buildFile(t, []testDictString{{"abc"}, {"acd"}, {"cde"}}),
 		},
 		{
 			name:      "dict string IN, no match (chunk skippable)",
 			predicate: NewStringInPredicate([]string{"x"}),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testDictString{"abc"}))
-				require.NoError(t, w.Write(&testDictString{"abc"}))
-			},
+			file:      buildFile(t, []testDictString{{"abc"}, {"abc"}}),
 		},
 		{
 			name:      "dict string substring match",
 			predicate: NewSubstringPredicate("b"),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testDictString{"abc"}))
-				require.NoError(t, w.Write(&testDictString{"bcd"}))
-			},
+			file:      buildFile(t, []testDictString{{"abc"}, {"bcd"}}),
 		},
 		{
 			name:      "dict string substring no match",
 			predicate: NewSubstringPredicate("zz"),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testDictString{"abc"}))
-				require.NoError(t, w.Write(&testDictString{"abc"}))
-			},
+			file:      buildFile(t, []testDictString{{"abc"}, {"abc"}}),
 		},
 		{
 			name:      "int between, no match",
 			predicate: NewIntBetweenPredicate(5, 10),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testInt{1}))
-				require.NoError(t, w.Write(&testInt{2}))
-				require.NoError(t, w.Write(&testInt{3}))
-			},
+			file:      buildFile(t, []testInt{{1}, {2}, {3}}),
 		},
 		{
 			name:      "int between, match",
 			predicate: NewIntBetweenPredicate(2, 3),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testInt{1}))
-				require.NoError(t, w.Write(&testInt{2}))
-				require.NoError(t, w.Write(&testInt{3}))
-			},
+			file:      buildFile(t, []testInt{{1}, {2}, {3}}),
 		},
 		{
 			name:      "nil value predicate, nulls present",
 			predicate: NewNilValuePredicate(),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testOptString{sp("abc")}))
-				require.NoError(t, w.Write(&testOptString{nil}))
-			},
+			file:      buildFile(t, []testOptString{{sp("abc")}, {nil}}),
 		},
 		{
 			name:      "nil value predicate, no nulls",
 			predicate: NewNilValuePredicate(),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testOptString{sp("abc")}))
-				require.NoError(t, w.Write(&testOptString{sp("def")}))
-			},
+			file:      buildFile(t, []testOptString{{sp("abc")}, {sp("def")}}),
 		},
 		{
 			name:      "skip nils predicate, present values",
 			predicate: NewSkipNilsPredicate(),
-			writeData: func(w *parquet.Writer) { //nolint:all
-				require.NoError(t, w.Write(&testOptString{sp("abc")}))
-				require.NoError(t, w.Write(&testOptString{nil}))
-			},
+			file:      buildFile(t, []testOptString{{sp("abc")}, {nil}}),
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := buildFile(t, tc.writeData)
+			r := tc.file
 
 			oracle := oracleKeep(t, r, tc.predicate)
 
@@ -145,9 +115,7 @@ func TestKeepHelpersMatchValueOracle(t *testing.T) {
 }
 
 func TestKeepStatsCounters(t *testing.T) {
-	r := buildFile(t, func(w *parquet.Writer) { //nolint:all
-		require.NoError(t, w.Write(&testDictString{"abc"}))
-	})
+	r := buildFile(t, []testDictString{{"abc"}})
 
 	// keepColumnChunk counts into the iterator's stats.
 	keepIt := NewSyncIterator(context.TODO(), r.RowGroups(), 0,
@@ -175,15 +143,11 @@ func TestKeepStatsCounters(t *testing.T) {
 func TestKeepPagePrunesByBounds(t *testing.T) {
 	const rows = 2000
 
-	buf := new(bytes.Buffer)
-	w := parquet.NewWriter(buf, parquet.PageBufferSize(1024))
-	for i := 0; i < rows; i++ {
-		require.NoError(t, w.Write(&testPlainInt{int64(i)}))
+	data := make([]testPlainInt, rows)
+	for i := range data {
+		data[i] = testPlainInt{int64(i)}
 	}
-	require.NoError(t, w.Flush())
-	require.NoError(t, w.Close())
-	r, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	require.NoError(t, err)
+	r := buildFile(t, data, parquet.PageBufferSize(1024))
 
 	// Matches only the tail of an ascending column, so the leading pages are out of range.
 	it := NewSyncIterator(context.TODO(), r.RowGroups(), 0,
@@ -201,11 +165,7 @@ func TestKeepPagePrunesByBounds(t *testing.T) {
 // inner-predicate unwrap: the null and dictionary KeepValue probes issued by
 // keepColumnChunk / keepPage must not inflate the value counters, which count rows only.
 func TestStatsCountOnlyRowValues(t *testing.T) {
-	r := buildFile(t, func(w *parquet.Writer) { //nolint:all
-		require.NoError(t, w.Write(&testDictString{"abc"}))
-		require.NoError(t, w.Write(&testDictString{"bcd"}))
-		require.NoError(t, w.Write(&testDictString{"cde"}))
-	})
+	r := buildFile(t, []testDictString{{"abc"}, {"bcd"}, {"cde"}})
 
 	it := NewSyncIterator(context.TODO(), r.RowGroups(), 0,
 		SyncIteratorOptPredicate(NewStringInPredicate([]string{"abc"})))
@@ -229,12 +189,14 @@ func drain(t *testing.T, it Iterator) {
 	}
 }
 
-func buildFile(t *testing.T, writeData func(w *parquet.Writer)) *parquet.File { //nolint:all
+func buildFile[T any](t *testing.T, rows []T, opts ...parquet.WriterOption) *parquet.File {
 	t.Helper()
 	buf := new(bytes.Buffer)
-	w := parquet.NewWriter(buf)
-	writeData(w)
-	require.NoError(t, w.Flush())
+	w := parquet.NewGenericWriter[T](buf, opts...)
+	for _, row := range rows { // one write per row, so a tiny page buffer cuts a page per row
+		_, err := w.Write([]T{row})
+		require.NoError(t, err)
+	}
 	require.NoError(t, w.Close())
 	r, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
@@ -337,16 +299,7 @@ func (boundlessPage) Bounds() (parquet.Value, parquet.Value, bool) {
 // chunkOf writes rows to a file of one row group and returns its first column chunk.
 func chunkOf[T any](t *testing.T, rows []T, opts ...parquet.WriterOption) parquet.ColumnChunk {
 	t.Helper()
-	buf := new(bytes.Buffer)
-	w := parquet.NewGenericWriter[T](buf, opts...)
-	for _, row := range rows { // one write per row, so a tiny page buffer cuts a page per row
-		_, err := w.Write([]T{row})
-		require.NoError(t, err)
-	}
-	require.NoError(t, w.Close())
-	f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	require.NoError(t, err)
-	return f.RowGroups()[0].ColumnChunks()[0]
+	return buildFile(t, rows, opts...).RowGroups()[0].ColumnChunks()[0]
 }
 
 func firstPage(t *testing.T, cc parquet.ColumnChunk) parquet.Page {
@@ -553,11 +506,7 @@ func b2i(b bool) int {
 // TestStatsExportedAsMetrics checks that an iterator exports its decisions on Close,
 // exactly once, under the tenant from its context.
 func TestStatsExportedAsMetrics(t *testing.T) {
-	r := buildFile(t, func(w *parquet.Writer) { //nolint:all
-		require.NoError(t, w.Write(&testDictString{"abc"}))
-		require.NoError(t, w.Write(&testDictString{"bcd"}))
-		require.NoError(t, w.Write(&testDictString{"cde"}))
-	})
+	r := buildFile(t, []testDictString{{"abc"}, {"bcd"}, {"cde"}})
 
 	const tenant = "test-stats-exported"
 	count := func(level, decision string) float64 {
@@ -580,11 +529,7 @@ func TestStatsExportedAsMetrics(t *testing.T) {
 
 // TestStatsRecordedOnSpan checks that Close records the iterator's decisions on its span.
 func TestStatsRecordedOnSpan(t *testing.T) {
-	r := buildFile(t, func(w *parquet.Writer) { //nolint:all
-		require.NoError(t, w.Write(&testDictString{"abc"}))
-		require.NoError(t, w.Write(&testDictString{"bcd"}))
-		require.NoError(t, w.Write(&testDictString{"cde"}))
-	})
+	r := buildFile(t, []testDictString{{"abc"}, {"bcd"}, {"cde"}})
 
 	// tracer is a package global bound to the global provider, so record through it.
 	rec := tracetest.NewSpanRecorder()
@@ -607,4 +552,48 @@ func TestStatsRecordedOnSpan(t *testing.T) {
 	require.Equal(t, int64(1), attrs["keptColumnChunks"])
 	require.Equal(t, int64(3), attrs["inspectedValues"])
 	require.Equal(t, int64(1), attrs["keptValues"])
+}
+
+func TestColumnChunkMayMatch(t *testing.T) {
+	f := buildFile(t, []testDictString{{"alpha"}, {"gamma"}})
+	cc := f.RowGroups()[0].ColumnChunks()[0]
+
+	tests := []struct {
+		name           string
+		pred           Predicate
+		wantFooter     bool
+		wantFullPruned bool // expected result of ColumnChunkMayMatch
+	}{
+		{
+			name:           "nil predicate always matches",
+			pred:           nil,
+			wantFooter:     true,
+			wantFullPruned: true,
+		},
+		{
+			name:           "present value matches footer and dict",
+			pred:           NewStringEqualPredicate("alpha"),
+			wantFooter:     true,
+			wantFullPruned: true,
+		},
+		{
+			name:           "out-of-bounds value pruned by footer",
+			pred:           NewStringEqualPredicate("zzz"),
+			wantFooter:     false,
+			wantFullPruned: false,
+		},
+		{
+			name:           "in-bounds absent value passes footer but pruned by dict",
+			pred:           NewStringEqualPredicate("beta"),
+			wantFooter:     true,
+			wantFullPruned: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.wantFooter, ColumnChunkMayMatchFooter(cc, tc.pred))
+			require.Equal(t, tc.wantFullPruned, ColumnChunkMayMatch(cc, tc.pred))
+		})
+	}
 }
