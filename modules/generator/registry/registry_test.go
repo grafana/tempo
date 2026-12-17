@@ -1263,9 +1263,9 @@ func TestManagedRegistry_retainingLimiterDoesNotCorruptSeries(t *testing.T) {
 
 // TestManagedRegistry_nativeBorrowedLabelsSurviveScratchReuse covers both raw
 // and pre-encoded trace IDs in native and both-mode histograms. The native
-// series re-bases its reusable bucket-label builder onto owned labels
-// (native_histogram.go: lb.Reset(newSeries.labels)); a regression there would
-// corrupt emitted labels once pooled scratch is reused.
+// series builds its bucket labels from the labels it owns (native_histogram.go:
+// lb.Reset(s.labels)); a regression there would corrupt emitted labels once
+// pooled scratch is reused.
 func TestManagedRegistry_nativeBorrowedLabelsSurviveScratchReuse(t *testing.T) {
 	modes := []struct {
 		name string

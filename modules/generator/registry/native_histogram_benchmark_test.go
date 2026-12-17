@@ -14,6 +14,8 @@ import (
 
 // BenchmarkNativeHistogram measures what a registry full of span metrics latency
 // series costs: the heap they hold, and the time and allocations of a collection.
+// The collection writes to an appender that discards everything, so the cost of
+// storing the samples is not part of it.
 func BenchmarkNativeHistogram(b *testing.B) {
 	const (
 		series       = 20000
@@ -59,20 +61,20 @@ func BenchmarkNativeHistogram(b *testing.B) {
 			return h
 		}
 
-		b.Run(mode.name+"/observe", func(b *testing.B) {
+		// The time includes two garbage collections per iteration, to measure the
+		// heap that the series hold once they are filled.
+		b.Run(mode.name+"/fill", func(b *testing.B) {
 			var before, after runtime.MemStats
-			var h *nativeHistogram
 
 			b.ReportAllocs()
 			for b.Loop() {
-				h = nil
 				runtime.GC()
 				runtime.ReadMemStats(&before)
-				h = fill()
+				h := fill()
 				runtime.GC()
 				runtime.ReadMemStats(&after)
+				runtime.KeepAlive(h)
 			}
-			runtime.KeepAlive(h)
 			b.ReportMetric((float64(after.HeapAlloc)-float64(before.HeapAlloc))/series, "heap-bytes/series")
 		})
 

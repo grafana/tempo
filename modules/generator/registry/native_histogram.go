@@ -460,8 +460,12 @@ func (h *nativeHistogram) classicHistograms(appender storage.Appender, timeMs in
 			Value:  ex.value,
 			Ts:     timeMs,
 		})
+		if err != nil {
+			// Keep the exemplar for the next collection.
+			return err
+		}
 		*ex = sparseExemplar{}
-		return err
+		return nil
 	}
 
 	var cumulativeCount uint64

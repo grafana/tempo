@@ -54,7 +54,8 @@ type sparseHistogramOpts struct {
 
 	// maxBuckets limits the number of native buckets, 0 for no limit. Over the
 	// limit the histogram is reset if the last reset is at least minResetMs ago,
-	// and otherwise its resolution is halved until it can be reset.
+	// and otherwise its resolution is halved until it can be reset. A minResetMs
+	// of 0 means the histogram is never reset, a negative one that it always is.
 	maxBuckets uint32
 	minResetMs int64
 
@@ -72,8 +73,13 @@ func newSparseHistogramOpts(hash uint64, classic bool, buckets []float64, bucket
 		minResetMs: minResetDuration.Milliseconds(),
 	}
 	// Times are tracked in milliseconds, so that is the shortest reset duration.
-	if minResetDuration > 0 && o.minResetMs == 0 {
-		o.minResetMs = 1
+	if o.minResetMs == 0 {
+		switch {
+		case minResetDuration > 0:
+			o.minResetMs = 1
+		case minResetDuration < 0:
+			o.minResetMs = -1
+		}
 	}
 
 	if classic {
@@ -340,7 +346,7 @@ func (h *sparseHistogram) limitBuckets(o *sparseHistogramOpts, v float64, bucket
 
 	// Start over if the last reset is long enough ago. Whoever reads the
 	// histogram sees a counter reset.
-	if o.minResetMs > 0 && !h.resetScheduled && nowMs-h.lastResetMs >= o.minResetMs {
+	if o.minResetMs != 0 && !h.resetScheduled && nowMs-h.lastResetMs >= o.minResetMs {
 		h.reset(o, nowMs)
 		// Repeat the latest observation to not lose it completely.
 		h.record(o, v, bucket)
@@ -385,6 +391,10 @@ func (h *sparseHistogram) reset(o *sparseHistogramOpts, nowMs int64) {
 // addExemplar keeps e as an exemplar of the native histogram. When there is no
 // room left it replaces an exemplar that has expired, or else one of the two
 // that are closest in value, to keep the exemplars spread out.
+//
+// Exemplars carry the time of their observation in milliseconds, which a whole
+// batch of spans can share. Between exemplars of the same age the one with the
+// lower value is replaced.
 func (h *sparseHistogram) addExemplar(o *sparseHistogramOpts, e sparseExemplar) {
 	exemplars := h.exemplars
 

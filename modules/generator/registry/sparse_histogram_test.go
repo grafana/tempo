@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -153,36 +154,69 @@ func TestSparseHistogram_defaultClassicBuckets(t *testing.T) {
 }
 
 func TestSparseHistogram_matchesClientGolangWithResets(t *testing.T) {
-	// client_golang reads the wall clock, so with the shortest reset duration and a
-	// pause before every observation both histograms reset whenever they exceed the
-	// bucket limit.
-	const minReset = time.Millisecond
+	// client_golang reads the clock and resets from a timer. In a synctest bubble
+	// both are fake, so the two histograms can be driven through the same times.
+	for _, tc := range []struct {
+		name     string
+		minReset time.Duration
+		maxPause time.Duration
+	}{
+		// Observations are far enough apart that going over the limit resets
+		// right away.
+		{name: "immediate", minReset: time.Second, maxPause: 5 * time.Second},
+		// Going over the limit lowers the resolution and schedules a reset.
+		{name: "scheduled", minReset: 10 * time.Minute, maxPause: 30 * time.Second},
+		{name: "mixed", minReset: time.Minute, maxPause: 6 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reference := prometheus.NewHistogram(prometheus.HistogramOpts{
+					Name:                            "test",
+					Buckets:                         []float64{0.1, 1, 10},
+					NativeHistogramBucketFactor:     1.1,
+					NativeHistogramMaxBucketNumber:  10,
+					NativeHistogramMinResetDuration: tc.minReset,
+				})
+				o := newSparseHistogramOpts(0, true, []float64{0.1, 1, 10}, 1.1, 10, tc.minReset)
+				h := newSparseHistogram(o, time.Now().UnixMilli())
 
-	reference := prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:                            "test",
-		Buckets:                         []float64{0.1, 1, 10},
-		NativeHistogramBucketFactor:     1.1,
-		NativeHistogramMaxBucketNumber:  10,
-		NativeHistogramMinResetDuration: minReset,
-	})
-	o := newSparseHistogramOpts(0, true, []float64{0.1, 1, 10}, 1.1, 10, minReset)
-	h := newSparseHistogram(o, 0)
+				r := rand.New(rand.NewSource(1))
+				var resets, scheduled, lowered int
+				for range 2000 {
+					time.Sleep(time.Duration(r.Int63n(tc.maxPause.Milliseconds())) * time.Millisecond)
+					// Let a reset timer that has fired finish.
+					synctest.Wait()
+					nowMs := time.Now().UnixMilli()
 
-	r := rand.New(rand.NewSource(1))
-	resets := 0
-	for i := range 150 {
-		time.Sleep(2 * minReset)
+					// A collection applies a reset that is due.
+					countBefore := h.count
+					h.resetIfDue(o, nowMs)
+					requireSameAsClientGolang(t, o, &h, reference)
 
-		v := math.Exp(r.NormFloat64() * 2)
-		countBefore := h.count
-		reference.Observe(v)
-		h.observe(o, v, "", int64(i+1)*2)
-		if h.count <= countBefore {
-			resets++
-		}
-		requireSameAsClientGolang(t, o, &h, reference)
+					v := math.Exp(r.NormFloat64() * 2)
+					reference.Observe(v)
+					h.observe(o, v, "", nowMs)
+					requireSameAsClientGolang(t, o, &h, reference)
+
+					if h.count <= countBefore {
+						resets++
+					}
+					if h.resetScheduled {
+						scheduled++
+					}
+					if h.schema < o.schema {
+						lowered++
+					}
+				}
+
+				require.Greater(t, resets, 3)
+				if tc.name != "immediate" {
+					require.Greater(t, scheduled, 3)
+					require.Greater(t, lowered, 3)
+				}
+			})
+		})
 	}
-	require.Greater(t, resets, 3)
 }
 
 func TestSparseHistogram_reset(t *testing.T) {
@@ -255,6 +289,36 @@ func TestSparseHistogram_reset(t *testing.T) {
 	require.Equal(t, "trace", h.bucketExemplars[2].traceID)
 }
 
+func TestSparseHistogram_minResetDurationEdges(t *testing.T) {
+	require.Equal(t, int64(0), newSparseHistogramOpts(0, false, nil, 2, 4, 0).minResetMs)
+	require.Equal(t, int64(1), newSparseHistogramOpts(0, false, nil, 2, 4, time.Microsecond).minResetMs)
+	require.Equal(t, int64(-1), newSparseHistogramOpts(0, false, nil, 2, 4, -time.Microsecond).minResetMs)
+	require.Equal(t, int64(-60000), newSparseHistogramOpts(0, false, nil, 2, 4, -time.Minute).minResetMs)
+
+	// A negative duration has always passed, as it has for client_golang: going
+	// over the limit resets the histogram even without time passing.
+	synctest.Test(t, func(t *testing.T) {
+		reference := prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:                            "test",
+			NativeHistogramBucketFactor:     2,
+			NativeHistogramMaxBucketNumber:  4,
+			NativeHistogramMinResetDuration: -time.Minute,
+		})
+		o := newSparseHistogramOpts(0, false, nil, 2, 4, -time.Minute)
+		h := newSparseHistogram(o, time.Now().UnixMilli())
+
+		for i := range 40 {
+			v := math.Ldexp(1, i%7)
+			reference.Observe(v)
+			h.observe(o, v, "", time.Now().UnixMilli())
+			requireSameAsClientGolang(t, o, &h, reference)
+			require.False(t, h.resetScheduled)
+			require.Equal(t, o.schema, h.schema)
+		}
+		require.Less(t, h.count, uint64(5))
+	})
+}
+
 func TestSparseHistogram_resolutionLimit(t *testing.T) {
 	// Without resets the resolution keeps dropping, down to the lowest one.
 	o := newSparseHistogramOpts(0, false, nil, 2, 1, 0)
@@ -269,35 +333,43 @@ func TestSparseHistogram_resolutionLimit(t *testing.T) {
 }
 
 func TestSparseHistogram_exemplarsMatchClientGolang(t *testing.T) {
-	reference := prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:                        "test",
-		NativeHistogramBucketFactor: 1.1,
-	})
-	o := newSparseHistogramOpts(0, false, nil, 1.1, 0, 0)
-	require.Equal(t, 10, o.maxExemplars)
-	h := newSparseHistogram(o, 0)
+	// client_golang orders exemplars by the time it reads from the clock, which is
+	// fake in a synctest bubble.
+	synctest.Test(t, func(t *testing.T) {
+		reference := prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:                        "test",
+			NativeHistogramBucketFactor: 1.1,
+		})
+		o := newSparseHistogramOpts(0, false, nil, 1.1, 0, 0)
+		require.Equal(t, 10, o.maxExemplars)
+		h := newSparseHistogram(o, time.Now().UnixMilli())
 
-	r := rand.New(rand.NewSource(1))
-	for i := range 400 {
-		// client_golang orders exemplars by wall clock time.
-		time.Sleep(20 * time.Microsecond)
+		r := rand.New(rand.NewSource(1))
+		for i := range 2000 {
+			// Mostly close together, with the odd pause that lets exemplars expire.
+			pause := time.Duration(1+r.Intn(1000)) * time.Millisecond
+			if r.Intn(100) == 0 {
+				pause = time.Duration(1+r.Intn(10)) * time.Minute
+			}
+			time.Sleep(pause)
 
-		v := math.Exp(r.NormFloat64() * 2)
-		traceID := fmt.Sprintf("trace-%d", i)
-		reference.(prometheus.ExemplarObserver).ObserveWithExemplar(v, prometheus.Labels{"trace_id": traceID})
-		h.observe(o, v, traceID, int64(i))
+			v := math.Exp(r.NormFloat64() * 2)
+			traceID := fmt.Sprintf("trace-%d", i)
+			reference.(prometheus.ExemplarObserver).ObserveWithExemplar(v, prometheus.Labels{"trace_id": traceID})
+			h.observe(o, v, traceID, time.Now().UnixMilli())
 
-		m := &dto.Metric{}
-		require.NoError(t, reference.Write(m))
-		want := m.GetHistogram().GetExemplars()
+			m := &dto.Metric{}
+			require.NoError(t, reference.Write(m))
+			want := m.GetHistogram().GetExemplars()
 
-		require.Len(t, h.exemplars, len(want), "after %d observations", i+1)
-		for j, ex := range want {
-			require.Equal(t, ex.GetLabel()[0].GetValue(), h.exemplars[j].traceID, "exemplar %d after %d observations", j, i+1)
-			require.Equal(t, ex.GetValue(), h.exemplars[j].value)
+			require.Len(t, h.exemplars, len(want), "after %d observations", i+1)
+			for j, ex := range want {
+				require.Equal(t, ex.GetLabel()[0].GetValue(), h.exemplars[j].traceID, "exemplar %d after %d observations", j, i+1)
+				require.Equal(t, ex.GetValue(), h.exemplars[j].value)
+			}
 		}
-	}
-	require.Len(t, h.exemplars, 10)
+		require.Len(t, h.exemplars, 10)
+	})
 }
 
 func TestSparseHistogram_exemplars(t *testing.T) {
