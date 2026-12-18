@@ -1183,6 +1183,8 @@ Options:
 - `--pretty` Pretty-print JSON output.
 
 The input files can be either raw OpenTelemetry JSON traces or Tempo `TraceByIDResponse` JSON responses.
+Each file must contain one JSON document,
+so pass one line of an OpenTelemetry JSON Lines file at a time.
 
 The `trace-summary-v0-composed` format always includes a
 `trace-summary-v0-native` document. If
@@ -1222,6 +1224,131 @@ not have service rollups.
 Warnings report partial inputs, high-cardinality span names, duplicate span
 IDs, ambiguous duplicate-span matching, empty traces, and invalid durations.
 Invalid spans contribute zero to summary duration aggregates.
+
+## Experimental fingerprints inspect
+
+{{< admonition type="warning" >}}
+This command is experimental. The output format and behavior may change in future releases.
+{{< /admonition >}}
+
+Show the trace fingerprints stored in local vParquet5 blocks.
+A fingerprint summarizes the structure of a trace:
+its services, span names and how the spans nest.
+Blocks get fingerprints when you rewrite them with `tempo-cli parquet rewrite --fingerprint v1`.
+
+```bash
+tempo-cli experimental fingerprints inspect <BLOCK_PATH>...
+```
+
+Arguments:
+
+- `<BLOCK_PATH>...` One or more block directories, or their `data.parquet` files.
+
+Options:
+
+- `--traces <n>` Also list the first `n` traces of each block with v1 fingerprints:
+  their trace ID, shingle count and hex-encoded fingerprint.
+  Defaults to `0`.
+- `-o, --out <path>` New file to write output to. The command never replaces an existing file.
+  The path can't use the name of a file that changes how Tempo treats a block,
+  such as `meta.deleted.json`.
+  If not specified, output is printed to `stdout`.
+- `--pretty` Pretty-print JSON output.
+
+For each block, the output reports its fingerprint version,
+how many traces have a fingerprint,
+the distribution of their shingle counts,
+and the size of the fingerprint columns.
+A block without fingerprints reports an empty `fingerprintVersion`.
+For a fingerprint version this command doesn't know,
+it reports only the version, the row count and the column sizes.
+
+Example:
+
+```bash
+tempo-cli experimental fingerprints inspect ./out/single-tenant/b18beca6-4d7f-4464-9f72-f343e688a4a0 --traces 5 --pretty
+```
+
+## Experimental fingerprints similar
+
+{{< admonition type="warning" >}}
+This command is experimental. The output format and behavior may change in future releases.
+{{< /admonition >}}
+
+Find the traces in local vParquet5 blocks whose fingerprints are most similar to a given trace.
+Use it to find traces with the same services, span names and span nesting as a trace you are investigating,
+then compare them with `tempo-cli experimental traces-diff`.
+The blocks must have fingerprints;
+rewrite them first with `tempo-cli parquet rewrite --fingerprint v1`.
+
+```bash
+tempo-cli experimental fingerprints similar <BLOCK_PATH>... --trace-id <TRACE_ID>
+tempo-cli experimental fingerprints similar <BLOCK_PATH>... --trace <TRACE_PATH>
+```
+
+Arguments:
+
+- `<BLOCK_PATH>...` One or more block directories, or their `data.parquet` files.
+
+Options:
+
+- `--trace-id <id>` Find traces similar to this trace.
+  It's read from the given blocks and combined across them in block ID order.
+  The blocks that hold it must belong to one tenant.
+- `--trace <path>` Find traces similar to the trace in this JSON file,
+  in a format that `traces-diff` reads.
+  The file must contain one JSON document with the spans of one trace.
+  Pass exactly one of `--trace-id` and `--trace`.
+- `--limit <n>` Maximum number of candidates to return, from 1 to 10000. Defaults to `10`.
+- `--min-similarity <value>` Lowest estimated similarity to return, from 0 to 1. Defaults to `0`.
+  Traces estimated at 0 are never returned.
+- `--exact` Also compute each candidate's exact similarity, the Jaccard similarity of the two traces' shingle sets.
+- `--write-traces <dir>` Write the query trace as `query.json`
+  and each candidate as `<block ID>-<trace ID>.json` in this directory.
+  The directory is created if it doesn't exist, and existing files aren't replaced.
+  Like `--out`, the path can't use the name of a file that changes how Tempo treats a block.
+  On Linux and macOS, only the current user can read the files.
+  If the command returns an error, it removes the files it wrote,
+  and reports any it couldn't remove;
+  if it's interrupted, they can remain.
+- `-o, --out <path>` New file to write output to. The command never replaces an existing file.
+  The path can't use the name of a file that changes how Tempo treats a block,
+  such as `meta.deleted.json`.
+  If not specified, output is printed to `stdout`.
+- `--pretty` Pretty-print JSON output.
+
+The command reads only the trace ID and fingerprint columns to rank the traces,
+and reads full traces only to build a `--trace-id` query and for the candidates of `--exact` and `--write-traces`.
+Candidates are sorted by estimated similarity, then by block ID and trace ID.
+A trace stored in several blocks is listed once for each block.
+`tiesAtCutoff` counts the traces left out that have the same similarity as the last candidate.
+
+The similarity is an estimate from 0 to 1.
+Its typical error is about 0.04 for traces that share half their structure
+and about 0.02 for traces that share 90%.
+Because the command keeps the traces estimated highest,
+the estimates of the candidates it returns tend to be slightly higher than their exact similarity.
+Use `--exact` when the exact value matters.
+
+Example:
+
+```bash
+tempo-cli experimental fingerprints similar ./out/single-tenant/b18beca6-4d7f-4464-9f72-f343e688a4a0 \
+  --trace-id 2f3e0cee77ae5dc9c17ade3689eb2e54 \
+  --exact \
+  --write-traces ./similar \
+  --pretty
+```
+
+Example comparing the query with a candidate:
+
+```bash
+tempo-cli experimental traces-diff \
+  --trace-a ./similar/query.json \
+  --trace-b ./similar/b18beca6-4d7f-4464-9f72-f343e688a4a0-00000000000000000a6f1c8e5d4b3a29.json \
+  --format trace-summary-v0-native \
+  --pretty
+```
 
 ## Drop traces by ID
 
