@@ -55,21 +55,8 @@ func (c *SyncIterator) keepColumnChunk(cc *ColumnChunkHelper) (keep bool) {
 	keepNull := c.filter.KeepValue(predicateNullValue())
 	indexPrunes := c.filter.SupportsColumnIndexPruning()
 	minV, maxV, nulls, hasFooterStats := cc.FooterStats()
-	allNull := hasFooterStats && minV.IsNull()
 
-	mayMatch := false // whether the footer stats allow a match
-	if hasFooterStats {
-		if keepNull && nulls > 0 {
-			// The filter keeps nulls, and the chunk has some.
-			mayMatch = true
-		} else if !allNull {
-			// The chunk has present values, so its bounds may contain a match. This is
-			// skipped for an all-null chunk, which has no real bounds.
-			mayMatch = c.filter.KeepRange(minV, maxV)
-		}
-	}
-
-	if indexPrunes && hasFooterStats && !mayMatch {
+	if indexPrunes && hasFooterStats && !footerStatsMayMatch(minV, maxV, nulls, c.filter, keepNull) {
 		return false // ruled out before even the dictionary page is read
 	}
 
@@ -168,4 +155,67 @@ func chunkHasNulls(cc *ColumnChunkHelper) bool {
 		}
 	}
 	return false
+}
+
+// footerStatsMayMatch reports whether a chunk's footer min/max and null count allow filter
+// to match. minV.IsNull() indicates an all-null chunk with no present values.
+func footerStatsMayMatch(minV, maxV pq.Value, nulls int64, filter Predicate, keepNull bool) bool {
+	if keepNull && nulls > 0 {
+		return true
+	}
+	if minV.IsNull() {
+		return false
+	}
+	return filter.KeepRange(minV, maxV)
+}
+
+// ColumnChunkMayMatchFooter reports whether cc may contain any value accepted by filter
+// using only the file footer's column chunk statistics (zero I/O). A false return
+// guarantees no value in the chunk can match.
+func ColumnChunkMayMatchFooter(cc pq.ColumnChunk, filter Predicate) bool {
+	if filter == nil {
+		return true
+	}
+	helper := ColumnChunkHelper{ColumnChunk: cc}
+	minV, maxV, nulls, hasFooterStats := helper.FooterStats()
+	if !hasFooterStats {
+		return true
+	}
+	keepNull := filter.KeepValue(predicateNullValue())
+	if !filter.SupportsColumnIndexPruning() && !minV.IsNull() {
+		return true
+	}
+	return footerStatsMayMatch(minV, maxV, nulls, filter, keepNull)
+}
+
+// ColumnChunkMayMatch reports whether cc may contain any value accepted by filter,
+// checking footer statistics first (zero I/O) and then the dictionary page when the
+// chunk is dictionary-encoded. A false return guarantees no value in the chunk can match.
+func ColumnChunkMayMatch(cc pq.ColumnChunk, filter Predicate) bool {
+	if filter == nil {
+		return true
+	}
+	if !ColumnChunkMayMatchFooter(cc, filter) {
+		return false
+	}
+	helper := ColumnChunkHelper{ColumnChunk: cc}
+	defer func() { _ = helper.Close() }()
+
+	dict := helper.Dictionary()
+	if dict == nil {
+		return true
+	}
+	for i := range dict.Len() {
+		if filter.KeepValue(dict.Index(int32(i))) {
+			return true
+		}
+	}
+	if !filter.KeepValue(predicateNullValue()) {
+		return false
+	}
+	_, _, nulls, hasFooterStats := helper.FooterStats()
+	if hasFooterStats {
+		return nulls > 0
+	}
+	return chunkHasNulls(&helper)
 }

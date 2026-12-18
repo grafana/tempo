@@ -122,6 +122,7 @@ func TestAllCasesKeepsAPIsTogether(t *testing.T) {
 	require.Equal(t, []string{
 		"traceid/present", "traceid/absent",
 		"search/nopredicate",
+		"search/structural/absent-resource-attr", "search/structural/absent-service", "search/compound/or-with-absent-required",
 		"search/ranked_generic/high/span.most", "search/ranked_generic/medium/span.most", "search/ranked_generic/low/span.most",
 		"search/ranked_generic/high/span.some",
 		"search/ranked_generic/exists/span.most", "search/ranked_generic/select/span.most",
