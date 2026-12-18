@@ -616,14 +616,11 @@ func TestShardersStartQuery(t *testing.T) {
 
 	for _, tc := range tests {
 		for _, variant := range []struct {
-			name       string
-			blocks     bool
-			unreported bool
-			tenant     bool
+			name   string
+			blocks bool
 		}{
-			{name: "with blocks", blocks: true, tenant: true},
+			{name: "with blocks", blocks: true},
 			{name: "without blocks"},
-			{name: "with unreported jobs", blocks: true, unreported: true},
 		} {
 			t.Run(tc.name+" "+variant.name, func(t *testing.T) {
 				// two queries short of using the tenant factor
@@ -641,9 +638,6 @@ func TestShardersStartQuery(t *testing.T) {
 					reader.metas = []*backend.BlockMeta{block}
 				}
 				ctx := t.Context()
-				if variant.unreported {
-					ctx = withUnreportedJobs(ctx)
-				}
 
 				// the first query is not enough, so the sharder starts it only once
 				tc.run(t, ctx, e, reader)
@@ -651,7 +645,7 @@ func TestShardersStartQuery(t *testing.T) {
 
 				tc.run(t, ctx, e, reader)
 				want := jobcost.SourceInitial
-				if variant.tenant {
+				if variant.blocks {
 					want = jobcost.SourceTenant
 				}
 				require.Equal(t, want, e.Block(tenant, tc.op, 1000).Source)

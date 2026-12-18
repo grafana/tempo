@@ -1,7 +1,6 @@
 package frontend
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -87,15 +86,6 @@ func (w *queryBudgetChargeWare) RoundTrip(req pipeline.Request) (*http.Response,
 		budgetQuery.Refund(tenantID, cost)
 	}
 	return resp, err
-}
-
-// queryBudgetSettleOption returns a combiner option that settles the completed jobs of the query whose cell is on
-// ctx in its query budget, and does nothing else.
-func queryBudgetSettleOption(ctx context.Context) combiner.Option {
-	return combiner.WithJobInspectedBytesObserver(func(jobTenant string, inspectedBytes uint64, cost jobcost.Cost) {
-		// looked up for every job, because the query is admitted after the combiner is created
-		pipeline.BudgetQueryFromContext(ctx).Settle(jobTenant, cost, inspectedBytes)
-	})
 }
 
 // queryBudgetRejectedResponse is the response to a query that the query budget rejected.
