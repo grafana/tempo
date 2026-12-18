@@ -151,9 +151,10 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest, reqLevel
 			}
 		default:
 			rhsReq := ConditionOptional
-			if o.Op == OpAnd {
+			switch o.Op {
+			case OpAnd:
 				rhsReq = reqLevel
-			} else if o.Op == OpEqual {
+			case OpEqual:
 				if b, ok := l.Bool(); ok && b {
 					rhsReq = reqLevel
 				}
