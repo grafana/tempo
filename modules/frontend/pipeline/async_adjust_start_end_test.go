@@ -79,6 +79,10 @@ func TestAdjustStartEndWare(t *testing.T) {
 			"start": strconv.FormatInt(now.Add(-5*time.Minute).Unix(), 10),
 			"end":   strconv.FormatInt(now.Add(-1*time.Minute).Unix(), 10),
 		}, false},
+		{"start in same second as clamped end - seconds", false, map[string]string{
+			"start": strconv.FormatInt(now.Add(-defaultBuffer).Unix(), 10),
+			"end":   strconv.FormatInt(now.Add(defaultBuffer).Unix(), 10),
+		}, false},
 		{"only start - error", true, map[string]string{"start": "1234567890"}, true},
 		{"only end - error", true, map[string]string{"end": "1234567890"}, true},
 		{"invalid since - error", true, map[string]string{"since": "invalid-duration"}, true},
