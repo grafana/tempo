@@ -1145,8 +1145,6 @@ func (b *backendBlock) Fetch(ctx context.Context, req traceql.FetchSpansRequest,
 		return traceql.FetchSpansResponse{}, fmt.Errorf("conditions invalid: %w", err)
 	}
 
-	coalesceConditions(&req)
-
 	pf, rr, err := b.openForSearch(ctx, opts)
 	if err != nil {
 		return traceql.FetchSpansResponse{}, err
@@ -1674,7 +1672,22 @@ func (i *spansetIterator) Close() {
 //                                                            |
 //                                                            V
 
-func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
+func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (traceql.SpansetIterator, error) {
+	if shouldPruneRowGroups(req) {
+		return fetchWithRowGroupPruning[*traceql.Spanset](pf, rowGroups, req, dc, func(rgs []parquet.RowGroup) (*spansetIterator, error) {
+			return fetchRowGroups(ctx, req, pf, rgs, dc)
+		})
+	}
+	return fetchRowGroups(ctx, req, pf, rowGroups, dc)
+}
+
+func fetchRowGroups(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
+	// Coalesce a cloned slice after row-group pruning so collapsing `a = "x"` and
+	// `a != "x"` into OpNone neither discards the trace-required pruning predicate
+	// nor mutates the caller's slice across per-row-group iterations.
+	req.Conditions = slices.Clone(req.Conditions)
+	coalesceConditions(&req)
+
 	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllSpanRequired(), req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
