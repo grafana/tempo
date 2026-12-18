@@ -16,6 +16,7 @@ package parser
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -130,9 +131,8 @@ func labelNameRequiresQuoting(s string, unquotedUTF8Names bool) bool {
 	if s == "" {
 		return true
 	}
-	l := Lexer{unquotedUTF8Names: true}
 	for i, r := range s {
-		if (i == 0 && !l.isNameStart(r)) || (i > 0 && !l.isNameContinue(r)) {
+		if (i == 0 && !isNameStart(r)) || (i > 0 && !isNameContinue(r)) {
 			return true
 		}
 	}
@@ -160,7 +160,32 @@ func (node *BinaryExpr) returnBool() string {
 
 func (node *BinaryExpr) String() string {
 	matching := node.getMatchingStr()
-	return node.LHS.String() + " " + node.Op.String() + node.returnBool() + matching + " " + node.RHS.String()
+	return node.lhs().String() + " " + node.Op.String() + node.returnBool() + matching + " " + node.RHS.String()
+}
+
+// lhs returns the left operand to print, in parentheses if it is the base of
+// ^ and prints with a leading sign. ^ binds tighter than a unary sign, so a
+// bare +Inf ^ 2 or -x ^ 2 would parse back as the sign applied to the power.
+func (node *BinaryExpr) lhs() Expr {
+	if node.Op == POW && printsWithSign(node.LHS) {
+		return &ParenExpr{Expr: node.LHS}
+	}
+	return node.LHS
+}
+
+// printsWithSign reports whether e's String() may start with + or -. It errs
+// towards true: a NaN or a zero duration with the sign bit set gets harmless
+// parentheses.
+func printsWithSign(e Expr) bool {
+	switch e := e.(type) {
+	case *NumberLiteral:
+		return math.Signbit(e.Val) || math.IsInf(e.Val, 1)
+	case *UnaryExpr:
+		return true
+	case *StepInvariantExpr:
+		return printsWithSign(e.Expr)
+	}
+	return false
 }
 
 func (node *BinaryExpr) ShortString() string {
@@ -400,10 +425,9 @@ func (node *SubqueryExpr) getSubqueryTimeSuffix() string {
 
 func (node *NumberLiteral) String() string {
 	if node.Duration {
-		if node.Val < 0 {
-			return fmt.Sprintf("-%s", model.Duration(-node.Val*1e9).String())
-		}
-		return model.Duration(node.Val * 1e9).String()
+		// Round to whole milliseconds: Val is float64 seconds, so 1.001 is
+		// stored as 1.000999... and truncating would print (1s1ms) as (1s).
+		return (model.Duration(math.Round(node.Val*1000)) * model.Duration(time.Millisecond)).String()
 	}
 	return strconv.FormatFloat(node.Val, 'f', -1, 64)
 }
@@ -446,7 +470,12 @@ func (node *VectorSelector) String() string {
 		}
 	}
 	b := bytes.NewBuffer(make([]byte, 0, 1024))
-	b.WriteString(node.Name)
+	name := node.Name
+	if name != "" && !node.unquotedUTF8Names && !model.LegacyValidation.IsValidMetricName(name) {
+		labelStrings = append(labelStrings, labels.MetricName+"="+strconv.Quote(name))
+		name = ""
+	}
+	b.WriteString(name)
 	if len(labelStrings) != 0 {
 		b.WriteByte('{')
 		sort.Strings(labelStrings)

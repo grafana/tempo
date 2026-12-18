@@ -590,16 +590,19 @@ var (
 	PrometheusText1_0_0  ScrapeProtocol = "PrometheusText1.0.0"
 	OpenMetricsText0_0_1 ScrapeProtocol = "OpenMetricsText0.0.1"
 	OpenMetricsText1_0_0 ScrapeProtocol = "OpenMetricsText1.0.0"
-	OpenMetricsText2_0_0 ScrapeProtocol = "OpenMetricsText2.0.0"
-	UTF8NamesHeader      string         = model.EscapingKey + "=" + model.AllowUTF8
+	//nolint:revive // Allow for underscores.
+	OpenMetricsText2_0_0_rc ScrapeProtocol = "OpenMetricsText2.0.0-rc"
+	OpenMetricsText2_0_0    ScrapeProtocol = "OpenMetricsText2.0.0"
+	UTF8NamesHeader         string         = model.EscapingKey + "=" + model.AllowUTF8
 
 	ScrapeProtocolsHeaders = map[ScrapeProtocol]string{
-		PrometheusProto:      "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
-		PrometheusText0_0_4:  "text/plain;version=0.0.4",
-		PrometheusText1_0_0:  "text/plain;version=1.0.0",
-		OpenMetricsText0_0_1: "application/openmetrics-text;version=0.0.1",
-		OpenMetricsText1_0_0: "application/openmetrics-text;version=1.0.0",
-		OpenMetricsText2_0_0: "application/openmetrics-text;version=2.0.0",
+		PrometheusProto:         "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
+		PrometheusText0_0_4:     "text/plain;version=0.0.4",
+		PrometheusText1_0_0:     "text/plain;version=1.0.0",
+		OpenMetricsText0_0_1:    "application/openmetrics-text;version=0.0.1",
+		OpenMetricsText1_0_0:    "application/openmetrics-text;version=1.0.0",
+		OpenMetricsText2_0_0_rc: "application/openmetrics-text;version=2.0.0-rc",
+		OpenMetricsText2_0_0:    "application/openmetrics-text;version=2.0.0",
 	}
 
 	// DefaultScrapeProtocols is the set of scrape protocols that will be proposed
@@ -1525,6 +1528,9 @@ type RemoteWriteConfig struct {
 	// ProtobufMessage specifies the protobuf message to use against the remote
 	// receiver as specified in https://prometheus.io/docs/specs/remote_write_spec_2_0/
 	ProtobufMessage remoteapi.WriteMessageType `yaml:"protobuf_message,omitempty"`
+	// Mode specifies the optional Remote-Write 2.0 mode (e.g. "stateless", "stateless-st")
+	// as specified in https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
+	Mode remoteapi.WriteMode `yaml:"mode,omitempty"`
 	// FailedRequestLogging enables debug logging of remote write V2 request on send error.
 	FailedRequestLogging bool `yaml:"failed_request_logging,omitempty"`
 
@@ -1572,6 +1578,23 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := c.ProtobufMessage.Validate(); err != nil {
 		return fmt.Errorf("invalid protobuf_message value: %w", err)
 	}
+	c.Mode = c.Mode.Normalize()
+	if err := c.Mode.Validate(c.ProtobufMessage); err != nil {
+		return err
+	}
+	if c.Mode != remoteapi.WriteModeNone {
+		if c.ConvertNHCBToClassic {
+			return fmt.Errorf("convert_nhcb_to_classic cannot be enabled when remote_write mode is %q", c.Mode)
+		}
+		var raw map[string]any
+		if err := unmarshal(&raw); err != nil {
+			return err
+		}
+		if _, set := raw["send_native_histograms"]; set && !c.SendNativeHistograms {
+			return fmt.Errorf("send_native_histograms cannot be false when remote_write mode is %q", c.Mode)
+		}
+		c.SendNativeHistograms = true
+	}
 
 	// The UnmarshalYAML method of HTTPClientConfig is not being called because it's not a pointer.
 	// We cannot make it a pointer as the parser panics for inlined pointer structs.
@@ -1591,6 +1614,14 @@ func (c *RemoteWriteConfig) Validate(nameValidationScheme model.ValidationScheme
 	for _, rc := range c.WriteRelabelConfigs {
 		if err := rc.Validate(nameValidationScheme); err != nil {
 			return err
+		}
+	}
+	if nameValidationScheme == model.UnsetValidation {
+		nameValidationScheme = DefaultGlobalConfig.MetricNameValidationScheme
+	}
+	for _, ln := range c.QueueConfig.ShardByLabels {
+		if !nameValidationScheme.IsValidLabelName(string(ln)) {
+			return fmt.Errorf("invalid label name %q in remote write queue shard_by_labels", ln)
 		}
 	}
 
@@ -1674,6 +1705,16 @@ type QueueConfig struct {
 
 	// Samples older than the limit will be dropped.
 	SampleAgeLimit model.Duration `yaml:"sample_age_limit,omitempty"`
+
+	// EXPERIMENTAL: Optional list of label names used to assign series to shards
+	// instead of hashing by internal series reference ID. Series sharing the same
+	// values for these labels are grouped into buckets of up to
+	// max_samples_per_send series, improving batch locality and Remote Write 2.0
+	// symbol-table deduplication while striping large groups across shards. Series
+	// with only a subset of the specified labels are grouped by whichever
+	// specified labels are present; series with none of them fall back to sharding
+	// by series reference ID.
+	ShardByLabels model.LabelNames `yaml:"shard_by_labels,flow,omitempty"`
 }
 
 // Validate checks QueueConfig fields for invalid values.
@@ -1695,6 +1736,16 @@ func (c *QueueConfig) Validate() error {
 	}
 	if c.MaxBackoff < c.MinBackoff {
 		return errors.New("remote write queue max_backoff must not be less than min_backoff")
+	}
+	seenShardLabels := make(map[model.LabelName]struct{}, len(c.ShardByLabels))
+	for _, ln := range c.ShardByLabels {
+		if ln == "" {
+			return errors.New("remote write queue shard_by_labels must not contain empty label names")
+		}
+		if _, ok := seenShardLabels[ln]; ok {
+			return fmt.Errorf("duplicate label name %q in remote write queue shard_by_labels", ln)
+		}
+		seenShardLabels[ln] = struct{}{}
 	}
 	return nil
 }
