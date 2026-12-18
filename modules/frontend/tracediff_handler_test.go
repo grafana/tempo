@@ -97,53 +97,88 @@ func TestTraceDiffHandlerFetchTraceForDiff(t *testing.T) {
 	require.Equal(t, api.HeaderAcceptProtobuf, gotReq.Header.Get(api.HeaderAccept))
 }
 
-// a diff is admitted once by the query budget, and the jobs of both traces are reported and settled like the jobs
-// of trace by id queries
+// a diff is admitted once by the query budget, and the jobs of both traces are reported, settled and logged like
+// the jobs of trace by id queries, also if the diff fails after the jobs ran
 func TestTraceDiffHandlerReportsJobs(t *testing.T) {
 	const tenant = "test-tenant"
-	reg := prometheus.NewRegistry()
 
-	// the tenant is in debt, so the diff is rejected in dry run, once for both traces
-	budget := querybudget.New(testBudgetLimits{tenant: {querybudget.ModeDryRun, 1, 1000}}, reg)
-	budget.Admit([]string{tenant}, jobcost.OpTraceByID).Query.Charge(tenant, jobcost.Cost{Estimate: 5000})
+	traces := map[string]*tempopb.Trace{
+		"abc123": tempotest.MakeTrace(1, []byte("abc123")),
+		"def456": tempotest.MakeTrace(1, []byte("def456")),
+	}
+	// both traces fit into the limit, but not together
+	maxBytes := max(traces["abc123"].Size(), traces["def456"].Size())
 
-	estimator := jobcost.NewEstimator(jobcost.DefaultConfig())
-	reporter := newJobReporter(jobcost.OpTraceByID, estimator, newTestJobCostMetrics(estimator, reg))
+	for _, tc := range []struct {
+		name         string
+		maxBytes     int
+		expectedCode int
+		expectedLog  string
+	}{
+		{name: "diff", expectedCode: http.StatusOK, expectedLog: "err=null"},
+		{name: "combined input too large", maxBytes: maxBytes, expectedCode: http.StatusTooManyRequests, expectedLog: `err="rpc error: code = ResourceExhausted desc = trace diff input too large`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
 
-	inspected := map[string]uint64{"abc123": 300, "def456": 500}
-	tracePipeline := newQueryBudgetAdmitWare(budget, jobcost.OpTraceByID, false).Wrap(pipeline.AsyncRoundTripperFunc[combiner.PipelineResponse](func(req pipeline.Request) (pipeline.Responses[combiner.PipelineResponse], error) {
-		tracePath := req.HTTPRequest().URL.Path
-		traceID := tracePath[strings.LastIndex(tracePath, "/")+1:]
-		respBytes, err := proto.Marshal(&tempopb.TraceByIDResponse{
-			Trace:   tempotest.MakeTrace(1, []byte(traceID)),
-			Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: inspected[traceID]},
+			// the tenant is in debt, so the diff is rejected in dry run, once for both traces
+			budget := querybudget.New(testBudgetLimits{tenant: {querybudget.ModeDryRun, 1, 1000}}, reg)
+			budget.Admit([]string{tenant}, jobcost.OpTraceByID).Query.Charge(tenant, jobcost.Cost{Estimate: 5000})
+
+			estimator := jobcost.NewEstimator(jobcost.DefaultConfig())
+			reporter := newJobReporter(jobcost.OpTraceByID, estimator, newTestJobCostMetrics(estimator, reg))
+
+			inspected := map[string]uint64{"abc123": 300, "def456": 500}
+			tracePipeline := newQueryBudgetAdmitWare(budget, jobcost.OpTraceByID, false).Wrap(pipeline.AsyncRoundTripperFunc[combiner.PipelineResponse](func(req pipeline.Request) (pipeline.Responses[combiner.PipelineResponse], error) {
+				tracePath := req.HTTPRequest().URL.Path
+				traceID := tracePath[strings.LastIndex(tracePath, "/")+1:]
+				respBytes, err := proto.Marshal(&tempopb.TraceByIDResponse{
+					Trace:   traces[traceID],
+					Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: inspected[traceID]},
+				})
+				require.NoError(t, err)
+				return pipeline.NewAsyncResponse(traceDiffJobResponse{
+					resp: &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{api.HeaderContentType: []string{api.HeaderAcceptProtobuf}},
+						Body:       io.NopCloser(bytes.NewReader(respBytes)),
+					},
+					cost:   jobcost.Cost{Kind: jobcost.KindBlock, Base: 1, Estimate: 1000},
+					tenant: tenant,
+				}), nil
+			}))
+			o, err := overrides.NewOverrides(overrides.Config{
+				Defaults: overrides.Overrides{Global: overrides.GlobalOverrides{MaxBytesPerTrace: tc.maxBytes}},
+			}, nil, prometheus.NewRegistry())
+			require.NoError(t, err)
+			var logs bytes.Buffer
+			logger := log.NewLogfmtLogger(log.NewSyncWriter(&logs))
+			handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, reporter, nil, logger, nil), log.NewNopLogger(), noOpQueryTracker{})
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
+			req = req.WithContext(user.InjectOrgID(req.Context(), tenant))
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			require.Equal(t, tc.expectedCode, resp.Code)
+
+			labels := map[string]string{"tenant": tenant, "op": "traces"}
+			require.Equal(t, 1.0, counterValue(t, reg, "tempo_query_frontend_query_budget_rejected_queries_total", map[string]string{"tenant": tenant, "op": "traces", "mode": querybudget.ModeDryRun}))
+			require.Equal(t, 2000.0, counterValue(t, reg, "tempo_query_frontend_job_cost_estimated_bytes_total", labels))
+			require.Equal(t, 800.0, counterValue(t, reg, "tempo_query_frontend_job_cost_inspected_bytes_total", labels))
+			require.Equal(t, 1200.0, counterValue(t, reg, "tempo_query_frontend_query_budget_refunded_total", labels))
+
+			var responseLog string
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, `msg="trace diff response"`) {
+					require.Empty(t, responseLog, "a diff is logged once")
+					responseLog = line
+				}
+			}
+			for _, field := range []string{tc.expectedLog, "inspected_bytes=800", "estimated_bytes=2000", "query_budget=dry_run_rejected", "base_trace_id=abc123", "compare_trace_id=def456"} {
+				require.Contains(t, responseLog, field)
+			}
 		})
-		require.NoError(t, err)
-		return pipeline.NewAsyncResponse(traceDiffJobResponse{
-			resp: &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{api.HeaderContentType: []string{api.HeaderAcceptProtobuf}},
-				Body:       io.NopCloser(bytes.NewReader(respBytes)),
-			},
-			cost:   jobcost.Cost{Kind: jobcost.KindBlock, Base: 1, Estimate: 1000},
-			tenant: tenant,
-		}), nil
-	}))
-	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
-	require.NoError(t, err)
-	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, reporter, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
-
-	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
-	req = req.WithContext(user.InjectOrgID(req.Context(), tenant))
-	resp := httptest.NewRecorder()
-	handler.ServeHTTP(resp, req)
-	require.Equal(t, http.StatusOK, resp.Code)
-
-	traces := map[string]string{"tenant": tenant, "op": "traces"}
-	require.Equal(t, 1.0, counterValue(t, reg, "tempo_query_frontend_query_budget_rejected_queries_total", map[string]string{"tenant": tenant, "op": "traces", "mode": querybudget.ModeDryRun}))
-	require.Equal(t, 2000.0, counterValue(t, reg, "tempo_query_frontend_job_cost_estimated_bytes_total", traces))
-	require.Equal(t, 800.0, counterValue(t, reg, "tempo_query_frontend_job_cost_inspected_bytes_total", traces))
-	require.Equal(t, 1200.0, counterValue(t, reg, "tempo_query_frontend_query_budget_refunded_total", traces))
+	}
 }
 
 // traceDiffJobResponse is the response of a job with its cost and tenant.
@@ -162,6 +197,36 @@ func (r traceDiffJobResponse) Tenant() string               { return r.tenant }
 // testTraceDiffReporter returns a reporter of trace by id jobs that doesn't write to the metrics of the frontend.
 func testTraceDiffReporter() *jobReporter {
 	return newJobReporter(jobcost.OpTraceByID, nil, newTestJobCostMetrics(nil, prometheus.NewRegistry()))
+}
+
+// a trace that can't be diffed is returned with the error, for the bytes its jobs inspected
+func TestTraceDiffHandlerFetchTraceForDiffReturnsResponseWithError(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		resp        *tempopb.TraceByIDResponse
+		expectedErr error
+	}{
+		{
+			name:        "not found",
+			resp:        &tempopb.TraceByIDResponse{Trace: &tempopb.Trace{}, Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 123}},
+			expectedErr: errTraceDiffTraceNotFound,
+		},
+		{
+			name:        "partial",
+			resp:        &tempopb.TraceByIDResponse{Trace: tempotest.MakeTrace(1, []byte("abc123")), Status: tempopb.PartialStatus_PARTIAL, Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 123}},
+			expectedErr: errTraceDiffPartialTrace,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracePipeline := traceDiffTestPipeline(t, map[string]*tempopb.TraceByIDResponse{"abc123": tc.resp})
+			o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
+			require.NoError(t, err)
+
+			actual, err := fetchTraceForDiff(context.Background(), "test-tenant", api.TraceDiffTraceRequest{TraceID: "abc123"}, nil, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), log.NewNopLogger(), nil)
+			require.ErrorIs(t, err, tc.expectedErr)
+			require.Equal(t, uint64(123), actual.GetMetrics().GetInspectedBytes())
+		})
+	}
 }
 
 func traceDiffTestPipeline(t *testing.T, traces map[string]*tempopb.TraceByIDResponse) pipeline.AsyncRoundTripper[combiner.PipelineResponse] {
@@ -426,6 +491,33 @@ func TestTraceDiffHandlerDataAccessErrorReturnsBadRequest(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.Code)
 	require.Contains(t, resp.Body.String(), "policy rejected")
 	require.Positive(t, dataAccessController.callCount())
+}
+
+// a diff whose trace can't be fetched is logged once with the error
+func TestTraceDiffHandlerLogsFailedDiff(t *testing.T) {
+	tracePipeline := traceDiffTestPipeline(t, map[string]*tempopb.TraceByIDResponse{
+		"abc123": {Trace: tempotest.MakeTrace(1, []byte{0xab, 0xc1, 0x23})},
+	})
+	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	logger := log.NewLogfmtLogger(log.NewSyncWriter(&logs))
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, logger, nil), log.NewNopLogger(), noOpQueryTracker{})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
+	req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	require.Equal(t, http.StatusNotFound, resp.Code)
+
+	var responseLogs []string
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, `msg="trace diff response"`) {
+			responseLogs = append(responseLogs, line)
+		}
+	}
+	require.Len(t, responseLogs, 1)
+	require.Contains(t, responseLogs[0], `err="fetch compare trace:`)
 }
 
 func TestTraceDiffHandlerRejectsPartialTraces(t *testing.T) {
