@@ -1200,11 +1200,11 @@ func (c *scopedAttributeCollector) Result() *parquetquery.IteratorResult {
 	case len(c.strBuffer) > 1:
 		c.at.s = traceql.NewStaticStringArray(util.Clone(c.strBuffer))
 	case len(c.intBuffer) > 1:
-		c.at.s = traceql.NewStaticIntArray(c.intBuffer)
+		c.at.s = traceql.NewStaticIntArray(util.Clone(c.intBuffer))
 	case len(c.floatBuffer) > 1:
-		c.at.s = traceql.NewStaticFloatArray(c.floatBuffer)
+		c.at.s = traceql.NewStaticFloatArray(util.Clone(c.floatBuffer))
 	case len(c.boolBuffer) > 1:
-		c.at.s = traceql.NewStaticBooleanArray(c.boolBuffer)
+		c.at.s = traceql.NewStaticBooleanArray(util.Clone(c.boolBuffer))
 	default:
 		// Key existed, but its value did not match the pushed-down predicate.
 		c.at.s = traceql.StaticNil
