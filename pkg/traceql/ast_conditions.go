@@ -8,9 +8,36 @@ func (r RootExpr) extractConditions(request FetchSpansRequest) map[string]FetchS
 		if sp := r.BatchSpanProcessor[key]; sp != nil {
 			sp.extractConditions(&req)
 		}
+		req.fetchNilCheckedValues()
+		req.CoalesceConditions()
 		out[key] = req
 	}
 	return out
+}
+
+// fetchNilCheckedValues fetches the values of the attributes that are checked for nil, when spans can
+// be returned by other conditions. OpNotExists only marks the spans that are missing the attribute, so
+// a span that has it, but is returned for another condition, would look like it's missing it too.
+// With the values fetched, every span has either the value or the marker.
+func (f *FetchSpansRequest) fetchNilCheckedValues() {
+	if f.AllConditions {
+		return
+	}
+	for _, c := range f.Conditions {
+		if c.Op == OpNotExists && c.Attribute.Intrinsic == IntrinsicNone && !f.fetchesValues(c.Attribute) {
+			f.appendCondition(Condition{Attribute: c.Attribute, Op: OpNone})
+		}
+	}
+}
+
+// fetchesValues returns true if the request fetches every value of the attribute.
+func (f *FetchSpansRequest) fetchesValues(a Attribute) bool {
+	for _, c := range f.Conditions {
+		if c.Attribute == a && c.Op == OpNone && len(c.Operands) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (f SpansetFilter) extractConditions(request *FetchSpansRequest) {
@@ -25,7 +52,7 @@ func (f SpansetFilter) extractConditions(request *FetchSpansRequest) {
 		}
 
 		for _, c := range request.Conditions {
-			if c.Attribute.Intrinsic != IntrinsicNone && c.Op == OpNone {
+			if c.Op == OpNone && isMatchAllIntrinsic(c.Attribute.Intrinsic) {
 				// A different match-all intrinsic is already present.
 				return
 			}
@@ -55,7 +82,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 		switch r := o.RHS.(type) {
 		case Static:
 			switch {
-			case (o.RHS.(Static).Type == TypeNil && o.Op == OpNotEqual) || !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
+			case !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
 				request.appendCondition(Condition{
 					Attribute: l,
 					Op:        OpNone,
@@ -101,7 +128,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 			return // if both are Static, don't need to send any conditions
 		case Attribute:
 			switch {
-			case (o.LHS.(Static).Type == TypeNil && o.Op == OpNotEqual) || !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
+			case !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
 				request.appendCondition(Condition{
 					Attribute: r,
 					Op:        OpNone,
@@ -131,8 +158,6 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 }
 
 func (o UnaryOperation) extractConditions(request *FetchSpansRequest) {
-	// TODO when Op is Not we should just either negate all inner Operands or just fetch the columns with OpNone
-
 	switch expr := o.Expression.(type) {
 	case Attribute:
 		switch o.Op {
@@ -147,8 +172,61 @@ func (o UnaryOperation) extractConditions(request *FetchSpansRequest) {
 			expr.extractConditions(request)
 		}
 	default:
+		if o.Op == OpNot {
+			o.extractForcedOpNone(request)
+			return
+		}
 		expr.extractConditions(request)
 	}
+}
+
+// extractForcedOpNone extracts the conditions for a negation that the demorgan rewrite
+// could not eliminate. Pushing the inner predicates down as-is would return exactly the spans
+// that the negation excludes, so the columns are fetched without filtering and the engine
+// evaluates the negation itself. Existence checks flip directly between OpExists and OpNotExists;
+// when AllConditions is false, fetchNilCheckedValues appends the matching OpNone fetch.
+func (o UnaryOperation) extractForcedOpNone(request *FetchSpansRequest) {
+	inner := &FetchSpansRequest{}
+	o.Expression.extractConditions(inner)
+
+	// Requiring every condition drops spans that the negation can match when an attribute is
+	// missing (e.g. !(.a > 1 && .b > 1) or !!(.a > 1 || .b > 1)).
+	allConditions := !needsOptionalConditions(o.Expression, true)
+
+	for _, c := range inner.Conditions {
+		if c.Attribute.Intrinsic == IntrinsicNone {
+			if op, ok := flipExistsOp(c.Op); ok {
+				request.appendCondition(Condition{Attribute: c.Attribute, Op: op})
+				continue
+			}
+		}
+		// The operands aren't used to filter. They tell the fetch layer which value types the
+		// engine can compare, so it can skip the others.
+		request.appendCondition(Condition{
+			Attribute: c.Attribute,
+			Op:        OpNone,
+			Operands:  c.Operands,
+		})
+	}
+	request.AllConditions = request.AllConditions && allConditions
+}
+
+// needsOptionalConditions reports whether e (under the given negation parity) can match a span
+// when one of its referenced attributes is missing, requiring AllConditions to be false.
+func needsOptionalConditions(e FieldExpression, negated bool) bool {
+	switch e := e.(type) {
+	case *BinaryOperation:
+		if (e.Op == OpAnd && negated) || (e.Op == OpOr && !negated) {
+			return true
+		}
+		return needsOptionalConditions(e.LHS, negated) || needsOptionalConditions(e.RHS, negated)
+	case UnaryOperation:
+		if e.Op == OpNot {
+			return needsOptionalConditions(e.Expression, !negated)
+		}
+		return needsOptionalConditions(e.Expression, negated)
+	}
+	return false
 }
 
 func (s Static) extractConditions(*FetchSpansRequest) {

@@ -74,6 +74,58 @@ func (op Operator) isBoolean() bool {
 		op == OpRegexMatchNone
 }
 
+// isOrdering returns true for the ordering comparison operators (<, <=, >, >=).
+func (op Operator) isOrdering() bool {
+	switch op {
+	case OpGreater, OpGreaterEqual, OpLess, OpLessEqual:
+		return true
+	}
+	return false
+}
+
+// complement returns the opposite comparison operator and true, or (OpNone, false) if op is not a comparison.
+func (op Operator) complement() (comp Operator, ok bool) {
+	switch op {
+	case OpEqual:
+		return OpNotEqual, true
+	case OpNotEqual:
+		return OpEqual, true
+	case OpRegex:
+		return OpNotRegex, true
+	case OpNotRegex:
+		return OpRegex, true
+	case OpIn:
+		return OpNotIn, true
+	case OpNotIn:
+		return OpIn, true
+	case OpRegexMatchAny:
+		return OpRegexMatchNone, true
+	case OpRegexMatchNone:
+		return OpRegexMatchAny, true
+	case OpLess:
+		return OpGreaterEqual, true
+	case OpLessEqual:
+		return OpGreater, true
+	case OpGreater:
+		return OpLessEqual, true
+	case OpGreaterEqual:
+		return OpLess, true
+	}
+	return OpNone, false
+}
+
+// flipExistsOp returns the opposite existence operator (OpExists <-> OpNotExists) and true,
+// or (OpNone, false) if op is neither OpExists nor OpNotExists.
+func flipExistsOp(op Operator) (flipped Operator, ok bool) {
+	switch op {
+	case OpExists:
+		return OpNotExists, true
+	case OpNotExists:
+		return OpExists, true
+	}
+	return OpNone, false
+}
+
 func (op Operator) binaryTypesValid(lhsT StaticType, rhsT StaticType) bool {
 	return binaryTypeValid(op, lhsT) && binaryTypeValid(op, rhsT)
 }

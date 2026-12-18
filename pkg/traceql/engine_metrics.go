@@ -1284,10 +1284,15 @@ func optimize(req *FetchSpansRequest) {
 		return
 	}
 
-	// Unscoped attributes like .foo require the second pass to evaluate
+	// Unscoped attributes like .foo require the second pass to evaluate.
+	// OpNone conditions fetch values without filtering (except IntrinsicSpanStartTime,
+	// which is the match-all placeholder for `{}`), so they also require the second pass.
 	for _, c := range req.Conditions {
 		if c.Attribute.Scope == AttributeScopeNone && c.Attribute.Intrinsic == IntrinsicNone {
 			// Unscoped (non-intrinsic) attribute
+			return
+		}
+		if c.Op == OpNone && c.Attribute.Intrinsic != IntrinsicSpanStartTime {
 			return
 		}
 	}

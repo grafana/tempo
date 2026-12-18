@@ -873,14 +873,72 @@ func TestOptimizeFetchSpansRequest(t *testing.T) {
 			input: FetchSpansRequest{
 				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code")},
+					{
+						Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"),
+						Op:        OpEqual,
+						Operands:  Operands{NewStaticInt(200)},
+					},
 				},
 				SecondPass: secondPass,
 			},
 			expected: FetchSpansRequest{
 				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code")},
+					{
+						Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"),
+						Op:        OpEqual,
+						Operands:  Operands{NewStaticInt(200)},
+					},
+				},
+			},
+		},
+		{
+			name: "OpNone on intrinsic cannot eliminate second pass",
+			input: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{Attribute: IntrinsicDurationAttribute, Op: OpNone},
+				},
+				SecondPass: secondPass,
+			},
+			expected: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{Attribute: IntrinsicDurationAttribute, Op: OpNone},
+				},
+				SecondPass: secondPass,
+			},
+		},
+		{
+			name: "OpNone on scoped non-intrinsic cannot eliminate second pass",
+			input: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), Op: OpNone},
+				},
+				SecondPass: secondPass,
+			},
+			expected: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), Op: OpNone},
+				},
+				SecondPass: secondPass,
+			},
+		},
+		{
+			name: "OpNone on IntrinsicSpanStartTime can eliminate second pass",
+			input: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{Attribute: IntrinsicSpanStartTimeAttribute, Op: OpNone},
+				},
+				SecondPass: secondPass,
+			},
+			expected: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{Attribute: IntrinsicSpanStartTimeAttribute, Op: OpNone},
 				},
 			},
 		},

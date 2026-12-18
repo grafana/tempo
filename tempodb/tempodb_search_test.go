@@ -52,6 +52,7 @@ func TestSearchCompleteBlock(t *testing.T) {
 				searchRunner,
 				traceQLRunner,
 				traceQLNilRunner,
+				traceQLNegationRunner,
 				advancedTraceQLRunner,
 				groupTraceQLRunner,
 				traceQLStructural,
@@ -272,10 +273,6 @@ func advancedTraceQLRunner(t *testing.T, wantTr *tempopb.Trace, wantMeta *tempop
 		// groupin' (.foo is a known attribute that is the same on both spans)
 		{Query: "{} | by(span.foo) | count() = 2"},
 		{Query: "{} | by(resource.service.name) | count() = 1"},
-		// Attribute == nil (current work-around version)
-		{Query: "{} | select(.missing) | { !(.missing != nil)}"},
-		{Query: "{} | select(span.missing) | { !(span.missing != nil)}"},
-		{Query: "{} | select(resource.missing) | { !(resource.missing != nil)}"},
 		// search by traceID
 		{Query: fmt.Sprintf(`{trace:id="%s"}`, wantMeta.TraceID)},
 		{Query: "{ .numericString > ``}"}, // String comparison that was previously broken
@@ -364,11 +361,20 @@ func traceQLNilRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.TraceSea
 
 	searchesThatMatch = append(searchesThatMatch, []*tempopb.SearchRequest{
 		{Query: "{ resource.service.name = `MyService` && instrumentation.foobar=nil }"},
+		{Query: "{ event:name = `event name` && event.foobar=nil }"},
+		{Query: "{ event:name = `event name` && (event.exception.message != `random error` || event.foobar=nil) }"},
+		{Query: "{ link.relation = `child-of` && link.foobar=nil }"},
+		{Query: "{ link.relation = `child-of` && (link.relation != `child-of` || link.foobar=nil) }"},
 	}...)
 
 	searchesThatDontMatch := []*tempopb.SearchRequest{
 		{Query: "{ resource.service.name = `MyService` && resource.bat=nil }"},
 		{Query: "{ span:name = `RootSpan` && span.foo=nil }"},
+		{Query: "{ event:name = `event name` && event.exception.message=nil }"},
+		{Query: "{ event:name = `event name` && event.event-dedicated.01=nil }"},
+		{Query: "{ event:name = `event name` && (event.exception.message != `random error` || event.exception.message=nil) }"},
+		{Query: "{ link.relation = `child-of` && link.relation=nil }"},
+		{Query: "{ link.relation = `child-of` && (link.relation != `child-of` || link.relation=nil) }"},
 	}
 
 	for _, req := range searchesThatMatch {
@@ -389,6 +395,269 @@ func traceQLNilRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.TraceSea
 		require.NoError(t, err, "search request: %+v", req)
 		require.Nil(t, actualForExpectedMeta(wantMeta, res), "search request: %v", req)
 	}
+}
+
+// traceQLNegationRunner checks that negated expressions return the right traces from storage. The expected
+// trace has 4 spans: MySpan and RootSpan have span.foo = "Bar", and all spans last 1s except RootSpan which
+// lasts 2s. Like NULL in SQL, a comparison with a missing attribute doesn't match, and neither does its
+// negation, except for nil checks.
+//
+// The demorgan rewrite is an optimization, so every search runs with and without it and must return the same.
+func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.TraceSearchMetadata, _, _ []*tempopb.SearchRequest, meta *backend.BlockMeta, r Reader, _ common.BackendBlock) {
+	var (
+		ctx     = context.Background()
+		e       = traceql.NewEngine()
+		opts    = common.DefaultSearchOptions()
+		fetcher = traceql.NewSpansetFetcherWrapperBoth(
+			func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansResponse, error) {
+				return r.Fetch(ctx, meta, req, opts)
+			},
+			func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansOnlyResponse, error) {
+				return r.FetchSpans(ctx, meta, req, opts)
+			},
+		)
+	)
+
+	searchesThatMatch := []*tempopb.SearchRequest{
+		// negations of intrinsics
+		{Query: `{ !(name = "MySpan") }`},
+		{Query: `{ !(name = "MySpan" || name = "RootSpan") }`},
+		{Query: `{ !(name =~ "My.*" || name =~ "Root.*") }`},
+		{Query: `{ !(duration > 1s) }`},
+		{Query: `{ !(resource.service.name = "MyService") }`},
+		{Query: `{ resource.service.name = "RootService" && !(name = "MySpan") }`},
+		// the negation and its flipped comparison are equal
+		{Query: `{ name = "MySpan" && !(name != "MySpan") }`},
+		{Query: `{ name = "MySpan" && !(name = "RootSpan") }`},
+		// negations of attributes. Spans without span.foo don't match, as for the comparison
+		{Query: `{ !(span.foo = "x") }`},
+		{Query: `{ !(span.foo != "Bar") }`},
+		{Query: `{ span.foo != "x" }`},
+		{Query: `{ !(span.foo > "x") }`},
+		{Query: `{ !(span.foo =~ "x.*") }`},
+		{Query: `{ !(span.foo = "x" && span.missing = "y") }`}, // false && unknown is false
+		{Query: `{ span.foo = "Bar" && !(span.foo = "x") }`},
+		// dedicated columns
+		{Query: `{ !(span.span-dedicated.01 = "does-not-exist") }`},
+		{Query: `{ !(resource.res-dedicated.01 = "does-not-exist") }`},
+		// or: true || unknown is true, so the other spans match too
+		{Query: `{ span.foo = "Bar" || !(span.foo = "Bar") }`},
+		{Query: `{ !(span.foo = "x") || span.missing = "y" }`},
+		{Query: `{ !(span.foo = "x") || !(span.foo = "y") }`},
+		{Query: `{ !(span.foo = "x" || span.foo = "y") }`},
+		{Query: `{ !(name = "MySpan") || !(name = "RootSpan") }`},
+		{Query: `{ !(span.foo = "Bar") || span.foo = nil }`},
+		// nil checks match missing attributes
+		{Query: `{ !(span.foo != nil) }`},
+		{Query: `{ !(span.foo = nil) }`},
+		{Query: `{ !(span.missing != nil) }`},
+		{Query: `{ !(!(span.foo = nil)) }`},
+		{Query: `{ span.foo = nil || span.foo != "x" }`},
+		// the nil check isn't lost when the same attribute is also fetched unfiltered
+		{Query: `{ span.foo = nil || span.foo = span.bar }`},
+		// not flippable, and neither attribute needs to exist for the negation to be true
+		{Query: `{ !(span.http.status_code > 1000 && span.missing != nil) }`},
+
+		{Query: `{ !(span.foo = nil || span.foo = "x") && span.foo != nil }`},
+
+		// negations that are equivalent to a comparison that matches
+		{Query: `{ !(span.http.status_code != 500) }`},
+		{Query: `{ !(span.foo = "x" || span.foo != "Bar") }`},
+		{Query: `{ !(kind = unspecified && kind != unspecified) }`},
+		{Query: `{ !(!(span.foo = "Bar") || !(span.foo = "Bar")) }`},
+
+		// every operator that is flipped
+		{Query: `{ !(span.http.status_code = 400) }`},
+		{Query: `{ !(span.foo !~ "Ba.*") }`},
+		{Query: `{ !(span.foo =~ "x.*" || span.foo =~ "y.*") }`},
+		{Query: `{ !(span.foo != "x" && span.foo != "Bar") }`},
+		// ordering operators of intrinsics that are flipped
+		{Query: `{ !(duration >= 2s) }`},
+		{Query: `{ !(duration > 2s) }`},
+		{Query: `{ !(duration < 1s) }`},
+		{Query: `{ !(duration <= 999ms) }`},
+		{Query: `{ !(duration != 1s) }`},
+		{Query: `{ !(kind = client) }`},
+		{Query: `{ !(status = error) }`},
+		{Query: `{ !(statusMessage = "x") }`},
+		{Query: `{ !(rootName = "x") }`},
+		{Query: `{ !(rootServiceName =~ "x.*") }`},
+		{Query: `{ !(traceDuration < 1s) }`},
+		{Query: `{ !(instrumentation:name = "scope-1") }`},
+		{Query: `{ !(instrumentation:name != "scope-1") }`},
+		// ordering operators of attributes, which may be arrays and aren't flipped
+		{Query: `{ !(span.http.status_code > 600) }`},
+		{Query: `{ !(span.http.status_code >= 501) }`},
+		{Query: `{ !(span.http.status_code < 500) }`},
+		{Query: `{ !(span.http.status_code <= 499) }`},
+		{Query: `{ !(span.foo > "Z") }`},
+		// the other types
+		{Query: `{ !(span.child = false) }`},
+		{Query: `{ !(resource.cluster = "x") }`},
+		{Query: `{ !(.foo = "x") }`},
+		{Query: `{ !(.cluster = "x") }`},
+		// not flippable: two attributes and expressions
+		{Query: `{ !(span.foo = span.http.method) }`},
+		{Query: `{ !(span.http.status_code * 2 > 5000) }`},
+		// double negation
+		{Query: `{ !(!(span.foo = "Bar")) }`},
+		{Query: `{ !(!(span.foo != "x")) }`},
+		{Query: `{ !(!(span.foo = "x") && !(span.foo = "Bar")) }`},
+		{Query: `{ !(!(span.http.status_code > 400 || span.missing > 1)) }`},
+		// nested, with some of the comparisons not flippable
+		{Query: `{ !(span.foo = "x" && (span.http.status_code > 1000 || name = "MySpan")) }`},
+		{Query: `{ !(name = "MySpan" || span.foo > "Z") }`},
+		{Query: `{ !(name = "MySpan" && span.http.status_code > 1000) }`},
+		{Query: `{ !(span.foo != nil && span.foo = "x") }`},
+		{Query: `{ !(span.foo != nil || span.http.status_code != nil) }`},
+		{Query: `{ !(span.foo = nil && span.http.status_code = nil) }`},
+		// the engine evaluates what is not pushed down, for a span that matches another condition
+		{Query: `{ (span.foo != "x" || span.http.status_code = 500) && name = "RootSpan" }`},
+		{Query: `{ (!(span.foo = "x") || span.http.status_code = 500) && name = "RootSpan" }`},
+		// aggregates
+		{Query: `{ !(span.foo = "x") } | count() = 2`},
+		{Query: `{ !(name = "MySpan") } | count() = 3`},
+		{Query: `{ !(span.http.status_code > 600) } | count() = 1`},
+		// MySpan has span.foo and is fetched for the duration, which doesn't match
+		{Query: `{ span.foo = nil || duration * 2 > 3s } | count() = 3`},
+		{Query: `{ !(span.foo != nil) || duration * 2 > 3s } | count() = 3`},
+		// the attribute has a different type than the value it's compared to
+		{Query: `{ !(span.foo = 5) || span.foo = "Bar" }`},
+	}
+	searchesThatDontMatch := []*tempopb.SearchRequest{
+		// a span can't both match and not match
+		{Query: `{ name = "MySpan" && !(name = "MySpan") }`},
+		{Query: `{ resource.service.name = "RootService" && !(name = "RootSpan") }`},
+		// spans without the attribute match neither the comparison nor its negation
+		{Query: `{ !(span.foo = "Bar") }`},
+		{Query: `{ !(span.foo != "x") }`},
+		{Query: `{ !(span.foo < "x") }`},
+		{Query: `{ !(span.foo =~ "Ba.*") }`},
+		{Query: `{ !(span.span-dedicated.01 =~ ".*") }`},
+		{Query: `{ !(resource.res-dedicated.01 =~ ".*") }`},
+		{Query: `{ !(span.missing = "x") }`},
+		{Query: `{ !(span.missing != "x") }`},
+		{Query: `{ !(span.foo = "x" || span.missing = "y") }`}, // unknown || false is unknown
+		{Query: `{ !(span.foo = "Bar" || span.missing = "y") }`},
+		{Query: `{ span.foo != nil && !(span.foo != nil) }`},
+		// or: unknown || false is unknown, and unknown || unknown too
+		{Query: `{ span.missing = "x" || !(span.missing = "x") }`},
+		{Query: `{ span.foo != "Bar" || !(span.foo = "Bar") }`},
+		{Query: `{ !(span.foo = "Bar" || span.foo = "x") }`},
+		{Query: `{ !(span.foo != "Bar" || span.missing = "y") }`},
+		{Query: `{ !(span.foo = "Bar" || span.foo = nil) }`},
+
+		// every operator that is flipped
+		{Query: `{ !(span.http.status_code = 500) }`},
+		{Query: `{ !(span.foo !~ "x.*") }`},
+		{Query: `{ !(span.foo !~ "x.*" && span.foo !~ "y.*") }`},
+		{Query: `{ !(duration <= 2s) }`},
+		{Query: `{ !(duration >= 1s) }`},
+		{Query: `{ !(traceDuration > 1s) }`},
+		{Query: `{ !(rootName = "RootSpan") }`},
+		{Query: `{ !(instrumentation:name = "scope-1") && instrumentation:name = "scope-1" }`},
+		// ordering operators of attributes
+		{Query: `{ !(span.http.status_code > 400) }`},
+		{Query: `{ !(span.http.status_code <= 500) }`},
+		{Query: `{ !(span.foo >= "Bar") }`},
+		// the other types
+		{Query: `{ !(span.child = true) }`},
+		{Query: `{ !(span.child != false) }`},
+		{Query: `{ !(resource.cluster = "MyCluster") }`},
+		{Query: `{ !(.foo = "Bar") }`},
+		// not flippable: two attributes and expressions
+		{Query: `{ !(span.foo = span.foo) }`},
+		{Query: `{ !(span.http.status_code + 1 > 100) }`},
+		// double negation
+		{Query: `{ !(!(span.foo = "x")) }`},
+		{Query: `{ !(!(span.foo != "Bar")) }`},
+		// nested, with some of the comparisons not flippable
+		{Query: `{ !(name = "MySpan" || span.http.status_code > 1000) }`},
+		{Query: `{ !(span.foo = "Bar" && span.http.status_code > 400) }`},
+		{Query: `{ !(span.foo != nil && span.http.status_code != nil) && span.foo = "Bar" && span.http.status_code != nil }`},
+		// the engine evaluates what is not pushed down, for a span that matches another condition
+		{Query: `{ (span.foo != "x" || span.http.status_code = 500) && name = "BrokenSpan" }`},
+		{Query: `{ (!(span.foo = "x") || span.http.status_code = 500) && name = "BrokenSpan" }`},
+		{Query: `{ (span.foo != "x" || span.bar = "x") && name = "BrokenSpan" }`},
+		// aggregates
+		{Query: `{ !(span.foo = "x") } | count() = 3`},
+		{Query: `{ !(name = "MySpan") } | count() = 2`},
+		{Query: `{ !(span.http.status_code > 400) } | count() > 0`},
+		// the attribute has a different type than the value it's compared to. The comparison is unknown,
+		// and so is its negation.
+		{Query: `{ !(span.foo = 5) }`},
+		{Query: `{ !(span.foo != 5) }`},
+		{Query: `{ !(span.http.status_code = "500") }`},
+		{Query: `{ !(span.http.status_code != "500") }`},
+		{Query: `{ !(span.foo = "Bar" && span.foo = 5) }`},
+		{Query: `{ !(span.foo = 5 && span.foo = "Bar") }`},
+		{Query: `{ !(span.foo = 5 || span.foo = "x") }`},
+	}
+
+	modes := []struct {
+		name  string
+		copts []traceql.CompileOption
+	}{
+		{"demorgan", nil},
+		{"no demorgan", []traceql.CompileOption{traceql.WithSkipOptimization(traceql.TransformationDeMorgan)}},
+	}
+
+	// search returns the matching spans of every trace, so that the modes can be compared exactly. It
+	// returns nil if the query isn't supported.
+	search := func(req *tempopb.SearchRequest, copts []traceql.CompileOption) (spans []string, wantFound, ok bool) {
+		all := &tempopb.SearchRequest{Query: req.Query, Limit: 10_000, SpansPerSpanSet: 100}
+		res, err := e.ExecuteSearch(ctx, all, fetcher, copts...)
+		if errors.Is(err, util.ErrUnsupported) {
+			return nil, false, false
+		}
+		require.NoError(t, err, "search request: %+v", req)
+
+		for _, tr := range res.Traces {
+			for _, ss := range tr.SpanSets {
+				for _, sp := range ss.Spans {
+					spans = append(spans, tr.TraceID+"/"+sp.SpanID)
+				}
+			}
+		}
+		sort.Strings(spans)
+		return spans, actualForExpectedMeta(wantMeta, res) != nil, true
+	}
+
+	// the spans per mode and query
+	got := make(map[string]map[string][]string, len(modes))
+	for _, mode := range modes {
+		got[mode.name] = map[string][]string{}
+
+		t.Run(mode.name, func(t *testing.T) {
+			for _, req := range searchesThatMatch {
+				spans, found, ok := search(req, mode.copts)
+				if !ok {
+					continue
+				}
+				assert.True(t, found, "search request: %v", req)
+				got[mode.name][req.Query] = spans
+			}
+
+			for _, req := range searchesThatDontMatch {
+				spans, found, ok := search(req, mode.copts)
+				if !ok {
+					continue
+				}
+				assert.False(t, found, "search request: %v", req)
+				got[mode.name][req.Query] = spans
+			}
+		})
+	}
+
+	// The rewrite is an optimization, so it can't change the spans that are returned.
+	t.Run("same results", func(t *testing.T) {
+		base := modes[0].name
+		for _, mode := range modes[1:] {
+			for query, want := range got[base] {
+				require.Equal(t, want, got[mode.name][query], "%s and %s differ for %s", base, mode.name, query)
+			}
+		}
+	})
 }
 
 func sortSearchResultsForTesting(traces []*tempopb.TraceSearchMetadata) {
@@ -2831,6 +3100,177 @@ func TestSearchByShortTraceID(t *testing.T) {
 			for _, spanSet := range actual.SpanSets {
 				for _, span := range spanSet.Spans {
 					require.NotEqual(t, spanID, span.SpanID)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchLiteralNilStringValues(t *testing.T) {
+	dc := backend.DedicatedColumns{
+		{Scope: backend.DedicatedColumnScopeSpan, Name: "dedicated", Type: backend.DedicatedColumnTypeString},
+	}
+
+	const (
+		spanNilID     = "0000000000000001"
+		spanOtherID   = "0000000000000002"
+		spanMissingID = "0000000000000003"
+	)
+
+	traceID := test.ValidTraceID(nil)
+	tr := &tempopb.Trace{
+		ResourceSpans: []*v1.ResourceSpans{
+			{
+				Resource: &v1_resource.Resource{
+					Attributes: []*v1_common.KeyValue{
+						tempopb.MakeKeyValueStringPtr("service.name", "svc"),
+						tempopb.MakeKeyValueStringPtr("shadow", "aaa"),
+					},
+				},
+				ScopeSpans: []*v1.ScopeSpans{
+					{
+						Spans: []*v1.Span{
+							{
+								TraceId:           traceID,
+								SpanId:            []byte{0, 0, 0, 0, 0, 0, 0, 1},
+								Name:              "nil",
+								StartTimeUnixNano: uint64(10 * time.Second),
+								EndTimeUnixNano:   uint64(11 * time.Second),
+								Attributes: []*v1_common.KeyValue{
+									tempopb.MakeKeyValueStringPtr("foo", "nil"),
+									tempopb.MakeKeyValueStringPtr("dedicated", "nil"),
+									tempopb.MakeKeyValueStringPtr("shadow", "ccc"),
+								},
+							},
+							{
+								TraceId:           traceID,
+								SpanId:            []byte{0, 0, 0, 0, 0, 0, 0, 2},
+								Name:              "other",
+								StartTimeUnixNano: uint64(10 * time.Second),
+								EndTimeUnixNano:   uint64(11 * time.Second),
+								Attributes: []*v1_common.KeyValue{
+									tempopb.MakeKeyValueStringPtr("foo", "other"),
+									tempopb.MakeKeyValueStringPtr("dedicated", "other"),
+									tempopb.MakeKeyValueStringPtr("shadow", "ccc"),
+								},
+							},
+							{
+								TraceId:           traceID,
+								SpanId:            []byte{0, 0, 0, 0, 0, 0, 0, 3},
+								Name:              "missing",
+								StartTimeUnixNano: uint64(10 * time.Second),
+								EndTimeUnixNano:   uint64(11 * time.Second),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		query string
+		want  []string
+	}{
+		{`{ name = "nil" }`, []string{spanNilID}},
+		{`{ span:name = "nil" }`, []string{spanNilID}},
+		{`{ name != "nil" }`, []string{spanOtherID, spanMissingID}},
+		{`{ !(name = "nil") }`, []string{spanOtherID, spanMissingID}},
+		{`{ span.foo = "nil" }`, []string{spanNilID}},
+		{`{ span.foo != "nil" }`, []string{spanOtherID}},
+		{`{ !(span.foo = "nil") }`, []string{spanOtherID}},
+		{`{ span.foo = nil }`, []string{spanMissingID}},
+		{`{ span.foo != nil }`, []string{spanNilID, spanOtherID}},
+		{`{ .foo = "nil" }`, []string{spanNilID}},
+		{`{ span.dedicated = "nil" }`, []string{spanNilID}},
+		{`{ span.dedicated != "nil" }`, []string{spanOtherID}},
+		{`{ !(span.dedicated = "nil") }`, []string{spanOtherID}},
+		{`{ span.dedicated = nil }`, []string{spanMissingID}},
+		{`{ span.dedicated != nil }`, []string{spanNilID, spanOtherID}},
+		// mismatch tombstone must prevent fallback to resource.shadow="aaa" when span.shadow="ccc"
+		{`{ .shadow = "aaa" }`, []string{spanMissingID}},
+		{`{ .shadow = "aaa" || resource.shadow = "bbb" }`, []string{spanMissingID}},
+		// OpNotExists StaticNil on span must NOT prevent fallback to resource.shadow="aaa"
+		{`{ span.shadow = nil && .shadow = "aaa" }`, []string{spanMissingID}},
+	}
+
+	for _, v := range encoding.AllEncodingsForWrites() {
+		blockVersion := v.Version()
+		t.Run(blockVersion, func(t *testing.T) {
+			tempDir := t.TempDir()
+			r, w, c, err := New(testingConfig(tempDir, blockVersion, dc), nil, log.NewNopLogger())
+			require.NoError(t, err)
+
+			err = c.EnableCompaction(t.Context(), testingCompactorConfig, &mockSharder{}, &mockOverrides{})
+			require.NoError(t, err)
+			r.EnablePolling(t.Context(), &mockJobSharder{})
+
+			wal := w.WAL()
+			meta := &backend.BlockMeta{BlockID: backend.NewUUID(), TenantID: testTenantID, DedicatedColumns: dc}
+			head, err := wal.NewBlock(meta, model.CurrentEncoding)
+			require.NoError(t, err)
+
+			dec := model.MustNewSegmentDecoder(model.CurrentEncoding)
+			b1, err := dec.PrepareForWrite(tr, 10, 11)
+			require.NoError(t, err)
+			b2, err := dec.ToObject([][]byte{b1})
+			require.NoError(t, err)
+			require.NoError(t, head.Append(traceID, b2, 10, 11, true))
+
+			block, err := w.CompleteBlock(t.Context(), head)
+			require.NoError(t, err)
+
+			fetcher := traceql.NewSpansetFetcherWrapperBoth(
+				func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansResponse, error) {
+					return block.Fetch(ctx, req, common.DefaultSearchOptions())
+				},
+				func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansOnlyResponse, error) {
+					return block.FetchSpans(ctx, req, common.DefaultSearchOptions())
+				},
+			)
+
+			for _, tc := range testCases {
+				for _, skipDeMorgan := range []bool{false, true} {
+					name := tc.query
+					var opts []traceql.CompileOption
+					if skipDeMorgan {
+						name += "/no demorgan"
+						opts = append(opts, traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
+					}
+					t.Run(name, func(t *testing.T) {
+						res, err := traceql.NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{Query: tc.query, Limit: 20, SpansPerSpanSet: 20}, fetcher, opts...)
+						require.NoError(t, err)
+
+						var got []string
+						for _, trace := range res.Traces {
+							for _, ss := range trace.SpanSets {
+								for _, sp := range ss.Spans {
+									got = append(got, sp.SpanID)
+								}
+							}
+						}
+						require.ElementsMatch(t, tc.want, got)
+
+						if blockVersion == vparquet5.VersionString {
+							req := &tempopb.QueryRangeRequest{
+								Query: tc.query + " | count_over_time()",
+								Start: uint64(1 * time.Second),
+								End:   uint64(16 * time.Second),
+								Step:  uint64(15 * time.Second),
+							}
+							eval, err := traceql.NewEngine().CompileMetricsQueryRange(req, append([]traceql.CompileOption{traceql.WithSpanOnlyFetch(true)}, opts...)...)
+							require.NoError(t, err)
+							require.NoError(t, eval.Do(t.Context(), fetcher, 0, 0, 0))
+							series := eval.Results().ToProto(req)
+							if len(tc.want) == 0 {
+								require.Empty(t, series)
+							} else {
+								require.Len(t, series, 1)
+								require.Len(t, series[0].Samples, 1)
+								require.Equal(t, float64(len(tc.want)), series[0].Samples[0].Value)
+							}
+						}
+					})
 				}
 			}
 		})
