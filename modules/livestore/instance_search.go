@@ -1058,9 +1058,10 @@ func searchTagValuesV2CacheKey(req *tempopb.SearchTagValuesRequest, limit int, p
 			// forces the query into a canonical form
 			cacheKey = ast.String()
 		} else {
-			// In case of a bad TraceQL query, we ignore the query and return unfiltered results.
-			// if we fail to parse the query, we will assume query is empty and compute the cache key.
-			cacheKey = ""
+			// The normalized query can fail to parse again if it is not printed in a form the parser
+			// accepts. Key on the normalized string then, so a filtered query never shares the cache
+			// entry of the unfiltered request.
+			cacheKey = q
 		}
 	}
 
