@@ -1447,3 +1447,66 @@ func TestManagedRegistry_concurrentBorrowRelease(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Storage that remote writes without a WAL splits a collection into requests that
+// are sent concurrently. It keeps consecutive samples of a series in one request, so
+// every metric has to append all samples of a series back to back, in particular the
+// zero sample of a new series and its first value.
+func TestManagedRegistry_samplesOfSeriesAreConsecutive(t *testing.T) {
+	appender := &capturingAppender{}
+
+	registry := New(&Config{}, &mockOverrides{}, "test", appender, log.NewNopLogger(), noopLimiter)
+	defer registry.Close()
+
+	counter := registry.NewCounter("my_counter")
+	gauge := registry.NewGauge("my_gauge")
+	classic := registry.NewHistogram("classic", []float64{1.0, 2.0}, HistogramModeClassic)
+	both := registry.NewHistogram("both", []float64{1.0, 2.0}, HistogramModeBoth)
+	native := registry.NewHistogram("native", []float64{1.0, 2.0}, HistogramModeNative)
+
+	for _, v := range []string{"value-1", "value-2", "value-3"} {
+		lbls := buildTestLabels([]string{"label"}, []string{v})
+		counter.Inc(lbls, 1.0)
+		gauge.Set(lbls, 1.0)
+		classic.ObserveWithExemplar(lbls, 1.5, "trace-id", 1.0)
+		both.ObserveWithExemplar(lbls, 1.5, "trace-id", 1.0)
+		native.ObserveWithExemplar(lbls, 1.5, "trace-id", 1.0)
+	}
+
+	registry.CollectMetrics(context.Background())
+	require.True(t, appender.isCommitted)
+
+	assertConsecutive := func(kind string, series []labels.Labels) {
+		seen := map[uint64]struct{}{}
+		var previous uint64
+		for i, l := range series {
+			hash := l.Hash()
+			if i > 0 && hash == previous {
+				continue
+			}
+			_, ok := seen[hash]
+			require.False(t, ok, "%s of series %s are not appended consecutively", kind, l)
+			seen[hash] = struct{}{}
+			previous = hash
+		}
+	}
+
+	floatSeries := make([]labels.Labels, 0, len(appender.samples))
+	zeroSamples := 0
+	for _, s := range appender.samples {
+		floatSeries = append(floatSeries, s.l)
+		if s.v == 0 {
+			zeroSamples++
+		}
+	}
+	// Guard against the test passing because no series got an initial zero sample.
+	require.NotZero(t, zeroSamples)
+	assertConsecutive("samples", floatSeries)
+
+	histogramSeries := make([]labels.Labels, 0, len(appender.histograms))
+	for _, h := range appender.histograms {
+		histogramSeries = append(histogramSeries, h.l)
+	}
+	require.NotEmpty(t, histogramSeries)
+	assertConsecutive("histograms", histogramSeries)
+}

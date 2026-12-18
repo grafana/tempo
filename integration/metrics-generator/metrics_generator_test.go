@@ -22,6 +22,7 @@ import (
 
 const (
 	configMetricsGenerator                = "config-remote-write.yaml"
+	configMetricsGeneratorDirect          = "config-remote-write-direct.yaml"
 	configMetricsGeneratorTargetInfo      = "config-targetinfo.yaml"
 	configMetricsGeneratorMessagingSystem = "config-messaging-system.yaml"
 	configMetricsGeneratorConnectionInfo  = "config-connection-info.yaml"
@@ -46,8 +47,18 @@ func TestMetricsGeneratorSingleBinaryPushesInProcess(t *testing.T) {
 }
 
 func TestMetricsGeneratorRemoteWrite(t *testing.T) {
+	testMetricsGeneratorRemoteWrite(t, configMetricsGenerator)
+}
+
+// TestMetricsGeneratorDirectRemoteWrite runs the same checks with the storage in
+// direct mode, where metrics are remote written without going through the WAL.
+func TestMetricsGeneratorDirectRemoteWrite(t *testing.T) {
+	testMetricsGeneratorRemoteWrite(t, configMetricsGeneratorDirect)
+}
+
+func testMetricsGeneratorRemoteWrite(t *testing.T, configOverlay string) {
 	util.RunIntegrationTests(t, util.TestHarnessConfig{
-		ConfigOverlay: configMetricsGenerator,
+		ConfigOverlay: configOverlay,
 		Components:    util.ComponentsMetricsGeneration,
 	}, func(h *util.TempoHarness) {
 		h.WaitTracesWritable(t)
