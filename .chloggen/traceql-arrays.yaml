@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: traceql
+note: Fix wrong results of TraceQL queries and tag value lookups on array attributes in vParquet blocks.
+issues: []
+subtext:
+user: stoewer

@@ -341,3 +341,76 @@ func TestFetchSpansSpanStartTimeBounds(t *testing.T) {
 		})
 	}
 }
+
+// TestFetchSpansArraysNotAliased checks that the array values of a span stay intact after the iterator has moved on to the next span.
+func TestFetchSpansArraysNotAliased(t *testing.T) {
+	tr := &Trace{
+		TraceID: test.ValidTraceID(nil),
+		ResourceSpans: []ResourceSpans{{
+			Resource: Resource{ServiceName: "svc"},
+			ScopeSpans: []ScopeSpans{{
+				SpanCount: 2,
+				Spans: []Span{
+					{
+						SpanID: []byte{1}, ParentSpanID: []byte{}, Name: "first",
+						Attrs: []Attribute{
+							attr("strs", []string{"a", "b"}),
+							attr("ints", []int64{1, 2, 3}),
+							attr("floats", []float64{1.5, 2.5}),
+							attr("bools", []bool{true, false, true}),
+						},
+					},
+					{
+						SpanID: []byte{2}, ParentSpanID: []byte{}, Name: "second",
+						Attrs: []Attribute{
+							attr("strs", []string{"y", "z"}),
+							attr("ints", []int64{7, 8, 9}),
+							attr("floats", []float64{7.5, 8.5}),
+							attr("bools", []bool{false, true, false}),
+						},
+					},
+				},
+			}},
+		}},
+	}
+	b := makeBackendBlockWithTraces(t, []*Trace{tr})
+
+	var (
+		strs   = traceql.NewScopedAttribute(traceql.AttributeScopeSpan, false, "strs")
+		ints   = traceql.NewScopedAttribute(traceql.AttributeScopeSpan, false, "ints")
+		floats = traceql.NewScopedAttribute(traceql.AttributeScopeSpan, false, "floats")
+		bools  = traceql.NewScopedAttribute(traceql.AttributeScopeSpan, false, "bools")
+	)
+	req := traceql.FetchSpansRequest{
+		Conditions: []traceql.Condition{
+			{Attribute: strs, Op: traceql.OpNone},
+			{Attribute: ints, Op: traceql.OpNone},
+			{Attribute: floats, Op: traceql.OpNone},
+			{Attribute: bools, Op: traceql.OpNone},
+		},
+	}
+	resp, err := b.FetchSpans(t.Context(), req, common.DefaultSearchOptions())
+	require.NoError(t, err)
+	defer resp.Results.Close()
+
+	var got [][]traceql.Static
+	for {
+		s, err := resp.Results.Next(t.Context())
+		require.NoError(t, err)
+		if s == nil {
+			break
+		}
+		var vals []traceql.Static
+		for _, a := range []traceql.Attribute{strs, ints, floats, bools} {
+			v, ok := s.AttributeFor(a)
+			require.True(t, ok, "attribute %s", a)
+			vals = append(vals, v)
+		}
+		got = append(got, vals)
+	}
+
+	require.Equal(t, [][]traceql.Static{
+		{traceql.NewStaticStringArray([]string{"a", "b"}), traceql.NewStaticIntArray([]int{1, 2, 3}), traceql.NewStaticFloatArray([]float64{1.5, 2.5}), traceql.NewStaticBooleanArray([]bool{true, false, true})},
+		{traceql.NewStaticStringArray([]string{"y", "z"}), traceql.NewStaticIntArray([]int{7, 8, 9}), traceql.NewStaticFloatArray([]float64{7.5, 8.5}), traceql.NewStaticBooleanArray([]bool{false, true, false})},
+	}, got)
+}

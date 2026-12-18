@@ -751,6 +751,38 @@ func TestFetchTagValues(t *testing.T) {
 			tr:             func() *Trace { tr, _ := mixedArrayTestTrace(); return tr }(),
 			dc:             func() backend.DedicatedColumns { _, dc := mixedArrayTestTrace(); return dc }(),
 		},
+		{
+			name:  "span array with filter on other attribute",
+			tag:   "span.str-array",
+			query: `{name="hello"}`,
+			expectedValues: []tempopb.TagValue{
+				stringTagValue("value-one"),
+				stringTagValue("value-two"),
+			},
+		},
+		{
+			name:           "resource int array with filter on other attribute",
+			tag:            "resource.int-array",
+			query:          `{name="hello"}`,
+			expectedValues: []tempopb.TagValue{intTagValue(11), intTagValue(22), intTagValue(33)},
+		},
+		{
+			name:  "span array with filter on one of its elements",
+			tag:   "span.str-array",
+			query: `{span.str-array="value-one"}`,
+			expectedValues: []tempopb.TagValue{
+				stringTagValue("value-one"),
+				stringTagValue("value-two"),
+			},
+		},
+		{
+			name:           "event array with filter on other attribute",
+			tag:            "event.es-generic",
+			query:          `{name="arrays"}`,
+			expectedValues: []tempopb.TagValue{stringTagValue("f"), stringTagValue("g")},
+			tr:             func() *Trace { tr, _ := mixedArrayTestTrace(); return tr }(),
+			dc:             func() backend.DedicatedColumns { _, dc := mixedArrayTestTrace(); return dc }(),
+		},
 	}
 
 	var (

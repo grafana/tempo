@@ -757,6 +757,41 @@ func TestFetchTagValues(t *testing.T) {
 			query:          "{resource.asdf=nil}",
 			expectedValues: []tempopb.TagValue{stringTagValue("abc2")},
 		},
+		{
+			name:  "span array with filter on other attribute",
+			tag:   "span.str-array",
+			query: `{name="hello"}`,
+			expectedValues: []tempopb.TagValue{
+				stringTagValue("value-one"),
+				stringTagValue("value-two"),
+			},
+		},
+		{
+			name:  "span array with filter on one of its elements",
+			tag:   "span.str-array",
+			query: `{span.str-array="value-one"}`,
+			expectedValues: []tempopb.TagValue{
+				stringTagValue("value-one"),
+				stringTagValue("value-two"),
+			},
+		},
+		{
+			name:           "resource int array with filter on other attribute",
+			tag:            "resource.int-array",
+			query:          `{name="hello"}`,
+			expectedValues: []tempopb.TagValue{intTagValue(11), intTagValue(22), intTagValue(33)},
+		},
+		{
+			name:  "resource array with filter on other attribute",
+			tag:   "resource.str-array",
+			query: `{name="hello"}`,
+			expectedValues: []tempopb.TagValue{
+				stringTagValue("value-four"),
+				stringTagValue("value-one"),
+				stringTagValue("value-three"),
+				stringTagValue("value-two"),
+			},
+		},
 	}
 
 	ctx := context.TODO()
