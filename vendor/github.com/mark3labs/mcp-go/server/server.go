@@ -169,6 +169,31 @@ func (e *UnparsableMessageError) GetMethod() mcp.MCPMethod {
 	return e.method
 }
 
+// paramsErrorCode returns the JSON-RPC error code for a request whose
+// params failed to decode into the method's parameter type. A params value
+// that is not an object or array at all (a string, a number, a boolean) is
+// not a valid Request object, so it keeps INVALID_REQUEST. Any other decode
+// failure — an object or array whose contents do not fit the parameter
+// type — is INVALID_PARAMS: by the time the typed request is unmarshalled,
+// jsonrpc, id and method have already been parsed, so only the params can
+// be at fault.
+func paramsErrorCode(message json.RawMessage) int {
+	var envelope struct {
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(message, &envelope); err != nil {
+		return mcp.INVALID_REQUEST
+	}
+	params := strings.TrimSpace(string(envelope.Params))
+	if len(params) == 0 {
+		return mcp.INVALID_REQUEST
+	}
+	if params[0] == '{' || params[0] == '[' {
+		return mcp.INVALID_PARAMS
+	}
+	return mcp.INVALID_REQUEST
+}
+
 // RequestError is an error that can be converted to a JSON-RPC error.
 // Implements Unwrap() to allow inspecting the error chain.
 type requestError struct {
@@ -274,6 +299,8 @@ type MCPServer struct {
 	propagator                   tracing.Propagator
 	metaPropagator               tracing.MetaPropagator
 	requestLogger                *slog.Logger
+	// rateLimit, when set by WithRateLimit, admits tools/call requests.
+	rateLimit *rateLimitStore
 }
 
 // WithCacheHints sets the default SEP-2549 caching hints advertised on
@@ -807,6 +834,21 @@ func NewMCPServer(
 	}
 
 	return s
+}
+
+// Close releases background resources owned by the server. It currently stops
+// the rate-limit reaper installed by [WithRateLimit], so a server that is no
+// longer used does not keep a goroutine alive waiting for buckets to refill.
+//
+// Close is idempotent and does not wait for in-flight calls. It evicts no
+// bucket: refill-aware eviction is left as it is, so closing cannot restore
+// spent quota early. Calls that still arrive are still limited, but their
+// keys are no longer reaped, so a server should not be used after Close.
+func (s *MCPServer) Close() error {
+	if s.rateLimit != nil {
+		s.rateLimit.close()
+	}
+	return nil
 }
 
 // GenerateInProcessSessionID generates a unique session ID for inprocess clients
@@ -1842,11 +1884,16 @@ func (s *MCPServer) handleReadResource(
 	var matchedHandler ResourceTemplateHandlerFunc
 	var matched bool
 
-	// First check session templates if available
+	// First check session templates if available. A session stores its
+	// templates in a map, which keeps no registration order, so candidates
+	// are tried in order of their URI template string. That keeps the winner
+	// stable across requests instead of following Go's randomized map
+	// iteration order.
 	if session != nil {
 		if sessionWithTemplates, ok := session.(SessionWithResourceTemplates); ok {
 			sessionTemplates := sessionWithTemplates.GetSessionResourceTemplates()
-			for _, serverTemplate := range sessionTemplates {
+			for _, key := range slices.Sorted(maps.Keys(sessionTemplates)) {
+				serverTemplate := sessionTemplates[key]
 				if !hasURITemplate(serverTemplate.Template.URITemplate) {
 					continue
 				}
@@ -2259,6 +2306,17 @@ func (s *MCPServer) handleToolCall(
 		tracing.String(attrToolName, request.Params.Name),
 	)
 
+	// Admit before lookup and before task-augmented execution so a denial is
+	// a JSON-RPC error on tools/call and does not create a task. Tool handler
+	// middleware runs too late for that on the task path.
+	release, err := s.admitToolCall(ctx, request)
+	if err != nil {
+		return nil, handlerError(ctx, id, err)
+	}
+	if release != nil {
+		defer release()
+	}
+
 	// First check session-specific tools
 	var tool ServerTool
 	var ok bool
@@ -2645,6 +2703,12 @@ func (s *MCPServer) executeRegularToolAsTask(
 	regularTool ServerTool,
 	request mcp.CallToolRequest,
 ) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.completeTask(entry, nil, fmt.Errorf("panic in tool handler %s: %v", request.Params.Name, r))
+		}
+	}()
+
 	// Create cancellable context for this task execution
 	taskCtx, cancel := newDetachedTaskContext(ctx)
 	defer cancel()
@@ -2873,15 +2937,16 @@ func (s *MCPServer) handleTaskResult(
 
 	// Return error if task failed
 	if resultErr != nil {
-		code := mcp.INTERNAL_ERROR
 		if errors.Is(resultErr, context.Canceled) {
-			code = mcp.REQUEST_INTERRUPTED
+			return nil, &requestError{
+				id:   id,
+				code: mcp.REQUEST_INTERRUPTED,
+				err:  resultErr,
+			}
 		}
-		return nil, &requestError{
-			id:   id,
-			code: code,
-			err:  resultErr,
-		}
+		// tasks/result must return the same JSON-RPC error the underlying
+		// tools/call would have returned.
+		return nil, handlerError(ctx, id, resultErr)
 	}
 
 	// Extract the CallToolResult and populate TaskResultResult
@@ -2955,6 +3020,8 @@ func (s *MCPServer) handleCancelTask(
 	return &result, nil
 }
 
+const maxCompletionValues = 100
+
 func (s *MCPServer) handleComplete(
 	ctx context.Context,
 	id any,
@@ -3005,6 +3072,11 @@ func (s *MCPServer) handleComplete(
 	// rather than null.
 	if result.Completion.Values == nil {
 		result.Completion.Values = []string{}
+	}
+	if n := len(result.Completion.Values); n > maxCompletionValues {
+		result.Completion.Values = result.Completion.Values[:maxCompletionValues]
+		result.Completion.Total = max(result.Completion.Total, n)
+		result.Completion.HasMore = true
 	}
 	return result, nil
 }
