@@ -11,15 +11,49 @@ Before submitting a pull request, read this guide in full. The PR checklist also
 
 ## AI-assisted contributions
 
-We accept contributions where AI tools (GitHub Copilot, ChatGPT, Claude, etc.) were used during development. However, using AI doesn't lower the bar — it shifts responsibility entirely onto you, the contributor.
+We accept contributions where AI tools (GitHub Copilot, ChatGPT, Claude, etc.) were used during development.
+
+However, using AI doesn't lower the bar, and the human who drives the AI tools is responsible for checking the work and ensuring they understand the code they submit.
+
+The human submitter is responsible for:
+- Reviewing all AI-generated code and understanding it.
+- Taking full responsibility for the contribution.
+
+We are in agreement with the Go project's [Go Contributions in the LLM Era - The open-source social contract](https://go.dev/blog/llm-era#the-open-source-social-contract), and we have similar expectations:
+
+> If an author hasn't taken the time to review and stand behind their own contribution, it is unacceptable and unprofessional to expect a maintainer to spend their scarce time on it.
+>
+>   - Go Contributions in the LLM Era: https://go.dev/blog/llm-era#the-open-source-social-contract
 
 ### Disclosure
 
 If AI tools generated a significant portion of the code or documentation you're submitting, say so in the PR description. State which tool(s) you used and what you used them for. Trivial uses (autocomplete, grammar checking) don't need disclosure; anything more substantial does.
 
+### Attribution
+
+If you want to credit AI tools for their help, add an `Assisted-by` trailer to the commit message.
+
+Never use `Co-authored-by` for an AI tool attribution. A co-author shares the accountability for a commit, and an AI tool cannot accept that accountability.
+
+Use a format similar to the [Linux kernel guidelines](https://github.com/torvalds/linux/blob/master/Documentation/process/coding-assistants.rst#attribution):
+
+```
+Assisted-by: AGENT_NAME:MODEL_VERSION [TOOL1] [TOOL2]
+```
+
+- `AGENT_NAME` is the AI tool, framework or harness that you used, for example `Claude`, `Copilot` or `opencode`.
+- `MODEL_VERSION` is the model version, for example `claude-opus-5-5`.
+- `[TOOL1] [TOOL2]` are optional analysis tools that you used. Do not list basic tools such as git, go, make or editors.
+
+Example:
+
+```
+Assisted-by: Claude:claude-opus-5-5
+```
+
 ### You own every line
 
-By submitting a PR you certify the [Developer Certificate of Origin (DCO)](https://developercertificate.org/) — that you have the right to submit the code under this project's license. AI tools cannot certify the DCO. You are the author of record, regardless of how the code was generated.
+By submitting a PR you certify the [Developer Certificate of Origin (DCO)](https://developercertificate.org/) — that you have the right to submit the code under this project's license. AI tools cannot certify the DCO, so AI agents MUST NOT add a `Signed-off-by` trailer. You are the author of record, regardless of how the code was generated.
 
 This means:
 - Read and understand every line before submitting. If you can't explain it, don't submit it.
@@ -35,6 +69,8 @@ AI-generated code tends to fail in specific ways. Before submitting, check for:
 - **Style drift**: AI output often doesn't match the project's conventions — run `make fmt` and `make lint` and fix everything before submitting
 
 All the normal requirements still apply: tests, documentation, changelog entry, passing CI. Unreviewed AI output that wastes maintainer time is not a contribution.
+
+Maintainers have the right to close a PR or issue that does not meet these expectations. If that happens, you are welcome to fix the gaps and open it again but spamming the same PR again without changes is not welcome.
 
 ### License and copyright
 
