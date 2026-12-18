@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
 // Interface defines the common interface for work management
@@ -56,10 +57,21 @@ type Interface interface {
 
 	// TenantPending returns true when an exclusive tenant operation exists whose
 	// full scope is not yet reflected in the job queue — i.e. an apply-mode redaction batch
-	// (just created or in its rescan-wait window). Gates compaction and retention. A dry-run
+	// (just created or in its rescan-wait window). Gates retention for the whole tenant;
+	// compaction is gated per block through BlockGate. A dry-run
 	// batch is not exclusive and does not make a tenant pending; use GetBatch != nil for a
 	// mode-agnostic existence check. Distinct from CompactionDisabled.
 	TenantPending(tenantID string) bool
+
+	// BlockGate returns a predicate reporting whether a block is held back by the tenant's pending
+	// redaction batch, or nil when nothing gates the tenant (the same condition as TenantPending).
+	// Only blocks overlapping the batch's window are held back, or every block if it has none.
+	// The gate is a snapshot: call it again for a fresh answer.
+	BlockGate(tenantID string) func(*backend.BlockMeta) bool
+
+	// BatchSkipsJob reports whether the tenant's batch recorded the compaction job as skipped at
+	// submission. Such a job must still run: its blocks have no redaction job.
+	BatchSkipsJob(tenantID, jobID string) bool
 
 	// Batch management -- shared trace ID list for redaction jobs to avoid per-job copies.
 	// GetBatch doubles as the mode-agnostic existence check (one batch per tenant at submission).

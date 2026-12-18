@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
@@ -49,14 +50,28 @@ func (b *batchStore) remove(tenantID string) {
 	delete(b.byTenant, tenantID)
 }
 
-// hasBlockingBatch reports whether the tenant has a batch that must block compaction/retention,
-// i.e. an apply-mode redaction. A dry-run writes nothing and is not an exclusive operation, so it
-// does not block. Fails safe: an unset/unrecognized mode (zero value APPLY) blocks.
-func (b *batchStore) hasBlockingBatch(tenantID string) bool {
+// blockingWindow returns the frozen window of the tenant's blocking batch, read under one lock; ok is
+// false when there is none. A blocking batch is an apply-mode redaction: a dry-run writes nothing and
+// is not exclusive. Fails safe: an unset mode (zero value APPLY) blocks. A zero window means the whole tenant.
+func (b *batchStore) blockingWindow(tenantID string) (startNano, endNano int64, ok bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	batch, found := b.byTenant[tenantID]
+	if !found || batch.Mode.IsDryRun() {
+		return 0, 0, false
+	}
+	return batch.StartTimeUnixNano, batch.EndTimeUnixNano, true
+}
+
+// skipsJob reports whether the tenant's batch recorded the compaction job as skipped at submission.
+func (b *batchStore) skipsJob(tenantID, jobID string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	batch, ok := b.byTenant[tenantID]
-	return ok && !batch.Mode.IsDryRun()
+	if !ok {
+		return false
+	}
+	return slices.Contains(batch.SkippedCompactionJobIds, jobID)
 }
 
 // flush writes all active batches to batches.pb in localPath using proto encoding.

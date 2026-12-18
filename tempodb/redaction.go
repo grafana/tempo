@@ -3,6 +3,9 @@ package tempodb
 import (
 	"fmt"
 	"math"
+	"time"
+
+	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
 // RedactionWindow bounds the per-block scan of a TraceQL redaction. Both bounds are unix nanoseconds;
@@ -25,6 +28,44 @@ type RedactionWindow struct {
 // IsZero reports whether the window is unbounded.
 func (w RedactionWindow) IsZero() bool {
 	return w.StartNano == 0 && w.EndNano == 0
+}
+
+// blockTimeGranularity is the resolution of BlockMeta.StartTime/EndTime: ObjectAdded builds them from
+// uint32 epoch SECONDS, so real data can extend up to a second past the recorded EndTime. Selection pads
+// by this much so a window opening inside that final second still picks the block up, matching
+// traceql.TrimToBlockOverlap.
+const blockTimeGranularity = time.Second
+
+// OverlapsBlock reports whether a block's data range overlaps the window, and whether that answer had to
+// be assumed. A zero bound is unbounded on that side, so the zero window matches every block.
+//
+// Doubt resolves toward inclusion: for a query redaction the per-block scan bound decides what is
+// actually deleted, so an extra block costs I/O while a missing one silently leaves data the operator
+// asked to delete. A block whose recorded range is unusable is therefore included and reported as
+// indeterminate so the caller can count it.
+func (w RedactionWindow) OverlapsBlock(meta *backend.BlockMeta) (overlaps, indeterminate bool) {
+	if w.IsZero() {
+		return true, false // no window: every block is in scope, and the range is never consulted
+	}
+
+	// Unusable recorded range: no times at all (what a replayed WAL produces), or an inverted one, which
+	// describes no interval. Both are included and reported rather than compared, because the padded
+	// comparisons below would exclude an inverted range outright.
+	if meta.StartTime.IsZero() || meta.EndTime.IsZero() || meta.StartTime.After(meta.EndTime) {
+		return true, true
+	}
+
+	// Pad outward: the recorded range is truncated to whole seconds, so it understates the real end.
+	blockStart := meta.StartTime.Add(-blockTimeGranularity)
+	blockEnd := meta.EndTime.Add(blockTimeGranularity)
+
+	if w.EndNano != 0 && blockStart.After(time.Unix(0, w.EndNano)) {
+		return false, false // block begins after the window ends
+	}
+	if w.StartNano != 0 && blockEnd.Before(time.Unix(0, w.StartNano)) {
+		return false, false // block ends before the window begins
+	}
+	return true, false
 }
 
 // Validate reports whether the window can be honoured, so a caller refuses it rather than scanning with

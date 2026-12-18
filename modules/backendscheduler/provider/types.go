@@ -5,6 +5,7 @@ import (
 
 	"github.com/grafana/tempo/v3/modules/backendscheduler/work"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
 // Provider defines the interface for job providers
@@ -44,4 +45,9 @@ type Scheduler interface {
 	// delay window between generations. Distinct from CompactionDisabled (an
 	// operator override); this reflects transient internal Work state.
 	TenantPending(tenantID string) bool
+
+	// BlockGate returns a predicate reporting whether a block is held back by the tenant's pending
+	// redaction batch, or nil when nothing gates the tenant (the same condition as TenantPending).
+	// The gate is a snapshot: call it again for a fresh answer.
+	BlockGate(tenantID string) func(*backend.BlockMeta) bool
 }
