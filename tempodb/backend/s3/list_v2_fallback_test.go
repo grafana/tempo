@@ -77,11 +77,12 @@ func TestListV1CompatibilityFallback(t *testing.T) {
 					return
 				}
 				cursor := q.Get("continuation-token")
-				if tc.v2Mode == "missing" {
+				switch {
+				case tc.v2Mode == "missing":
 					fmt.Fprint(w, `<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>`)
-				} else if cursor == "" || tc.v2Mode == "repeat" {
+				case cursor == "" || tc.v2Mode == "repeat":
 					fmt.Fprint(w, `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>opaque-token</NextContinuationToken><CommonPrefixes><Prefix>root/alpha/</Prefix></CommonPrefixes></ListBucketResult>`)
-				} else {
+				default:
 					if cursor != "opaque-token" {
 						t.Errorf("unexpected continuation token: %q", cursor)
 					}
