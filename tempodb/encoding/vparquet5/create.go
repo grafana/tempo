@@ -157,6 +157,7 @@ type streamingBlock struct {
 	index *index
 
 	withNoCompactFlag bool
+	rawFingerprints   *compactionFingerprinter
 	// similarityBytes is added to the size estimate of each trace.
 	similarityBytes int
 
@@ -189,10 +190,6 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		pw = parquet.NewGenericWriter[*Trace](bw, writerOptions...)
 	)
 
-	// TODO: drop ComputeTraceFingerprints here once compaction recomputes
-	// the fingerprints of the traces it merges.
-	noCompact := cfg.CreateWithNoCompactFlag || cfg.ComputeTraceFingerprints
-
 	return &streamingBlock{
 		ctx:               ctx,
 		meta:              newMeta,
@@ -203,7 +200,7 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		r:                 r,
 		to:                to,
 		index:             &index{},
-		withNoCompactFlag: noCompact,
+		withNoCompactFlag: cfg.CreateWithNoCompactFlag,
 		similarityBytes:   estimatedSimilarityBytes(cfg),
 	}, newMeta
 }
@@ -224,7 +221,20 @@ func (b *streamingBlock) Add(tr *Trace, start, end uint32) error {
 	return nil
 }
 
+func (b *streamingBlock) estimateRawSize(row parquet.Row) int {
+	size := estimateMarshalledSizeFromParquetRow(row)
+	if b.rawFingerprints != nil {
+		size += b.rawFingerprints.parquetAdjustment
+	}
+	return size
+}
+
 func (b *streamingBlock) AddRaw(id []byte, row parquet.Row, start, end uint32) error {
+	if b.rawFingerprints != nil {
+		if err := b.rawFingerprints.update(row); err != nil {
+			return err
+		}
+	}
 	_, err := b.pw.WriteRows([]parquet.Row{row})
 	if err != nil {
 		return err
@@ -234,7 +244,7 @@ func (b *streamingBlock) AddRaw(id []byte, row parquet.Row, start, end uint32) e
 	b.bloom.Add(id)
 	b.meta.ObjectAdded(start, end)
 	b.currentBufferedTraces++
-	b.currentBufferedBytes += estimateMarshalledSizeFromParquetRow(row)
+	b.currentBufferedBytes += b.estimateRawSize(row)
 
 	return nil
 }
