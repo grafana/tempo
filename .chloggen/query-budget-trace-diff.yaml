@@ -1,0 +1,13 @@
+change_type: enhancement
+
+component: query-frontend
+
+note: Calibrate job cost estimates with the jobs of trace diffs like trace by ID, and log a `trace diff response` line for every trace diff.
+
+issues: []
+
+subtext: |
+  The jobs of both traces of a diff now count in the job cost metrics and `tempo_query_frontend_bytes_inspected_total` with `op="traces"`.
+  The response line has `estimated_bytes`, `inspected_bytes` and `query_budget`, like the response lines of other queries.
+
+user: stoewer
