@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -1213,3 +1214,56 @@ func metadataMockedHandler(t *testing.T) http.HandlerFunc {
 }
 
 func timeNow() time.Time { return time.Date(2024, 5, 12, 16, 21, 24, 42, time.UTC) }
+
+func TestReadError_Throttled(t *testing.T) {
+	for name, err := range map[string]error{
+		"SlowDown":          minio.ErrorResponse{Code: "SlowDown", StatusCode: http.StatusServiceUnavailable},
+		"429":               minio.ErrorResponse{Code: "Whatever", StatusCode: http.StatusTooManyRequests},
+		"RequestLimit":      minio.ErrorResponse{Code: "RequestLimitExceeded"},
+		"TooManyRequests":   minio.ErrorResponse{Code: "TooManyRequests"},
+		"wrapped":           fmt.Errorf("wrap: %w", minio.ErrorResponse{Code: "SlowDown"}),
+		"doubly wrapped":    fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", minio.ErrorResponse{StatusCode: http.StatusTooManyRequests})),
+		"already throttled": fmt.Errorf("%w: x", backend.ErrThrottled),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := readError(err)
+			assert.ErrorIs(t, got, backend.ErrThrottled)
+			var resp minio.ErrorResponse
+			if !errors.Is(err, backend.ErrThrottled) {
+				assert.ErrorAs(t, got, &resp, "cause stays wrapped")
+			}
+		})
+	}
+
+	assert.NotErrorIs(t, readError(minio.ErrorResponse{Code: "InternalError", StatusCode: http.StatusInternalServerError}), backend.ErrThrottled)
+	assert.NotErrorIs(t, readError(fmt.Errorf("wups")), backend.ErrThrottled)
+	assert.Equal(t, backend.ErrDoesNotExist, readError(minio.ErrorResponse{Code: minio.NoSuchKey}))
+}
+
+// A throttled PUT must surface as ErrThrottled, since the poller's index write relies on it.
+func TestWrite_Throttled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == putMethod {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult></ListBucketResult>`))
+	}))
+	t.Cleanup(server.Close)
+
+	_, w, _, err := New(&Config{
+		Region:           "blerg",
+		AccessKey:        "test",
+		SecretKey:        flagext.SecretWithValue("test"),
+		Bucket:           "blerg",
+		Insecure:         true,
+		Endpoint:         server.URL[7:],
+		RetryMaxAttempts: 1,
+	})
+	require.NoError(t, err)
+
+	err = w.Write(context.Background(), "obj", backend.KeyPath{"t"}, bytes.NewReader([]byte("x")), 1, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, backend.ErrThrottled)
+}

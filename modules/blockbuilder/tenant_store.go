@@ -2,11 +2,14 @@ package blockbuilder
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/google/uuid"
+	"github.com/grafana/dskit/backoff"
 	"github.com/grafana/tempo/v3/modules/blockbuilder/util"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/pkg/dataquality"
@@ -41,6 +44,22 @@ var metricBlockBuilderFlushSize = promauto.NewHistogram(prometheus.HistogramOpts
 	NativeHistogramMinResetDuration: 1 * time.Hour,
 })
 
+var metricBlockBuilderUploadRetries = promauto.NewCounter(prometheus.CounterOpts{
+	Namespace: "tempo",
+	Subsystem: "block_builder",
+	Name:      "upload_retries_total",
+	Help:      "Number of times a block upload to the backend was retried after a throttling response.",
+})
+
+// defaultUploadBackoff bounds how long a flush waits on a throttled backend. Five attempts
+// with jittered exponential delays of roughly 1s, 2s, 4s and 8s keep the worst case well
+// under the consume cycle, so a stuck upload cannot stall consumption indefinitely.
+var defaultUploadBackoff = backoff.Config{
+	MinBackoff: time.Second,
+	MaxBackoff: 30 * time.Second,
+	MaxRetries: 5,
+}
+
 type tenantStore struct {
 	tenantID         string
 	idGenerator      util.IDGenerator
@@ -56,7 +75,8 @@ type tenantStore struct {
 	minRecordTime    time.Time
 	maxRecordTime    time.Time
 
-	liveTraces *livetraces.LiveTraces[[]byte]
+	liveTraces    *livetraces.LiveTraces[[]byte]
+	uploadBackoff backoff.Config
 }
 
 func newTenantStore(tenantID string, partitionID, startOffset uint64, startTime time.Time, cycleDuration, slackDuration time.Duration, cfg BlockConfig, logger log.Logger, wal *wal.WAL, enc encoding.VersionedEncoding, o Overrides) (*tenantStore, error) {
@@ -73,6 +93,7 @@ func newTenantStore(tenantID string, partitionID, startOffset uint64, startTime 
 		overrides:     o,
 		wal:           wal,
 		enc:           enc,
+		uploadBackoff: defaultUploadBackoff,
 		liveTraces:    livetraces.New(func(b []byte) uint64 { return uint64(len(b)) }, 0, 0, tenantID), // passing 0s for max idle and live time b/c block builder doesn't cut idle traces
 	}
 
@@ -200,7 +221,7 @@ func (s *tenantStore) Flush(ctx context.Context, r tempodb.Reader, w tempodb.Wri
 		return err
 	}
 
-	if err := w.WriteBlock(ctx, NewWriteableBlock(newBlock, reader, writer)); err != nil {
+	if err := s.writeBlock(ctx, w, NewWriteableBlock(newBlock, reader, writer)); err != nil {
 		span.RecordError(err)
 		return err
 	}
@@ -232,6 +253,47 @@ func (s *tenantStore) Flush(ctx context.Context, r tempodb.Reader, w tempodb.Wri
 	)
 
 	return nil
+}
+
+// isRetryableUploadError reports whether a failed upload is worth retrying in place.
+// Only throttling is retried for now. Other backend faults, such as a plain 5xx, would
+// need their own sentinel so they are not retried the same way.
+func isRetryableUploadError(err error) bool {
+	return errors.Is(err, backend.ErrThrottled)
+}
+
+// writeBlock uploads the block, retrying with backoff while the backend is throttling.
+// The finished block stays in the local WAL, so each attempt re-reads it from disk and
+// there is no need to consume from Kafka and rebuild it again. Re-uploading is safe: the
+// block ID is deterministic and the meta is written last, so a partial upload is invisible.
+func (s *tenantStore) writeBlock(ctx context.Context, w tempodb.Writer, blk tempodb.WriteableBlock) error {
+	boff := backoff.New(ctx, s.uploadBackoff)
+
+	var err error
+	for attempt := 1; boff.Ongoing(); attempt++ {
+		err = w.WriteBlock(ctx, blk)
+		if err == nil {
+			return nil
+		}
+		if !isRetryableUploadError(err) {
+			return err
+		}
+
+		metricBlockBuilderUploadRetries.Inc()
+		level.Warn(s.logger).Log(
+			"msg", "block upload throttled, retrying",
+			"tenant", s.tenantID,
+			"blockid", blk.BlockMeta().BlockID,
+			"attempt", attempt,
+			"err", err,
+		)
+		boff.Wait()
+	}
+
+	if cerr := ctx.Err(); cerr != nil {
+		return fmt.Errorf("block upload abandoned: %w: %w", cerr, err)
+	}
+	return fmt.Errorf("block upload still throttled after %d attempts: %w", boff.NumRetries(), err)
 }
 
 func (s *tenantStore) AllowCompaction(ctx context.Context, w tempodb.Writer) error {

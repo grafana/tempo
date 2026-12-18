@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"strconv"
 	"strings"
@@ -122,9 +123,28 @@ func readError(err error) error {
 	}
 
 	if err != nil {
-		return fmt.Errorf("reading Azure blob container: %w", err)
+		return throttleError(fmt.Errorf("reading Azure blob container: %w", err))
 	}
 	return nil
+}
+
+// throttleError marks err as backend.ErrThrottled when the storage service is shedding load,
+// keeping the original error wrapped. Other errors are returned unchanged.
+func throttleError(err error) error {
+	if err == nil || errors.Is(err, backend.ErrThrottled) || !isThrottle(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", backend.ErrThrottled, err)
+}
+
+// isThrottle reports whether err is Azure Storage asking the client to slow down: HTTP 429,
+// ServerBusy, or an account ingress or egress limit (which Azure also returns as a 503).
+func isThrottle(err error) bool {
+	var rerr *azcore.ResponseError
+	if errors.As(err, &rerr) && rerr.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	return bloberror.HasCode(err, bloberror.ServerBusy, "IngressOverAccountLimit", "EgressOverAccountLimit")
 }
 
 // Write implements backend.Writer
@@ -204,7 +224,7 @@ func (rw *Azure) List(ctx context.Context, keypath backend.KeyPath) ([]string, e
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return objects, fmt.Errorf("iterating tenants: %w", err)
+			return objects, throttleError(fmt.Errorf("iterating tenants: %w", err))
 		}
 
 		for _, b := range page.Segment.BlobPrefixes {
@@ -301,7 +321,7 @@ func (rw *Azure) listBlocksWithPrefix(ctx context.Context, listPrefix, tenantPre
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("iterating objects: %w", err)
+			return nil, nil, nil, throttleError(fmt.Errorf("iterating objects: %w", err))
 		}
 
 		for _, b := range page.Segment.BlobItems {
@@ -357,7 +377,7 @@ func (rw *Azure) Find(ctx context.Context, keypath backend.KeyPath, f backend.Fi
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("iterating objects: %w", err)
+			return throttleError(fmt.Errorf("iterating objects: %w", err))
 		}
 
 		for _, b := range page.Segment.BlobItems {
@@ -530,7 +550,7 @@ func (rw *Azure) writer(ctx context.Context, src io.Reader, name string) error {
 		Concurrency: rw.cfg.MaxBuffers,
 	})
 	if err != nil {
-		return fmt.Errorf("cannot upload blob, name: %s: %w", name, err)
+		return throttleError(fmt.Errorf("cannot upload blob, name: %s: %w", name, err))
 	}
 
 	return nil

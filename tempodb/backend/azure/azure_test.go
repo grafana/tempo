@@ -1126,3 +1126,33 @@ func listBlobXMLForName(prefix, blobName string) string {
 
 	return fmt.Sprintf(`<Blob><Name>%s</Name><Properties><Content-Length>100</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>`, blobName)
 }
+
+func TestReadError_Throttled(t *testing.T) {
+	withStatus := func(status int, code string) error {
+		resp := &http.Response{
+			StatusCode: status,
+			Header:     http.Header{textproto.CanonicalMIMEHeaderKey("x-ms-error-code"): []string{code}},
+			Request:    httptest.NewRequest("GET", "/blobby/blob", nil),
+		}
+		return runtime.NewResponseError(resp)
+	}
+
+	for name, err := range map[string]error{
+		"429":                  withStatus(http.StatusTooManyRequests, ""),
+		"ServerBusy":           withStatus(http.StatusServiceUnavailable, string(bloberror.ServerBusy)),
+		"IngressOverAcctLimit": withStatus(http.StatusServiceUnavailable, "IngressOverAccountLimit"),
+		"EgressOverAcctLimit":  withStatus(http.StatusServiceUnavailable, "EgressOverAccountLimit"),
+		"wrapped":              fmt.Errorf("wrap: %w", withStatus(http.StatusTooManyRequests, "")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := readError(err)
+			require.ErrorIs(t, got, backend.ErrThrottled)
+			require.ErrorContains(t, got, "reading Azure blob container", "cause stays visible")
+		})
+	}
+
+	// not throttles, including a plain 503 outage and not-found
+	require.NotErrorIs(t, readError(withStatus(http.StatusServiceUnavailable, string(bloberror.InternalError))), backend.ErrThrottled)
+	require.NotErrorIs(t, readError(errors.New("blerg")), backend.ErrThrottled)
+	require.Equal(t, backend.ErrDoesNotExist, readError(withStatus(http.StatusNotFound, string(bloberror.BlobNotFound))))
+}
