@@ -9,8 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/exemplar"
 	promhistogram "github.com/prometheus/prometheus/model/histogram"
@@ -41,7 +39,12 @@ type nativeHistogram struct {
 	buckets []float64
 
 	traceIDLabelName string
-	exemplarLabels   prometheus.Labels
+
+	// opts are the histogram options of the current overrides. bucketLabels is a
+	// scratch builder for the labels of the classic buckets. Both are guarded by
+	// seriesMtx.
+	opts         *sparseHistogramOpts
+	bucketLabels *labels.Builder
 
 	// Can be "native", classic", "both" to determine which histograms to
 	// generate.  A diff in the configured value on the processors will cause a
@@ -62,11 +65,13 @@ type nativeHistogram struct {
 
 type nativeHistogramSeries struct {
 	// labels should not be modified after creation
-	lb            *labels.Builder
-	labels        labels.Labels
-	promHistogram prometheus.Histogram
-	lastUpdated   int64
-	histogram     *dto.Histogram
+	labels      labels.Labels
+	lastUpdated int64
+
+	// opts are the options hist was created with. The series is recreated when
+	// the overrides they were built from change.
+	opts *sparseHistogramOpts
+	hist sparseHistogram
 
 	// firstSeries is used to track if this series is new to the counter.
 	// This is used in classic histograms to ensure that new counters begin with 0.
@@ -74,13 +79,9 @@ type nativeHistogramSeries struct {
 	// due to the transition from null -> x.
 	firstSeries bool
 
-	// classic
+	// classic, empty if the classic histograms are not emitted
 	countLabels labels.Labels
 	sumLabels   labels.Labels
-	// bucketLabels []labels.Labels
-
-	// Overrides tracking to determine if we need to recreate the series
-	overridesHash uint64
 }
 
 func (hs *nativeHistogramSeries) isNew() bool {
@@ -117,7 +118,7 @@ func newNativeHistogram(name string, buckets []float64, lifecycler Limiter, trac
 		seriesDemand:      NewCardinality(staleDuration, removeStaleSeriesInterval),
 		lifecycler:        lifecycler,
 		traceIDLabelName:  traceIDLabelName,
-		exemplarLabels:    make(prometheus.Labels, 1),
+		bucketLabels:      labels.NewBuilder(labels.EmptyLabels()),
 		buckets:           buckets,
 		histogramOverride: histogramOverride,
 		externalLabels:    externalLabels,
@@ -158,43 +159,13 @@ func (h *nativeHistogram) observeWithExemplarWithHashAt(lbls labels.Labels, hash
 }
 
 func (h *nativeHistogram) newSeries(lbls labels.Labels, hash uint64, value float64, traceID string, multiplier float64, timeMs int64) *nativeHistogramSeries {
-	// Configure histogram based on mode
-	//
-	// Native-only mode sets buckets to nil, and uses the histogram.Exemplars slice as the native exemplar format.
-	// Hybrid mode uses classic buckets and bucket.Exemplar format for compatibility.
-
-	var buckets []float64
-
-	// The native histogram only uses the static buckets when the classic histograms are enabled.
-	hasClassic := hasClassicHistograms(h.histogramOverride)
-	if hasClassic {
-		// Hybrid "both" mode: include classic buckets for compatibility
-		buckets = h.buckets
-	}
-
-	hsh, bucketFactor, maxBucketNum, minResetDur := h.hashOverrides()
-
-	// Configure native histogram options based on mode
-	nativeOpts := prometheus.HistogramOpts{
-		Name:    h.name(),
-		Help:    "Native histogram for metric " + h.name(),
-		Buckets: buckets, // nil for pure native, h.buckets for hybrid
-		// Native histogram parameters
-		NativeHistogramBucketFactor:     bucketFactor,
-		NativeHistogramMaxBucketNumber:  maxBucketNum,
-		NativeHistogramMinResetDuration: minResetDur,
-	}
-
-	if hasClassic {
-		// Hybrid mode: let Prometheus decide defaults for compatibility
-		nativeOpts.NativeHistogramMaxExemplars = -1 // Use default
-	}
+	opts := h.currentOpts()
 
 	newSeries := &nativeHistogramSeries{
-		promHistogram: prometheus.NewHistogram(nativeOpts),
-		lastUpdated:   0,
-		firstSeries:   true,
-		overridesHash: hsh,
+		lastUpdated: 0,
+		firstSeries: true,
+		opts:        opts,
+		hist:        newSparseHistogram(opts, timeMs),
 	}
 
 	h.updateSeries(hash, newSeries, value, traceID, multiplier, timeMs)
@@ -202,42 +173,41 @@ func (h *nativeHistogram) newSeries(lbls labels.Labels, hash uint64, value float
 	lb := newSeriesLabelsBuilder(lbls, h.externalLabels)
 
 	lb.Set(model.MetricNameLabel, h.metricName)
-
 	newSeries.labels = lb.Labels()
-	newSeries.lb = lb
 
-	// _count
-	lb.Set(model.MetricNameLabel, h.nameCount)
-	newSeries.countLabels = lb.Labels()
+	if opts.classic {
+		// _count
+		lb.Set(model.MetricNameLabel, h.nameCount)
+		newSeries.countLabels = lb.Labels()
 
-	// _sum
-	lb.Set(model.MetricNameLabel, h.nameSum)
-	newSeries.sumLabels = lb.Labels()
+		// _sum
+		lb.Set(model.MetricNameLabel, h.nameSum)
+		newSeries.sumLabels = lb.Labels()
+	}
 
-	// Keep the reusable bucket-label builder based on owned labels. The input
-	// labels may be borrowed by the caller and released after this update.
-	lb.Reset(newSeries.labels)
 	return newSeries
 }
 
+// currentOpts returns the histogram options for the current overrides. The
+// options are shared by all series created while the overrides stay the same.
+// seriesMtx has to be held.
+func (h *nativeHistogram) currentOpts() *sparseHistogramOpts {
+	hsh, bucketFactor, maxBucketNum, minResetDur := h.hashOverrides()
+	if h.opts == nil || h.opts.hash != hsh {
+		// The native histogram only uses the static buckets when the classic
+		// histograms are enabled.
+		h.opts = newSparseHistogramOpts(hsh, hasClassicHistograms(h.histogramOverride), h.buckets, bucketFactor, maxBucketNum, minResetDur)
+	}
+	return h.opts
+}
+
 func (h *nativeHistogram) updateSeries(hash uint64, s *nativeHistogramSeries, value float64, traceID string, multiplier float64, timeMs int64) {
-	// multiplier is 1 on the common path, so these loops run exactly once.
-	if traceID == "" {
-		// Interface contract: empty trace ID (including all-zero IDs, which
-		// hex-encode to "") means no exemplar. Observing with an empty label
-		// value would attach a junk traceID="" exemplar; the classic histogram
-		// instead drops empty exemplars at collect time.
-		for i := 0.0; i < multiplier; i++ {
-			s.promHistogram.Observe(value)
-		}
-	} else {
-		// Use Prometheus native exemplar handling.
-		exemplarObserver := s.promHistogram.(prometheus.ExemplarObserver)
-		// ObserveWithExemplar copies the labels synchronously; seriesMtx serializes reuse.
-		h.exemplarLabels[h.traceIDLabelName] = traceID
-		for i := 0.0; i < multiplier; i++ {
-			exemplarObserver.ObserveWithExemplar(value, h.exemplarLabels)
-		}
+	// multiplier is 1 on the common path, so this loop runs exactly once.
+	//
+	// Interface contract: empty trace ID (including all-zero IDs, which
+	// hex-encode to "") means no exemplar.
+	for i := 0.0; i < multiplier; i++ {
+		s.hist.observe(s.opts, value, traceID, timeMs)
 	}
 
 	// lastUpdated rides the observation call (timeMs is supplied by the
@@ -257,20 +227,7 @@ func (h *nativeHistogram) collectMetrics(appender storage.Appender, timeMs int64
 	defer h.seriesMtx.Unlock()
 
 	for _, s := range h.series {
-		// Extract histogram
-		encodedMetric := &dto.Metric{}
-
-		// Encode to protobuf representation
-		err := s.promHistogram.Write(encodedMetric)
-		if err != nil {
-			return err
-		}
-
-		// NOTE: Store the encoded histogram here so we can keep track of the
-		// exemplars that have been sent.  The value is updated here, but the
-		// pointers remain the same, and so Reset() call below can be used to clear
-		// the exemplars.
-		s.histogram = encodedMetric.GetHistogram()
+		s.hist.resetIfDue(s.opts, timeMs)
 
 		// If we are in "both" or "classic" mode, also emit classic histograms.
 		if hasClassicHistograms(h.histogramOverride) {
@@ -282,7 +239,7 @@ func (h *nativeHistogram) collectMetrics(appender storage.Appender, timeMs int64
 
 		// If we are in "both" or "native" mode, also emit native histograms.
 		if hasNativeHistograms(h.histogramOverride) {
-			nativeErr := h.nativeHistograms(appender, s.labels, timeMs, s)
+			nativeErr := h.nativeHistograms(appender, timeMs, s)
 			if nativeErr != nil {
 				return nativeErr
 			}
@@ -317,7 +274,7 @@ func (h *nativeHistogram) removeStaleSeries(appender storage.Appender, timeMs, s
 
 	errs := []error{}
 	for hash, s := range h.series {
-		if s.overridesHash != overridesHash {
+		if s.opts.hash != overridesHash {
 			// The overrides have changed, so we need to recreate the series.
 			delete(h.series, hash)
 			h.lifecycler.OnDelete(hash, h.activeSeriesPerHistogramSerie())
@@ -339,41 +296,22 @@ func (h *nativeHistogram) removeStaleSeries(appender storage.Appender, timeMs, s
 				}
 			}
 
-			if hasClassicHistograms(h.histogramOverride) {
-				// Read the buckets even if this series has never been collected.
-				encodedMetric := &dto.Metric{}
-				if err := s.promHistogram.Write(encodedMetric); err != nil {
-					errs = append(errs, err)
-					delete(h.series, hash)
-					h.lifecycler.OnDelete(hash, h.activeSeriesPerHistogramSerie())
-					continue
-				}
-
+			if s.opts.classic {
 				appendStale(s.countLabels)
 				appendStale(s.sumLabels)
 
 				// Build bucket labels from the native series' base labels,
 				// preserving dimensions and external labels.
-				lb := labels.NewBuilder(s.labels)
+				lb := h.bucketLabels
+				lb.Reset(s.labels)
 				lb.Set(model.MetricNameLabel, h.nameBucket)
 
-				infBucketWasAdded := false
-				for _, bucket := range encodedMetric.GetHistogram().GetBucket() {
-					upperBound := bucket.GetUpperBound()
+				for _, upperBound := range s.opts.upperBounds {
 					lb.Set(labels.BucketLabel, formatFloat(upperBound))
 					appendStale(lb.Labels())
-
-					if math.IsInf(upperBound, 1) {
-						infBucketWasAdded = true
-					}
 				}
-
-				// Match classicHistograms: +Inf is emitted even when the
-				// Prometheus histogram snapshot does not contain it.
-				if !infBucketWasAdded {
-					lb.Set(labels.BucketLabel, "+Inf")
-					appendStale(lb.Labels())
-				}
+				lb.Set(labels.BucketLabel, "+Inf")
+				appendStale(lb.Labels())
 			}
 
 			if hasNativeHistograms(h.histogramOverride) {
@@ -424,14 +362,16 @@ func (h *nativeHistogram) activeSeriesPerHistogramSerie() uint32 {
 	return total
 }
 
-func (h *nativeHistogram) nativeHistograms(appender storage.Appender, lbls labels.Labels, timeMs int64, s *nativeHistogramSeries) (err error) {
+func (h *nativeHistogram) nativeHistograms(appender storage.Appender, timeMs int64, s *nativeHistogramSeries) error {
+	lbls := s.labels
+
 	// If this is a new series, append a zero histogram at the end of the last minute.
 	// This avoids Prometheus throwing away the first value when a metric is aged out
 	// and recreated (the transition from null -> x).
 	if s.isNew() {
 		endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
 		zeroHist := &promhistogram.Histogram{
-			Schema: s.histogram.GetSchema(),
+			Schema: s.hist.schema,
 		}
 		_, err := appender.AppendHistogram(0, lbls, endOfLastMinuteMs, zeroHist, nil)
 		if err != nil && !isOutOfOrderError(err) {
@@ -439,195 +379,101 @@ func (h *nativeHistogram) nativeHistograms(appender storage.Appender, lbls label
 		}
 	}
 
-	// Decode to Prometheus representation
-	hist := promhistogram.Histogram{
-		Schema:        s.histogram.GetSchema(),
-		Count:         s.histogram.GetSampleCount(),
-		Sum:           s.histogram.GetSampleSum(),
-		ZeroThreshold: s.histogram.GetZeroThreshold(),
-		ZeroCount:     s.histogram.GetZeroCount(),
-	}
-	if len(s.histogram.PositiveSpan) > 0 {
-		hist.PositiveSpans = make([]promhistogram.Span, len(s.histogram.PositiveSpan))
-		for i, span := range s.histogram.PositiveSpan {
-			hist.PositiveSpans[i] = promhistogram.Span{
-				Offset: span.GetOffset(),
-				Length: span.GetLength(),
-			}
-		}
-	}
-	hist.PositiveBuckets = s.histogram.PositiveDelta
-	if len(s.histogram.NegativeSpan) > 0 {
-		hist.NegativeSpans = make([]promhistogram.Span, len(s.histogram.NegativeSpan))
-		for i, span := range s.histogram.NegativeSpan {
-			hist.NegativeSpans[i] = promhistogram.Span{
-				Offset: span.GetOffset(),
-				Length: span.GetLength(),
-			}
-		}
-	}
-	hist.NegativeBuckets = s.histogram.NegativeDelta
-
-	// Append the native histogram
-	ref, err := appender.AppendHistogram(0, lbls, timeMs, &hist, nil)
+	ref, err := appender.AppendHistogram(0, lbls, timeMs, s.hist.native(s.opts), nil)
 	if err != nil {
 		return err
 	}
 
-	// NOTE: two exemplar formats are used:
-	// Native exemplars use the histogram.Exemplars slice, which is the native format.
-	// Bucket exemplars use the bucket.Exemplar field, which is the classic format.
-	//
-	// Use native exemplars when available, falling back to bucket exemplars
-
-	for _, ex := range s.histogram.Exemplars {
-		if ex != nil && len(ex.Label) > 0 {
-			_, err = appender.AppendExemplar(ref, lbls, exemplar.Exemplar{
-				Labels: convertLabelPairToLabels(ex.GetLabel()),
-				Value:  ex.GetValue(),
-				Ts:     timeMs,
-			})
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	// NOTE: We clear the native exemplar slice to prevent accumulation, but the
-	// client_golang package handles the expiration of exemplars internally, and
-	// we don't have control over clearing the native histogram exemplars in the
-	// same way we do for the class histogram exemplars.
-	if len(s.histogram.Exemplars) > 0 {
-		clear(s.histogram.Exemplars)
-		s.histogram.Exemplars = s.histogram.Exemplars[:0]
-	}
-
-	// For pure native mode, never emit bucket exemplars - only native ones
-	// For hybrid mode, fallback to bucket exemplars if no native exemplars available
-	isHybridMode := hasClassicHistograms(h.histogramOverride)
-	if isHybridMode && len(s.histogram.Exemplars) == 0 {
-		// Hybrid mode fallback: use bucket exemplars if no native exemplars
-		for _, bucket := range s.histogram.Bucket {
-			if bucket.Exemplar != nil && len(bucket.Exemplar.Label) > 0 {
-				_, err = appender.AppendExemplar(ref, lbls, exemplar.Exemplar{
-					Labels: convertLabelPairToLabels(bucket.Exemplar.GetLabel()),
-					Value:  bucket.Exemplar.GetValue(),
-					Ts:     timeMs,
-				})
-				if err != nil {
-					return err
-				}
-				// Don't clear bucket exemplars here as they might be needed for classic emission
-			}
-		}
-	}
-
-	return err
-}
-
-func (h *nativeHistogram) classicHistograms(appender storage.Appender, timeMs int64, s *nativeHistogramSeries) error {
-	if s.isNew() {
-		endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
-		_, err := appender.Append(0, s.sumLabels, endOfLastMinuteMs, 0)
-		if err != nil && !isOutOfOrderError(err) {
-			return err
-		}
-		_, err = appender.Append(0, s.countLabels, endOfLastMinuteMs, 0)
-		if err != nil && !isOutOfOrderError(err) {
-			return err
-		}
-	}
-
-	// sum
-	_, err := appender.Append(0, s.sumLabels, timeMs, s.histogram.GetSampleSum())
-	if err != nil {
-		return err
-	}
-
-	// count
-	_, err = appender.Append(0, s.countLabels, timeMs, getIfGreaterThenZeroOr(s.histogram.GetSampleCountFloat(), s.histogram.GetSampleCount()))
-	if err != nil {
-		return err
-	}
-
-	// bucket
-	s.lb.Set(model.MetricNameLabel, h.metricName+"_bucket")
-
-	// the Prometheus histogram will sometimes add the +Inf bucket, it depends on whether there is an exemplar
-	// for that bucket or not. To avoid adding it twice, keep track of it with this boolean.
-	infBucketWasAdded := false
-
-	for _, bucket := range s.histogram.Bucket {
-		// add "le" label
-		s.lb.Set(labels.BucketLabel, formatFloat(bucket.GetUpperBound()))
-
-		if bucket.GetUpperBound() == math.Inf(1) {
-			infBucketWasAdded = true
-		}
-		if s.isNew() {
-			endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
-			_, appendErr := appender.Append(0, s.lb.Labels(), endOfLastMinuteMs, 0)
-			if appendErr != nil && !isOutOfOrderError(appendErr) {
-				return appendErr
-			}
-		}
-
-		ref, appendErr := appender.Append(0, s.lb.Labels(), timeMs, getIfGreaterThenZeroOr(bucket.GetCumulativeCountFloat(), bucket.GetCumulativeCount()))
-		if appendErr != nil {
-			return appendErr
-		}
-
-		// Check for exemplars from prometheus histogram
-		if bucket.Exemplar != nil && len(bucket.Exemplar.Label) > 0 {
-			_, err = appender.AppendExemplar(ref, s.lb.Labels(), exemplar.Exemplar{
-				Labels: convertLabelPairToLabels(bucket.Exemplar.GetLabel()),
-				Value:  bucket.Exemplar.GetValue(),
-				Ts:     timeMs,
-			})
-			if err != nil {
-				return err
-			}
-			bucket.Exemplar.Reset()
-		}
-	}
-
-	if !infBucketWasAdded {
-		// Add +Inf bucket
-		s.lb.Set(labels.BucketLabel, "+Inf")
-		if s.isNew() {
-			endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
-			_, err = appender.Append(0, s.lb.Labels(), endOfLastMinuteMs, 0)
-			if err != nil && !isOutOfOrderError(err) {
-				return err
-			}
-		}
-		_, err := appender.Append(0, s.lb.Labels(), timeMs, getIfGreaterThenZeroOr(s.histogram.GetSampleCountFloat(), s.histogram.GetSampleCount()))
+	// The exemplars stay with the histogram until newer ones replace them, so they
+	// are sent again with every collection. With classic buckets there are none
+	// here: the exemplars are attached to the classic buckets instead.
+	for _, ex := range s.hist.exemplars {
+		_, err = appender.AppendExemplar(ref, lbls, exemplar.Exemplar{
+			Labels: labels.FromStrings(h.traceIDLabelName, ex.traceID),
+			Value:  ex.value,
+			Ts:     timeMs,
+		})
 		if err != nil {
 			return err
 		}
 	}
 
-	// drop "le" label again
-	s.lb.Del(labels.BucketLabel)
-
 	return nil
 }
 
-func convertLabelPairToLabels(lbps []*dto.LabelPair) labels.Labels {
-	lbs := make([]labels.Label, len(lbps))
-	for i, lbp := range lbps {
-		lbs[i] = labels.Label{
-			Name:  lbp.GetName(),
-			Value: lbp.GetValue(),
+func (h *nativeHistogram) classicHistograms(appender storage.Appender, timeMs int64, s *nativeHistogramSeries) error {
+	// A new series gets a zero sample at the end of the last minute before its
+	// first value, like the native histogram does.
+	endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
+	appendZero := func(lbls labels.Labels) error {
+		if !s.isNew() {
+			return nil
+		}
+		_, err := appender.Append(0, lbls, endOfLastMinuteMs, 0)
+		if err != nil && !isOutOfOrderError(err) {
+			return err
+		}
+		return nil
+	}
+
+	if err := appendZero(s.sumLabels); err != nil {
+		return err
+	}
+	if err := appendZero(s.countLabels); err != nil {
+		return err
+	}
+
+	// sum
+	if _, err := appender.Append(0, s.sumLabels, timeMs, s.hist.sum); err != nil {
+		return err
+	}
+
+	// count
+	if _, err := appender.Append(0, s.countLabels, timeMs, float64(s.hist.count)); err != nil {
+		return err
+	}
+
+	// bucket
+	lb := h.bucketLabels
+	lb.Reset(s.labels)
+	lb.Set(model.MetricNameLabel, h.nameBucket)
+
+	appendBucket := func(i int, le string, cumulativeCount uint64) error {
+		lb.Set(labels.BucketLabel, le)
+		lbls := lb.Labels()
+
+		if err := appendZero(lbls); err != nil {
+			return err
+		}
+		ref, err := appender.Append(0, lbls, timeMs, float64(cumulativeCount))
+		if err != nil {
+			return err
+		}
+
+		// An exemplar is sent once, then it makes room for the next one.
+		if i >= len(s.hist.bucketExemplars) || s.hist.bucketExemplars[i].traceID == "" {
+			return nil
+		}
+		ex := &s.hist.bucketExemplars[i]
+		_, err = appender.AppendExemplar(ref, lbls, exemplar.Exemplar{
+			Labels: labels.FromStrings(h.traceIDLabelName, ex.traceID),
+			Value:  ex.value,
+			Ts:     timeMs,
+		})
+		if err != nil {
+			// Keep the exemplar for the next collection.
+			return err
+		}
+		*ex = sparseExemplar{}
+		return nil
+	}
+
+	var cumulativeCount uint64
+	for i, upperBound := range s.opts.upperBounds {
+		cumulativeCount += s.hist.buckets[i]
+		if err := appendBucket(i, formatFloat(upperBound), cumulativeCount); err != nil {
+			return err
 		}
 	}
-	return labels.New(lbs...)
-}
-
-// getIfGreaterThenZeroOr returns v1 is if it's greater than zero, otherwise it returns v2.
-func getIfGreaterThenZeroOr(v1 float64, v2 uint64) float64 {
-	if v1 > 0 {
-		return v1
-	}
-	return float64(v2)
+	return appendBucket(len(s.opts.upperBounds), "+Inf", s.hist.count)
 }
