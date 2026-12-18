@@ -255,6 +255,92 @@ func TestColumnIteratorSeekToFilter(t *testing.T) {
 	})
 }
 
+// TestSyncIteratorSeekReslice seeks more than 1000 values ahead, which makes seekWithinPage
+// reslice the page, and then keeps reading. The results must match an iterator that reads
+// every value.
+func TestSyncIteratorSeekReslice(t *testing.T) {
+	type testSpan struct {
+		ID int64
+	}
+	type testTrace struct {
+		Spans []testSpan `parquet:",list"`
+	}
+	traces := make([]testTrace, 100)
+	for i := range traces {
+		traces[i].Spans = make([]testSpan, 100)
+		for j := range traces[i].Spans {
+			traces[i].Spans[j].ID = int64(i*1000 + j)
+		}
+	}
+
+	// Both files have two row groups; every seek target is inside the first one.
+	flat := createTestFile(t, 10_000)
+	nested := createFileWith(t, context.Background(), traces)
+
+	tcs := []struct {
+		name    string
+		pf      *parquet.File
+		maxDef  int
+		seekTo  RowNumber
+		seekDef int
+		before  int // values read before the seek
+		filter  Predicate
+	}{
+		{name: "flat", pf: flat, seekTo: rn(4000), before: 3},
+		{name: "flat filtered", pf: flat, seekTo: rn(4000), before: 3, filter: NewSkipNilsPredicate()},
+		{name: "flat first read", pf: flat, seekTo: rn(4000)},
+		{name: "nested", pf: nested, maxDef: 1, seekTo: rn(30, 10), seekDef: 1, before: 3},
+		{name: "nested filtered", pf: nested, maxDef: 1, seekTo: rn(30, 10), seekDef: 1, before: 3, filter: NewSkipNilsPredicate()},
+		{name: "nested first read", pf: nested, maxDef: 1, seekTo: rn(30, 10), seekDef: 1},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			type hit struct {
+				rn RowNumber
+				v  int64
+			}
+			opts := func(filter Predicate) []SyncIteratorOpt {
+				return []SyncIteratorOpt{SyncIteratorOptSelectAs("v"), SyncIteratorOptMaxDefinitionLevel(tc.maxDef), SyncIteratorOptPredicate(filter)}
+			}
+
+			var want []hit
+			all := NewSyncIterator(context.TODO(), tc.pf.RowGroups(), 0, opts(nil)...)
+			defer all.Close()
+			for i := 0; ; i++ {
+				res, err := all.Next()
+				require.NoError(t, err)
+				if res == nil {
+					break
+				}
+				if i < tc.before || CompareRowNumbers(tc.seekDef, res.RowNumber, tc.seekTo) >= 0 {
+					want = append(want, hit{res.RowNumber, res.Entries[0].Value.Int64()})
+				}
+			}
+
+			iter := NewSyncIterator(context.TODO(), tc.pf.RowGroups(), 0, opts(tc.filter)...)
+			defer iter.Close()
+			var got []hit
+			for range tc.before {
+				res, err := iter.Next()
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				got = append(got, hit{res.RowNumber, res.Entries[0].Value.Int64()})
+			}
+			res, err := iter.SeekTo(tc.seekTo, tc.seekDef)
+			require.NoError(t, err)
+			// a resliced page starts right before the target, an unsliced one at the row group start
+			require.Equal(t, TruncateRowNumber(0, tc.seekTo).Preceding(), iter.currPageMin, "the seek must reslice the page")
+			require.NotEqual(t, iter.currRowGroupMin, iter.currPageMin, "the seek must reslice the page")
+			for res != nil {
+				got = append(got, hit{res.RowNumber, res.Entries[0].Value.Int64()})
+				res, err = iter.Next()
+				require.NoError(t, err)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestColumnIteratorPredicate(t *testing.T) {
 	for _, tc := range iterTestCases {
 		t.Run(tc.name, func(t *testing.T) {

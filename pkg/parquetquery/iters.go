@@ -819,6 +819,7 @@ func (c *SyncIterator) seekWithinPage(to RowNumber, definitionLevel int) {
 	pq.Release(c.currPage)
 	c.currPage = pg
 	c.currPageMin = c.curr
+	c.currBufN = 0
 	c.currPageN = 0
 	// Dictionary pages never take a buffer. Returning nil would put an empty slice in
 	// the pool, and the next Get would allocate a new buffer.
@@ -894,18 +895,12 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 		}
 
 		// Read next batch of values if needed
-		if c.currBuf == nil {
-			c.currBuf = syncIteratorPoolGet(c.readSize, 0)
-		}
-		if c.currBufN >= len(c.currBuf) || len(c.currBuf) == 0 {
-			c.currBuf = c.currBuf[:cap(c.currBuf)]
-			n, err := c.currValues.ReadValues(c.currBuf)
-			if err != nil && !errors.Is(err, io.EOF) {
+		if c.currBufN >= len(c.currBuf) {
+			ok, err := c.refill()
+			if err != nil {
 				return EmptyRowNumber(), nil, err
 			}
-			c.currBuf = c.currBuf[:n]
-			c.currBufN = 0
-			if n == 0 {
+			if !ok {
 				// This value reader and page are exhausted.
 				c.setPage(nil)
 				continue
@@ -941,6 +936,23 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 			return c.curr, v, nil
 		}
 	}
+}
+
+// refill reads the next batch of values of the current page into currBuf and resets
+// currBufN. It is used when dictionary pushdown is inactive. It returns false if the
+// page has no values left.
+func (c *SyncIterator) refill() (bool, error) {
+	if c.currBuf == nil {
+		c.currBuf = syncIteratorPoolGet(c.readSize, 0)
+	}
+	c.currBuf = c.currBuf[:cap(c.currBuf)]
+	n, err := c.currValues.ReadValues(c.currBuf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	c.currBuf = c.currBuf[:n]
+	c.currBufN = 0
+	return n > 0, nil
 }
 
 // beforeSeekTarget returns true if the iterator's current position is before the seek target.
