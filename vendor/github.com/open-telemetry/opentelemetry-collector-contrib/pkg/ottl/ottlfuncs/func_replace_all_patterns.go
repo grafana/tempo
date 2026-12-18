@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/xpdata"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
@@ -72,12 +73,12 @@ func replaceAllPatterns[K any](target ottl.PMapGetSetter[K], mode string, regexP
 		switch mode {
 		case modeValue:
 			for _, value := range val.All() {
-				if value.Type() != pcommon.ValueTypeStr || !cp.MatchString(value.Str()) {
+				if value.Type() != pcommon.ValueTypeStr || !compiledPattern.matchString(cp, value.Str()) {
 					continue
 				}
 				if !fn.IsEmpty() {
-					updatedString, err := applyOptReplaceFunction(ctx, tCtx, cp, fn, value.Str(), replacementVal, replacementFormat)
-					if err != nil {
+					updatedString, applyErr := applyOptReplaceFunction(ctx, tCtx, cp, fn, value.Str(), replacementVal, replacementFormat)
+					if applyErr != nil {
 						continue
 					}
 					value.SetStr(updatedString)
@@ -86,27 +87,46 @@ func replaceAllPatterns[K any](target ottl.PMapGetSetter[K], mode string, regexP
 				}
 			}
 		case modeKey:
-			// Because we are changing the keys we cannot do in-place update, but we can move values to the
-			// updated map and then move back the updated map to the initial map to avoid a copy in the target.Set,
-			// because the pcommon.Map.CopyTo will not do a copy if it is the same object in this case val.
-			updated := pcommon.NewMap()
-			updated.EnsureCapacity(val.Len())
-			for key, value := range val.All() {
-				if !cp.MatchString(key) {
-					value.MoveTo(updated.PutEmpty(key))
-					continue
-				}
-				if !fn.IsEmpty() {
-					updatedKey, err := applyOptReplaceFunction(ctx, tCtx, cp, fn, key, replacementVal, replacementFormat)
-					if err != nil {
-						continue
-					}
-					value.MoveTo(updated.PutEmpty(updatedKey))
-				} else {
-					value.MoveTo(updated.PutEmpty(cp.ReplaceAllString(key, replacementVal)))
+			hasMatch := false
+			for key := range val.All() {
+				if compiledPattern.matchString(cp, key) {
+					hasMatch = true
+					break
 				}
 			}
-			updated.MoveTo(val)
+			if !hasMatch {
+				break
+			}
+
+			// Append each unique key without pcommon.Map.PutEmpty's linear duplicate check. Keeping the
+			// first destination value for each key preserves entry order while later values overwrite it.
+			var updated xpdata.MapBuilder
+			updated.EnsureCapacity(val.Len())
+			valuesByKey := make(map[string]pcommon.Value, val.Len())
+			for key, value := range val.All() {
+				updatedKey := key
+				if compiledPattern.matchString(cp, key) {
+					if !fn.IsEmpty() {
+						transformedKey, applyErr := applyOptReplaceFunction(ctx, tCtx, cp, fn, key, replacementVal, replacementFormat)
+						if applyErr != nil {
+							continue
+						}
+						updatedKey = transformedKey
+					} else {
+						updatedKey = cp.ReplaceAllString(key, replacementVal)
+					}
+				}
+
+				if updatedValue, ok := valuesByKey[updatedKey]; ok {
+					value.MoveTo(updatedValue)
+					continue
+				}
+
+				updatedValue := updated.AppendEmpty(updatedKey)
+				value.MoveTo(updatedValue)
+				valuesByKey[updatedKey] = updatedValue
+			}
+			updated.UnsafeIntoMap(val)
 		}
 		return nil, target.Set(ctx, tCtx, val)
 	}, nil

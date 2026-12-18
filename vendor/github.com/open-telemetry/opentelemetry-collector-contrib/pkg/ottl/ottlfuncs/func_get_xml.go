@@ -4,12 +4,22 @@
 package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottlfuncs"
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/antchfx/xmlquery"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
+)
+
+// The result of GetXML is limited to (getXMLResultSizeFactor x len(target))
+// or minGetXMLResultLimit bytes, whichever is larger.
+const (
+	minGetXMLResultLimit   = 1 << 20
+	getXMLResultSizeFactor = 16
 )
 
 type getXMLArguments[K any] struct {
@@ -59,21 +69,37 @@ func getXML[K any](target ottl.StringGetter[K], xPath string) ottl.ExprFunc[K] {
 			return nil, err
 		}
 
-		result := &xmlquery.Node{Type: xmlquery.DocumentNode}
+		// Write each match on its own and leave the parsed document as it is.
+		// Matches can be nested in each other, so they must not be linked
+		// together under a new parent.
+		maxResultSize := max(minGetXMLResultLimit, getXMLResultSizeFactor*len(targetVal))
+		var result strings.Builder
+		// A shared buffered writer keeps xmlquery from allocating one per match.
+		w := bufio.NewWriter(&result)
 		for _, n := range nodes {
 			switch n.Type {
 			case xmlquery.ElementNode, xmlquery.TextNode:
-				xmlquery.AddChild(result, n)
+				err = n.Write(w, true)
 			case xmlquery.AttributeNode, xmlquery.CharDataNode:
 				// get the value
-				xmlquery.AddChild(result, &xmlquery.Node{
+				value := &xmlquery.Node{
 					Type: xmlquery.TextNode,
 					Data: n.InnerText(),
-				})
+				}
+				err = value.Write(w, true)
 			default:
 				continue
 			}
+			if err != nil {
+				return nil, err
+			}
+			if result.Len()+w.Buffered() > maxResultSize {
+				return nil, fmt.Errorf("GetXML result exceeds maximum size of %d bytes", maxResultSize)
+			}
 		}
-		return result.OutputXML(false), nil
+		if err := w.Flush(); err != nil {
+			return nil, err
+		}
+		return result.String(), nil
 	}
 }

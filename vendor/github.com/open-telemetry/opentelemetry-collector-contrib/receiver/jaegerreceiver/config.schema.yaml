@@ -24,7 +24,8 @@ $defs:
         x-optional: true
         $ref: go.opentelemetry.io/collector/config/confighttp.server_config
   remote_sampling_config:
-    description: RemoteSamplingConfig defines config key for remote sampling fetch endpoint
+    description: RemoteSamplingConfig defines config key for remote sampling fetch
+      endpoint
     type: object
     properties:
       host_endpoint:
