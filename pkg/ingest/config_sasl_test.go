@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/grafana/dskit/flagext"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/sasl"
 	awssasl "github.com/twmb/franz-go/pkg/sasl/aws"
@@ -218,9 +223,25 @@ func TestKafkaConfig_Validate_SASLMechanism(t *testing.T) {
 			wantErr: errIncompleteMSKIAMSecret,
 		},
 		{
-			name: "msk iam with no source is rejected",
+			name: "msk iam with no source uses default credentials",
 			mutate: func(c *KafkaConfig) {
 				c.SASL.Mechanism = SASLMechanismMSKIAM
+			},
+		},
+		{
+			name: "msk iam with a session token but no keys is rejected",
+			mutate: func(c *KafkaConfig) {
+				c.SASL.Mechanism = SASLMechanismMSKIAM
+				c.SASL.MSKIAM.Secret.SessionToken = flagext.SecretWithValue("st")
+			},
+			wantErr: errIncompleteMSKIAMSecret,
+		},
+		{
+			name: "msk iam with multiple explicit sources is rejected",
+			mutate: func(c *KafkaConfig) {
+				c.SASL.Mechanism = SASLMechanismMSKIAM
+				c.SASL.MSKIAM.FilePath = "/tmp/credentials.json"
+				c.SASL.MSKIAM.HTTPSocketPath = "/tmp/credentials.sock"
 			},
 			wantErr: ErrSASLMSKIAMBadConfig,
 		},
@@ -439,6 +460,191 @@ func TestMSKIAMCredentialsFromSources(t *testing.T) {
 			require.Equal(t, secret, gotSecret)
 		})
 	}
+}
+
+const mskTestBroker = "b-1.example.kafka.eu-central-1.amazonaws.com:9098"
+
+// TestMSKIAMDefaultCredentials verifies signing with AWS credentials from the environment.
+func TestMSKIAMDefaultCredentials(t *testing.T) {
+	setHermeticAWSEnv(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")
+	t.Setenv("AWS_SESSION_TOKEN", "session-token")
+
+	cfg := KafkaAuthConfig{}
+	cfg.RegisterFlagsWithPrefix("", flag.NewFlagSet("", flag.PanicOnError))
+	cfg.Mechanism = SASLMechanismMSKIAM
+	cfg.MSKIAM.Secret.UserAgent = "tempo-test"
+
+	m, ok, err := saslMechanism(cfg)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "AWS_MSK_IAM", m.Name())
+
+	_, challenge, err := m.Authenticate(t.Context(), mskTestBroker)
+	require.NoError(t, err)
+
+	got := requireMSKIAMChallenge(t, challenge, "AKIDEXAMPLE", "session-token")
+	require.Equal(t, "tempo-test", got["user-agent"])
+}
+
+func TestMSKIAMDefaultCredentials_IRSA(t *testing.T) {
+	setHermeticAWSEnv(t)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "AssumeRoleWithWebIdentity", r.FormValue("Action"))
+		assert.Equal(t, "arn:aws:iam::123456789012:role/tempo", r.FormValue("RoleArn"))
+		switch requests.Add(1) {
+		case 1:
+			assert.Equal(t, "first-token", r.FormValue("WebIdentityToken"))
+			// Still valid, but inside the five-minute refresh window.
+			writeSTSCredentials(t, w, "FIRST", "first-session", 4*time.Minute)
+		case 2:
+			assert.Equal(t, "rotated-token", r.FormValue("WebIdentityToken"))
+			writeSTSCredentials(t, w, "SECOND", "second-session", time.Hour)
+		default:
+			t.Error("unexpected STS request while credentials are cached")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	tokenPath := setWebIdentityEnv(t, server.URL)
+
+	m, ok, err := saslMechanism(KafkaAuthConfig{Mechanism: SASLMechanismMSKIAM})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Zero(t, requests.Load())
+
+	// The same mechanism must recover when the token appears.
+	_, _, err = m.Authenticate(t.Context(), mskTestBroker)
+	require.ErrorContains(t, err, "retrieving default AWS credentials")
+	require.Zero(t, requests.Load())
+
+	require.NoError(t, os.WriteFile(tokenPath, []byte("first-token"), 0o600))
+	_, challenge, err := m.Authenticate(t.Context(), mskTestBroker)
+	require.NoError(t, err)
+	requireMSKIAMChallenge(t, challenge, "FIRST", "first-session")
+	require.Equal(t, int32(1), requests.Load())
+
+	require.NoError(t, os.WriteFile(tokenPath, []byte("rotated-token"), 0o600))
+	for range 2 {
+		_, challenge, err = m.Authenticate(t.Context(), mskTestBroker)
+		require.NoError(t, err)
+		requireMSKIAMChallenge(t, challenge, "SECOND", "second-session")
+		require.Equal(t, int32(2), requests.Load())
+	}
+}
+
+func TestMSKIAMDefaultCredentials_StalledRequest(t *testing.T) {
+	for _, provider := range []string{"IRSA", "Pod Identity"} {
+		t.Run(provider, func(t *testing.T) {
+			setHermeticAWSEnv(t)
+			var requests atomic.Int32
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					// Stall the first request until the SDK times out.
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				if provider == "IRSA" {
+					writeSTSCredentials(t, w, "RECOVERED", "new-session", time.Hour)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, err := w.Write([]byte(`{"AccessKeyId":"RECOVERED","SecretAccessKey":"secret","Token":"new-session"}`))
+				assert.NoError(t, err)
+			}))
+			defer server.Close()
+			defer close(release)
+
+			if provider == "IRSA" {
+				tokenPath := setWebIdentityEnv(t, server.URL)
+				require.NoError(t, os.WriteFile(tokenPath, []byte("token"), 0o600))
+			} else {
+				t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", server.URL)
+			}
+
+			m, err := mskIAMMechanismFromDefaultCredentials(t.Context(), "", 250*time.Millisecond)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, challenge, err := m.Authenticate(ctx, mskTestBroker)
+			require.NoError(t, err)
+			requireMSKIAMChallenge(t, challenge, "RECOVERED", "new-session")
+			require.Equal(t, int32(2), requests.Load())
+		})
+	}
+}
+
+func requireMSKIAMChallenge(t *testing.T, challenge []byte, accessKey, sessionToken string) map[string]string {
+	t.Helper()
+	var got map[string]string
+	require.NoError(t, json.Unmarshal(challenge, &got))
+	signedAt, err := time.Parse("20060102T150405Z", got["x-amz-date"])
+	require.NoError(t, err)
+	require.Equal(t, accessKey+"/"+signedAt.Format("20060102")+"/eu-central-1/kafka-cluster/aws4_request", got["x-amz-credential"])
+	require.Equal(t, sessionToken, got["x-amz-security-token"])
+	return got
+}
+
+func setWebIdentityEnv(t *testing.T, endpoint string) string {
+	t.Helper()
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenPath)
+	t.Setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/tempo")
+	t.Setenv("AWS_ENDPOINT_URL_STS", endpoint)
+	return tokenPath
+}
+
+func writeSTSCredentials(t *testing.T, w http.ResponseWriter, accessKey, sessionToken string, ttl time.Duration) {
+	t.Helper()
+	w.Header().Set("Content-Type", "text/xml")
+	_, err := fmt.Fprintf(w, `<AssumeRoleWithWebIdentityResponse>
+		<AssumeRoleWithWebIdentityResult>
+			<Credentials>
+				<AccessKeyId>%s</AccessKeyId>
+				<SecretAccessKey>secret</SecretAccessKey>
+				<SessionToken>%s</SessionToken>
+				<Expiration>%s</Expiration>
+			</Credentials>
+		</AssumeRoleWithWebIdentityResult>
+	</AssumeRoleWithWebIdentityResponse>`, accessKey, sessionToken, time.Now().UTC().Add(ttl).Format(time.RFC3339))
+	assert.NoError(t, err)
+}
+
+// TestMSKIAMDefaultCredentials_LoadError checks for AWS config errors at client setup.
+func TestMSKIAMDefaultCredentials_LoadError(t *testing.T) {
+	setHermeticAWSEnv(t)
+	t.Setenv("AWS_PROFILE", "does-not-exist")
+
+	cfg := KafkaAuthConfig{}
+	cfg.RegisterFlagsWithPrefix("", flag.NewFlagSet("", flag.PanicOnError))
+	cfg.Mechanism = SASLMechanismMSKIAM
+
+	opts, err := kafkaAuthOptions(cfg)
+	require.ErrorContains(t, err, "loading default AWS config")
+	require.Nil(t, opts)
+}
+
+// setHermeticAWSEnv isolates the credential chain from the host and disables IMDS.
+func setHermeticAWSEnv(t *testing.T) {
+	t.Helper()
+
+	for _, env := range os.Environ() {
+		if key, _, _ := strings.Cut(env, "="); strings.HasPrefix(key, "AWS_") {
+			t.Setenv(key, "")
+		}
+	}
+	emptyFile := filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600))
+	t.Setenv("AWS_CONFIG_FILE", emptyFile)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", emptyFile)
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_REGION", "us-west-2")
 }
 
 // TestKafkaConfig_Validate_TLS ensures TLS misconfiguration is surfaced when

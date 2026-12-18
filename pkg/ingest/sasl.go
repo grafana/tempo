@@ -9,6 +9,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl"
 	awssasl "github.com/twmb/franz-go/pkg/sasl/aws"
@@ -66,7 +70,8 @@ func saslMechanism(cfg KafkaAuthConfig) (sasl.Mechanism, bool, error) {
 	case SASLMechanismOauthbearer:
 		return cfg.Oauthbearer.mechanism(), true, nil
 	case SASLMechanismMSKIAM:
-		return cfg.MSKIAM.mechanism(), true, nil
+		m, err := cfg.MSKIAM.mechanism()
+		return m, err == nil, err
 	default:
 		return nil, false, fmt.Errorf("unknown SASL mechanism: %v", cfg.Mechanism)
 	}
@@ -96,8 +101,47 @@ func (s KafkaOauthbearerStaticConfig) mechanism() (sasl.Mechanism, bool) {
 	}.AsMechanism(), true
 }
 
-func (cfg KafkaAuthMSKIAMConfig) mechanism() sasl.Mechanism {
-	return saslMechanismFromSources(kafkaSASLConfig[KafkaMSKIAMStaticConfig](cfg), awssasl.ManagedStreamingIAM)
+func (cfg KafkaAuthMSKIAMConfig) mechanism() (sasl.Mechanism, error) {
+	if cfg.usesDefaultCredentials() {
+		return mskIAMMechanismFromDefaultCredentials(context.Background(), cfg.Secret.UserAgent, 10*time.Second)
+	}
+	return saslMechanismFromSources(kafkaSASLConfig[KafkaMSKIAMStaticConfig](cfg), awssasl.ManagedStreamingIAM), nil
+}
+
+// mskIAMMechanismFromDefaultCredentials loads AWS config once per Kafka client.
+// The SDK retrieves and caches credentials on first use.
+func mskIAMMechanismFromDefaultCredentials(ctx context.Context, userAgent string, requestTimeout time.Duration) (sasl.Mechanism, error) {
+	// Shared refreshes ignore caller cancellation, so bound each HTTP attempt.
+	httpClient := awshttp.NewBuildableClient().WithTimeout(requestTimeout)
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
+		awsconfig.WithHTTPClient(httpClient),
+		// EKS Pod Identity and ECS use a separate endpoint credentials client.
+		awsconfig.WithEndpointCredentialOptions(func(o *endpointcreds.Options) {
+			o.HTTPClient = httpClient
+		}),
+		awsconfig.WithCredentialsCacheOptions(func(o *aws.CredentialsCacheOptions) {
+			// Web identity credentials otherwise remain cached until they expire.
+			o.ExpiryWindow = 5 * time.Minute
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("loading default AWS config for SASL AWS_MSK_IAM: %w", err)
+	}
+	return awssasl.ManagedStreamingIAM(func(ctx context.Context) (awssasl.Auth, error) {
+		// The franz-go context lasts for the client's lifetime.
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		creds, err := awsCfg.Credentials.Retrieve(ctx)
+		if err != nil {
+			return awssasl.Auth{}, fmt.Errorf("retrieving default AWS credentials for SASL AWS_MSK_IAM: %w", err)
+		}
+		return awssasl.Auth{
+			AccessKey:    creds.AccessKeyID,
+			SecretKey:    creds.SecretAccessKey,
+			SessionToken: creds.SessionToken,
+			UserAgent:    userAgent,
+		}, nil
+	}), nil
 }
 
 func (s KafkaMSKIAMStaticConfig) mechanism() (sasl.Mechanism, bool) {
