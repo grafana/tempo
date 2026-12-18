@@ -15,7 +15,7 @@ require (
 	github.com/apache/thrift v0.25.0
 	github.com/axiomhq/hyperloglog v0.3.0
 	github.com/bits-and-blooms/bloom/v3 v3.7.1
-	github.com/bytedance/sonic v1.15.5
+	github.com/bytedance/sonic v1.16.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cristalhq/hedgedhttp v0.9.2
 	github.com/drone/envsubst v1.0.3
