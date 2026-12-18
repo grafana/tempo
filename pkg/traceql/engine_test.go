@@ -204,6 +204,54 @@ func TestEngine_Execute(t *testing.T) {
 	assert.Equal(t, uint64(100_00), response.Metrics.InspectedBytes)
 }
 
+// TestEngine_ExecuteArrayConditions runs queries that the rewriter turns into IN, NOT IN,
+// MATCH ANY and MATCH NONE against spans with array attributes.
+func TestEngine_ExecuteArrayConditions(t *testing.T) {
+	tags := NewScopedAttribute(AttributeScopeSpan, false, "tags")
+	spans := func() []Span {
+		return []Span{
+			&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"a", "b"})}},
+			&mockSpan{id: []byte{2}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"b", "c"})}},
+			&mockSpan{id: []byte{3}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"c", "d"})}},
+			&mockSpan{id: []byte{4}, attributes: map[Attribute]Static{tags: NewStaticString("a")}},
+		}
+	}
+
+	testCases := []struct {
+		query    string
+		expected []string
+	}{
+		{`{ span.tags = "a" || span.tags = "b" }`, []string{"0000000000000001", "0000000000000002", "0000000000000004"}},
+		{`{ span.tags != "a" && span.tags != "b" }`, []string{"0000000000000003"}},
+		{`{ span.tags =~ "a.*" || span.tags =~ "d.*" }`, []string{"0000000000000001", "0000000000000003", "0000000000000004"}},
+		{`{ span.tags !~ "a.*" && span.tags !~ "d.*" }`, []string{"0000000000000002"}},
+		// The rewriter doesn't run inside !( ) yet. These rows guard the rewrite once it does.
+		{`{ !(span.tags = "a" || span.tags = "b") }`, []string{"0000000000000003"}},
+		{`{ !(span.tags != "a" && span.tags != "b") }`, []string{"0000000000000001", "0000000000000002", "0000000000000004"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.query, func(t *testing.T) {
+			fetcher := MockSpanSetFetcher{
+				iterator: &MockSpanSetIterator{results: []*Spanset{{TraceID: []byte{1}, Spans: spans()}}},
+			}
+			req := &tempopb.SearchRequest{Query: tc.query, SpansPerSpanSet: 10}
+			response, err := NewEngine().ExecuteSearch(context.Background(), req, &fetcher)
+			require.NoError(t, err)
+
+			var actual []string
+			for _, tr := range response.Traces {
+				for _, ss := range tr.SpanSets {
+					for _, s := range ss.Spans {
+						actual = append(actual, s.SpanID)
+					}
+				}
+			}
+			sort.Strings(actual)
+			require.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
 func TestEngine_asTraceSearchMetadata(t *testing.T) {
 	now := time.Now()
 

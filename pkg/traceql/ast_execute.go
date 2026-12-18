@@ -541,9 +541,17 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	case lhsT.isMatchingArrayElement(rhsT):
 		// if operands matching arrays / array elements, execute array operations
 
-		// we only support boolean op in the arrays
+		// arithmetic on arrays is not defined, the result is unknown
 		if !o.Op.isBoolean() {
-			return NewStaticNil(), errors.ErrUnsupported
+			return NewStaticNil(), nil
+		}
+
+		if lhs.Type.isArray() && rhs.Type.isArray() {
+			if o.Op == OpRegex || o.Op == OpNotRegex {
+				// the regex must be a static string, see validation
+				return StaticFalse, nil
+			}
+			return o.executeOnArrays(lhs, rhs)
 		}
 
 		var (
@@ -556,10 +564,6 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 
 			flipOperands bool
 		)
-
-		if lhs.Type.isArray() && rhs.Type.isArray() {
-			return NewStaticNil(), errors.New("array operators must consist of a scalar and an array operand")
-		}
 
 		// determine which side is the array and which is the scalar
 		if o.Op.isArrayOp() {
@@ -601,19 +605,18 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 				l, r = r, l
 			}
 
-			var exp []*regexp.Regexp
-			if len(o.compiledExpressions) > i {
-				exp = o.compiledExpressions[i : i+1]
+			// cache compiled regexps by their position in the regex operand: one per element
+			// of a regex array, or a single one for a scalar regex
+			regexIdx := i
+			if flipOperands {
+				regexIdx = 0
 			}
 
-			res, exp, err := binOpExecuteScalar(elemOp, l, r, exp)
+			res, exp, err := binOpExecuteScalar(elemOp, l, r, o.cachedRegexp(regexIdx))
 			if err != nil {
 				return NewStaticNil(), err
 			}
-
-			if len(o.compiledExpressions) == i {
-				o.compiledExpressions = append(o.compiledExpressions, exp...)
-			}
+			o.cacheRegexp(regexIdx, exp)
 
 			match, ok := res.Bool()
 			if ok && match {
@@ -666,6 +669,50 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	}
 
 	return result, nil
+}
+
+// executeOnArrays executes a comparison with an array on both sides, e.g. an array attribute and a literal
+// created by the rewriter, or two array attributes. It compares every pair of elements with the same semantics
+// as an array and a scalar: =, =~, ordering operators, IN and MATCH ANY (and && and || on boolean arrays) match
+// if any pair matches; !=, NOT IN and MATCH NONE match if no pair is equal or matches. A one-element array
+// therefore gives the same result as its element.
+func (o *BinaryOperation) executeOnArrays(lhs, rhs Static) (Static, error) {
+	elemOp := o.Op.toElementOp()
+	matchAll := elemOp == OpNotEqual || elemOp == OpNotRegex
+
+	for j, r := range rhs.Elements() {
+		for _, l := range lhs.Elements() {
+			res, exp, err := binOpExecuteScalar(elemOp, l, r, o.cachedRegexp(j))
+			if err != nil {
+				return NewStaticNil(), err
+			}
+			o.cacheRegexp(j, exp)
+
+			match, ok := res.Bool()
+			match = ok && match
+			if match != matchAll {
+				// found a match for IN / MATCH ANY or a non-match for NOT IN / MATCH NONE
+				return NewStaticBool(match), nil
+			}
+		}
+	}
+
+	return NewStaticBool(matchAll), nil
+}
+
+// cachedRegexp returns the compiled regexp at position i of the regex operand, if there is one.
+func (o *BinaryOperation) cachedRegexp(i int) []*regexp.Regexp {
+	if len(o.compiledExpressions) > i {
+		return o.compiledExpressions[i : i+1]
+	}
+	return nil
+}
+
+// cacheRegexp stores the regexp compiled for position i of the regex operand.
+func (o *BinaryOperation) cacheRegexp(i int, exp []*regexp.Regexp) {
+	if len(o.compiledExpressions) == i {
+		o.compiledExpressions = append(o.compiledExpressions, exp...)
+	}
 }
 
 // binOpExecuteScalar executes binary operations on scalar values only. This is used for comparing array elements
