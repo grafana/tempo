@@ -2,6 +2,7 @@ package traceql
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/grafana/tempo/v3/pkg/cache"
@@ -11,10 +12,50 @@ import (
 
 type Operands []Static
 
+// ConditionRequirement describes the scope at which a Condition must hold for a
+// matching query result. Values are ordered from weakest to strongest so callers
+// can compare levels (e.g. c.Required >= ConditionTraceRequired) or downgrade a
+// requirement context with min(reqLevel, ConditionTraceRequired).
+type ConditionRequirement uint8
+
+const (
+	// ConditionOptional indicates that a matching span or trace does not have to
+	// satisfy this condition (e.g., an || branch, the LHS of !>>, a projection,
+	// or a condition under unary NOT).
+	ConditionOptional ConditionRequirement = iota
+
+	// ConditionTraceRequired indicates that every matching trace must contain at
+	// least one span satisfying this condition (e.g., either side of >>, >, ~,
+	// &>>, spanset &&, or the RHS of !>>).
+	ConditionTraceRequired
+
+	// ConditionSpanRequired indicates that every fetched span must satisfy this
+	// condition (e.g., top-level && terms in a single spanset filter, including x
+	// in { x && (a || b) }).
+	// Strictly implies ConditionTraceRequired.
+	ConditionSpanRequired
+)
+
+func (r ConditionRequirement) String() string {
+	switch r {
+	case ConditionOptional:
+		return "optional"
+	case ConditionTraceRequired:
+		return "trace-required"
+	case ConditionSpanRequired:
+		return "span-required"
+	default:
+		return fmt.Sprintf("ConditionRequirement(%d)", r)
+	}
+}
+
 type Condition struct {
 	Attribute Attribute
 	Op        Operator
 	Operands  Operands
+	// Required indicates whether this condition is optional, required on at least
+	// one span per matching trace, or required on every fetched span.
+	Required ConditionRequirement
 	// CallBack is invoked by parquetquery.CallbackPredicate to gate whether the
 	// column scan continues going. Returning
 	// false ends the column scan early (e.g. once a watcher no longer needs the
@@ -45,12 +86,12 @@ func ExemplarMetaConditions(cb func() bool) []Condition {
 	}
 }
 
-func SearchMetaConditionsWithout(remove []Condition, allConditions bool) []Condition {
+func SearchMetaConditionsWithout(remove []Condition) []Condition {
 	metaConds := SearchMetaConditions()
-	return metaConditionsWithout(metaConds, remove, allConditions)
+	return metaConditionsWithout(metaConds, remove)
 }
 
-func metaConditionsWithout(metaConds, remove []Condition, allConditions bool) []Condition {
+func metaConditionsWithout(metaConds, remove []Condition) []Condition {
 	retConds := make([]Condition, 0, len(metaConds))
 	for _, c := range metaConds {
 		// if we can't find c in the remove conditions then add it to retConds
@@ -59,10 +100,10 @@ func metaConditionsWithout(metaConds, remove []Condition, allConditions bool) []
 			if r.Attribute == c.Attribute {
 				// We can reuse the existing condition of a metadata field in two cases:
 				// (1) OpNone, since it has no filtering it will always return a value, there is no need to read it again.
-				// (2) AllConditions - No matter the operation, it will return a value for all results.
+				// (2) ConditionSpanRequired, since every returned span satisfies the condition and will have a value.
 				// If neither of those apply then we have to select
 				// the metadata field again without filtering.
-				if r.Op == OpNone || allConditions {
+				if r.Op == OpNone || r.Required == ConditionSpanRequired {
 					found = true
 					break
 				}
@@ -76,8 +117,8 @@ func metaConditionsWithout(metaConds, remove []Condition, allConditions bool) []
 	return retConds
 }
 
-func ExemplarMetaConditionsWithout(cb func() bool, remove []Condition, allConditions bool) []Condition {
-	return metaConditionsWithout(ExemplarMetaConditions(cb), remove, allConditions)
+func ExemplarMetaConditionsWithout(cb func() bool, remove []Condition) []Condition {
+	return metaConditionsWithout(ExemplarMetaConditions(cb), remove)
 }
 
 // SecondPassFn is a method that is called in between the first and second
@@ -95,14 +136,6 @@ type FetchSpansRequest struct {
 	SpanStartTimeUnixNanos uint64
 	SpanEndTimeUnixNanos   uint64
 	Conditions             []Condition
-
-	// Hints
-
-	// By default, the storage layer fetches spans meeting any of the criteria.
-	// This hint is for common cases like { x && y && z } where the storage layer
-	// can make extra optimizations by returning only spansets that meet
-	// all criteria.
-	AllConditions bool
 
 	// Sampling
 	// There are two methods of sampling: trace-level samples a subset of traces,
@@ -141,6 +174,36 @@ func (FetchSpansRequest) match(cc, a Attribute) bool {
 		cc.Parent == a.Parent &&
 		cc.Name == a.Name &&
 		cc.Intrinsic == a.Intrinsic
+}
+
+// AllSpanRequired reports whether Conditions has at least one non-callback
+// condition and every non-callback condition must hold on every fetched span.
+// Callback conditions (such as exemplar TraceID watchers) stop reading early by
+// design and are not required for every span.
+func (f FetchSpansRequest) AllSpanRequired() bool {
+	hasCond := false
+	for _, c := range f.Conditions {
+		if c.CallBack != nil {
+			continue
+		}
+		hasCond = true
+		if c.Required != ConditionSpanRequired {
+			return false
+		}
+	}
+	return hasCond
+}
+
+// HasGuaranteedAttribute reports whether attribute `a` is guaranteed to be
+// populated on every returned span, either by an unfiltered/span-required
+// first-pass condition or by SecondPassConditions.
+func (f *FetchSpansRequest) HasGuaranteedAttribute(a Attribute) bool {
+	for _, cc := range f.Conditions {
+		if f.match(cc.Attribute, a) && (cc.Op == OpNone || cc.Required == ConditionSpanRequired) {
+			return true
+		}
+	}
+	return f.SecondPassHasAttribute(a)
 }
 
 func (f *FetchSpansRequest) HasAttribute(a Attribute) bool {
@@ -405,17 +468,14 @@ func ExtractFetchSpansRequest(query string) (FetchSpansRequest, error) {
 		return FetchSpansRequest{}, err
 	}
 
-	req := FetchSpansRequest{
-		AllConditions: true,
-	}
-	requests := ast.extractConditions(req)
+	requests := ast.extractConditions(FetchSpansRequest{})
 	if len(requests) != 1 {
 		return FetchSpansRequest{}, ErrMathNotSupported
 	}
 	for _, v := range requests {
-		req = v
+		return v, nil
 	}
-	return req, nil
+	return FetchSpansRequest{}, nil
 }
 
 type SpansetFetcherWrapper struct {

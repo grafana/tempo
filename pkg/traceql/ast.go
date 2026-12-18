@@ -22,7 +22,7 @@ type Element interface {
 
 type PipelineElement interface {
 	Element
-	extractConditions(request *FetchSpansRequest)
+	extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement)
 	evaluate([]*Spanset) ([]*Spanset, error)
 }
 
@@ -310,14 +310,21 @@ func (p Pipeline) impliedType() StaticType {
 	return TypeSpanset
 }
 
-func (p Pipeline) extractConditions(req *FetchSpansRequest) {
+func (p Pipeline) extractConditions(req *FetchSpansRequest, reqLevel ConditionRequirement) {
 	forceSecondPass := false
 
 	for _, element := range p.Elements {
 		if forceSecondPass {
 			extractToSecondPass(req, element)
 		} else {
-			element.extractConditions(req)
+			element.extractConditions(req, reqLevel)
+		}
+
+		// Once a pipeline evaluates a full-trace element (structural op, aggregate,
+		// or scalar filter), later spanset filters still must match at least one span
+		// in a matching trace, but cannot pre-filter spans before the earlier stage runs.
+		if NeedsFullTrace(element) {
+			reqLevel = min(reqLevel, ConditionTraceRequired)
 		}
 
 		// If we just processed a select operation,
@@ -330,7 +337,7 @@ func (p Pipeline) extractConditions(req *FetchSpansRequest) {
 
 func extractToSecondPass(req *FetchSpansRequest, element PipelineElement) {
 	req2 := &FetchSpansRequest{}
-	element.extractConditions(req2)
+	element.extractConditions(req2, ConditionOptional)
 
 	// Copy all to second pass, except if there is already an OpNone then it suffices for all cases.
 	for _, c := range req2.Conditions {
@@ -375,9 +382,8 @@ func newGroupOperation(e FieldExpression) GroupOperation {
 	}
 }
 
-func (o GroupOperation) extractConditions(request *FetchSpansRequest) {
-	o.Expression.extractConditions(request)
-	request.AllConditions = false
+func (o GroupOperation) extractConditions(request *FetchSpansRequest, _ ConditionRequirement) {
+	o.Expression.extractConditions(request, ConditionOptional)
 }
 
 type CoalesceOperation struct{}
@@ -386,7 +392,7 @@ func newCoalesceOperation() CoalesceOperation {
 	return CoalesceOperation{}
 }
 
-func (o CoalesceOperation) extractConditions(*FetchSpansRequest) {
+func (o CoalesceOperation) extractConditions(*FetchSpansRequest, ConditionRequirement) {
 }
 
 type SelectOperation struct {
@@ -408,7 +414,7 @@ type ScalarExpression interface {
 	typedExpression
 	__scalarExpression()
 
-	extractConditions(request *FetchSpansRequest)
+	extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement)
 }
 
 type ScalarOperation struct {
@@ -443,9 +449,9 @@ func (o ScalarOperation) impliedType() StaticType {
 	return o.RHS.impliedType()
 }
 
-func (o ScalarOperation) extractConditions(request *FetchSpansRequest) {
-	o.LHS.extractConditions(request)
-	o.RHS.extractConditions(request)
+func (o ScalarOperation) extractConditions(request *FetchSpansRequest, _ ConditionRequirement) {
+	o.LHS.extractConditions(request, ConditionOptional)
+	o.RHS.extractConditions(request, ConditionOptional)
 }
 
 type Aggregate struct {
@@ -471,10 +477,9 @@ func (a Aggregate) impliedType() StaticType {
 	return a.e.impliedType()
 }
 
-func (a Aggregate) extractConditions(request *FetchSpansRequest) {
-	request.AllConditions = false
+func (a Aggregate) extractConditions(request *FetchSpansRequest, _ ConditionRequirement) {
 	if a.e != nil {
-		a.e.extractConditions(request)
+		a.e.extractConditions(request, ConditionOptional)
 	}
 }
 
@@ -493,7 +498,7 @@ type SpansetOperation struct {
 	matchingSpansBuffer []Span
 }
 
-func (o SpansetOperation) extractConditions(request *FetchSpansRequest) {
+func (o SpansetOperation) extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement) {
 	switch o.Op {
 	case OpSpansetDescendant, OpSpansetAncestor, OpSpansetNotDescendant, OpSpansetNotAncestor, OpSpansetUnionDescendant, OpSpansetUnionAncestor:
 		request.Conditions = append(request.Conditions, Condition{
@@ -509,10 +514,27 @@ func (o SpansetOperation) extractConditions(request *FetchSpansRequest) {
 		})
 	}
 
-	o.LHS.extractConditions(request)
-	o.RHS.extractConditions(request)
-
-	request.AllConditions = false
+	traceReq := min(reqLevel, ConditionTraceRequired)
+	switch o.Op {
+	case OpSpansetAnd,
+		OpSpansetDescendant, OpSpansetAncestor,
+		OpSpansetChild, OpSpansetParent,
+		OpSpansetSibling,
+		OpSpansetUnionDescendant, OpSpansetUnionAncestor,
+		OpSpansetUnionChild, OpSpansetUnionParent,
+		OpSpansetUnionSibling:
+		o.LHS.extractConditions(request, traceReq)
+		o.RHS.extractConditions(request, traceReq)
+	case OpSpansetNotDescendant, OpSpansetNotAncestor,
+		OpSpansetNotChild, OpSpansetNotParent,
+		OpSpansetNotSibling:
+		// Negated structural ops return RHS spans not matching LHS; LHS may be empty.
+		o.LHS.extractConditions(request, ConditionOptional)
+		o.RHS.extractConditions(request, traceReq)
+	default:
+		o.LHS.extractConditions(request, ConditionOptional)
+		o.RHS.extractConditions(request, ConditionOptional)
+	}
 }
 
 func newSpansetOperation(op Operator, lhs, rhs SpansetExpression) SpansetOperation {
@@ -631,9 +653,9 @@ func newScalarFilter(op Operator, lhs, rhs ScalarExpression) ScalarFilter {
 // nolint: revive
 func (ScalarFilter) __spansetExpression() {}
 
-func (f ScalarFilter) extractConditions(request *FetchSpansRequest) {
-	f.LHS.extractConditions(request)
-	f.RHS.extractConditions(request)
+func (f ScalarFilter) extractConditions(request *FetchSpansRequest, _ ConditionRequirement) {
+	f.LHS.extractConditions(request, ConditionOptional)
+	f.RHS.extractConditions(request, ConditionOptional)
 }
 
 // **********************
@@ -647,7 +669,7 @@ type FieldExpression interface {
 	referencesSpan() bool
 	__fieldExpression()
 
-	extractConditions(request *FetchSpansRequest)
+	extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement)
 	execute(span Span) (Static, error)
 }
 

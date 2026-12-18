@@ -1135,7 +1135,7 @@ func (b *backendBlock) Fetch(ctx context.Context, req traceql.FetchSpansRequest,
 		attribute.String("tenantID", b.meta.TenantID),
 		attribute.Int64("blockSize", int64(b.meta.Size_)),
 		attribute.Int("numConditions", len(req.Conditions)),
-		attribute.Bool("allConditions", req.AllConditions),
+		attribute.Bool("allConditions", req.AllSpanRequired()),
 		attribute.Bool("secondPassSelectAll", req.SecondPassSelectAll),
 	))
 	defer span.End()
@@ -1675,7 +1675,7 @@ func (i *spansetIterator) Close() {
 //                                                            V
 
 func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
-	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
+	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllSpanRequired(), req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
 	}

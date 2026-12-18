@@ -23,7 +23,7 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 		attribute.String("tenantID", b.meta.TenantID),
 		attribute.Int64("blockSize", int64(b.meta.Size_)),
 		attribute.Int("numConditions", len(req.Conditions)),
-		attribute.Bool("allConditions", req.AllConditions),
+		attribute.Bool("allConditions", req.AllSpanRequired()),
 		attribute.Bool("secondPassSelectAll", req.SecondPassSelectAll),
 	))
 	defer span.End()
@@ -56,7 +56,7 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 func fetchSpans(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spanOnlyIterator, error) {
 	makeIter := makeIterFunc(ctx, rowGroups, pf)
 	makeNilIter := makeNilIterFunc(ctx, rowGroups, pf)
-	iter, span, err := create(makeIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllConditions, false, dc, req.SpanSampler)
+	iter, span, err := create(makeIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllSpanRequired(), false, dc, req.SpanSampler)
 	if err != nil {
 		return nil, err
 	}

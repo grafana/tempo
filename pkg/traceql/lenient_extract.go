@@ -230,8 +230,8 @@ func flattenExprToOperations(expr FieldExpression, parentOp Operator) []conditio
 	e, ok := expr.(*BinaryOperation)
 	if !ok {
 		// Leaf node (UnaryOperation or other): extract its conditions.
-		req := &FetchSpansRequest{AllConditions: false}
-		expr.extractConditions(req)
+		req := &FetchSpansRequest{}
+		expr.extractConditions(req, ConditionOptional)
 		return []conditionOperation{{opType: OpAnd, conditions: [][]Condition{req.Conditions}}}
 	}
 
@@ -279,8 +279,8 @@ func flattenExprToOperations(expr FieldExpression, parentOp Operator) []conditio
 
 	default:
 		// Leaf binary operation (comparison etc.): extract its conditions.
-		req := &FetchSpansRequest{AllConditions: false}
-		expr.extractConditions(req)
+		req := &FetchSpansRequest{}
+		expr.extractConditions(req, ConditionOptional)
 		return []conditionOperation{{opType: OpAnd, conditions: [][]Condition{req.Conditions}}}
 	}
 }

@@ -109,10 +109,9 @@ func TestEngine_Execute(t *testing.T) {
 
 	expectedFetchSpansRequest := FetchSpansRequest{
 		Conditions: []Condition{
-			newCondition(NewAttribute("foo"), OpNone),
-			newCondition(NewAttribute("bar"), OpNone),
+			newSpanReqCondition(NewAttribute("foo"), OpNone),
+			newSpanReqCondition(NewAttribute("bar"), OpNone),
 		},
-		AllConditions:        true,
 		SecondPassConditions: SearchMetaConditions(),
 	}
 	spanSetFetcher.capturedRequest.SecondPass = nil // have to set this to nil b/c assert.Equal does not handle function pointers
@@ -466,6 +465,24 @@ func newCondition(attr Attribute, op Operator, operands ...Static) Condition {
 		Attribute: attr,
 		Op:        op,
 		Operands:  operands,
+	}
+}
+
+func newSpanReqCondition(attr Attribute, op Operator, operands ...Static) Condition {
+	return Condition{
+		Attribute: attr,
+		Op:        op,
+		Operands:  operands,
+		Required:  ConditionSpanRequired,
+	}
+}
+
+func newTraceReqCondition(attr Attribute, op Operator, operands ...Static) Condition {
+	return Condition{
+		Attribute: attr,
+		Op:        op,
+		Operands:  operands,
+		Required:  ConditionTraceRequired,
 	}
 }
 

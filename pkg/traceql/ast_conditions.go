@@ -4,7 +4,7 @@ func (r RootExpr) extractConditions(request FetchSpansRequest) map[string]FetchS
 	out := make(map[string]FetchSpansRequest, len(r.Pipeline))
 	for key, p := range r.Pipeline {
 		req := request
-		p.extractConditions(&req)
+		p.extractConditions(&req, ConditionSpanRequired)
 		if sp := r.BatchSpanProcessor[key]; sp != nil {
 			sp.extractConditions(&req)
 		}
@@ -13,8 +13,8 @@ func (r RootExpr) extractConditions(request FetchSpansRequest) map[string]FetchS
 	return out
 }
 
-func (f SpansetFilter) extractConditions(request *FetchSpansRequest) {
-	f.Expression.extractConditions(request)
+func (f SpansetFilter) extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement) {
+	f.Expression.extractConditions(request, reqLevel)
 
 	// For empty spansets { } ensure there is something that matches all spans.
 	// Use start time which would have been selected as part of the second pass
@@ -34,66 +34,82 @@ func (f SpansetFilter) extractConditions(request *FetchSpansRequest) {
 		request.appendCondition(Condition{
 			Attribute: NewIntrinsic(IntrinsicSpanStartTime),
 			Op:        OpNone,
+			Required:  reqLevel,
 		})
 	}
 }
 
 // extractConditions on Select puts its conditions into the SecondPassConditions
-func (o SelectOperation) extractConditions(request *FetchSpansRequest) {
+func (o SelectOperation) extractConditions(request *FetchSpansRequest, _ ConditionRequirement) {
 	selectR := &FetchSpansRequest{}
 	for _, expr := range o.attrs {
-		expr.extractConditions(selectR)
+		expr.extractConditions(selectR, ConditionOptional)
 	}
 	// copy any conditions to the normal request's SecondPassConditions
 	request.SecondPassConditions = append(request.SecondPassConditions, selectR.Conditions...)
 }
 
-func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
+func (o *BinaryOperation) extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement) {
 	// TODO we can further optimise this by attempting to execute every FieldExpression, if they only contain statics it should resolve
 	switch l := o.LHS.(type) {
 	case Attribute:
 		switch r := o.RHS.(type) {
 		case Static:
 			switch {
-			case (o.RHS.(Static).Type == TypeNil && o.Op == OpNotEqual) || !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
+			case (r.Type == TypeNil && o.Op == OpNotEqual) || !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
 				request.appendCondition(Condition{
 					Attribute: l,
 					Op:        OpNone,
 					Operands:  nil,
+					Required:  reqLevel,
 				})
 			case r.Type == TypeBoolean && (o.Op == OpOr || o.Op == OpAnd):
+				req := reqLevel
+				if o.Op == OpOr {
+					req = ConditionOptional
+				}
 				request.appendCondition(Condition{
 					Attribute: l,
 					Op:        OpNone,
 					Operands:  nil,
+					Required:  req,
 				})
 			default:
 				request.appendCondition(Condition{
 					Attribute: l,
 					Op:        o.Op,
 					Operands:  []Static{r},
+					Required:  reqLevel,
 				})
 			}
 		case Attribute:
 			// Both sides are attributes, just fetch both
 			request.appendCondition(Condition{
-				Attribute: o.LHS.(Attribute),
+				Attribute: l,
 				Op:        OpNone,
 				Operands:  nil,
+				Required:  reqLevel,
 			})
 			request.appendCondition(Condition{
-				Attribute: o.RHS.(Attribute),
+				Attribute: r,
 				Op:        OpNone,
 				Operands:  nil,
+				Required:  reqLevel,
 			})
 		default:
-			// Just fetch LHS and try to do something smarter with RHS
+			// Just fetch LHS and try to do something smarter with RHS.
+			// Only OpAnd guarantees RHS must also hold on its own.
+			rhsReq := ConditionOptional
+			if o.Op == OpAnd {
+				rhsReq = reqLevel
+			}
 			request.appendCondition(Condition{
-				Attribute: o.LHS.(Attribute),
+				Attribute: l,
 				Op:        OpNone,
 				Operands:  nil,
+				Required:  reqLevel,
 			})
-			o.RHS.extractConditions(request)
+			o.RHS.extractConditions(request, rhsReq)
 		}
 	case Static:
 		switch r := o.RHS.(type) {
@@ -101,37 +117,71 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 			return // if both are Static, don't need to send any conditions
 		case Attribute:
 			switch {
-			case (o.LHS.(Static).Type == TypeNil && o.Op == OpNotEqual) || !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
+			case (l.Type == TypeNil && o.Op == OpNotEqual) || !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
 				request.appendCondition(Condition{
 					Attribute: r,
 					Op:        OpNone,
 					Operands:  nil,
+					Required:  reqLevel,
 				})
 			case l.Type == TypeBoolean && (o.Op == OpOr || o.Op == OpAnd):
+				req := reqLevel
+				if o.Op == OpOr {
+					req = ConditionOptional
+				}
 				request.appendCondition(Condition{
 					Attribute: r,
 					Op:        OpNone,
 					Operands:  nil,
+					Required:  req,
 				})
 			default:
+				req := reqLevel
+				// Ordering operators with Static on the LHS (e.g. 10 < .x) are kept
+				// un-flipped here, so do not mark them required.
+				if o.Op == OpLess || o.Op == OpLessEqual || o.Op == OpGreater || o.Op == OpGreaterEqual {
+					req = ConditionOptional
+				}
 				request.appendCondition(Condition{
 					Attribute: r,
 					Op:        o.Op,
 					Operands:  []Static{l},
+					Required:  req,
 				})
 			}
 		default:
-			o.RHS.extractConditions(request)
+			rhsReq := ConditionOptional
+			if o.Op == OpAnd {
+				rhsReq = reqLevel
+			} else if o.Op == OpEqual {
+				if b, ok := l.Bool(); ok && b {
+					rhsReq = reqLevel
+				}
+			}
+			o.RHS.extractConditions(request, rhsReq)
 		}
 	default:
-		o.LHS.extractConditions(request)
-		o.RHS.extractConditions(request)
-		request.AllConditions = request.AllConditions && (o.Op != OpOr)
+		childReq := ConditionOptional
+		switch {
+		case o.Op == OpAnd || !o.Op.isBoolean():
+			childReq = reqLevel
+		case o.Op == OpEqual:
+			if r, ok := o.RHS.(Static); ok {
+				if b, ok := r.Bool(); ok && b {
+					childReq = reqLevel
+				}
+			}
+		}
+		o.LHS.extractConditions(request, childReq)
+		o.RHS.extractConditions(request, childReq)
 	}
 }
 
-func (o UnaryOperation) extractConditions(request *FetchSpansRequest) {
+func (o UnaryOperation) extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement) {
 	// TODO when Op is Not we should just either negate all inner Operands or just fetch the columns with OpNone
+	if o.Op == OpNot {
+		reqLevel = ConditionOptional
+	}
 
 	switch expr := o.Expression.(type) {
 	case Attribute:
@@ -141,23 +191,25 @@ func (o UnaryOperation) extractConditions(request *FetchSpansRequest) {
 				Attribute: expr,
 				Op:        o.Op,
 				Operands:  nil,
+				Required:  reqLevel,
 			})
 			return
 		default:
-			expr.extractConditions(request)
+			expr.extractConditions(request, reqLevel)
 		}
 	default:
-		expr.extractConditions(request)
+		expr.extractConditions(request, reqLevel)
 	}
 }
 
-func (s Static) extractConditions(*FetchSpansRequest) {
+func (s Static) extractConditions(*FetchSpansRequest, ConditionRequirement) {
 }
 
-func (a Attribute) extractConditions(request *FetchSpansRequest) {
+func (a Attribute) extractConditions(request *FetchSpansRequest, reqLevel ConditionRequirement) {
 	request.appendCondition(Condition{
 		Attribute: a,
 		Op:        OpNone,
 		Operands:  nil,
+		Required:  reqLevel,
 	})
 }

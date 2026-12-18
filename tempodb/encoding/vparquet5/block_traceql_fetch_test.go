@@ -310,8 +310,7 @@ func TestFetchSpansSpanStartTimeBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			count := func(bounded bool) (n int) {
 				req := traceql.FetchSpansRequest{
-					Conditions:    []traceql.Condition{{Attribute: traceql.IntrinsicSpanStartTimeAttribute, Precision: tc.precision}},
-					AllConditions: true,
+					Conditions: []traceql.Condition{{Attribute: traceql.IntrinsicSpanStartTimeAttribute, Precision: tc.precision, Required: traceql.ConditionSpanRequired}},
 				}
 				if bounded {
 					req.SpanStartTimeUnixNanos = uint64(winStart.UnixNano())
