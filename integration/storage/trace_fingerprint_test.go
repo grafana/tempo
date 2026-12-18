@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/grafana/e2e"
 	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 
@@ -25,6 +27,11 @@ func TestTraceFingerprintBlockBuilderAndCompaction(t *testing.T) {
 	util.RunIntegrationTests(t, util.TestHarnessConfig{
 		ConfigOverlay: "./config-trace-fingerprint.yaml",
 		Components:    util.ComponentsBackendQuerying | util.ComponentsBackendWork,
+		PreStartHook: func(s *e2e.Scenario, _ map[string]any) error {
+			// The host test reads the local backend directly. Create its path
+			// before the container does, so both users can access it.
+			return os.MkdirAll(filepath.Join(s.SharedDir(), "var/tempo/backend"), 0o777)
+		},
 	}, func(h *util.TempoHarness) {
 		ctx := t.Context()
 		h.WaitTracesWritable(t)
