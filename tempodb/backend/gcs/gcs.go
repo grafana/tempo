@@ -25,6 +25,7 @@ import (
 	"github.com/cristalhq/hedgedhttp"
 	gkLog "github.com/go-kit/log"
 	"github.com/go-kit/log/level"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	google_http "google.golang.org/api/transport/http"
@@ -127,12 +128,12 @@ func (rw *readerWriter) Write(ctx context.Context, name string, keypath backend.
 	if err != nil {
 		w.Close()
 		span.RecordError(err)
-		return fmt.Errorf("failed to write: %w", err)
+		return throttleError(fmt.Errorf("failed to write: %w", err))
 	}
 
 	err = w.Close()
 	if err != nil {
-		return fmt.Errorf("failed to close: %w", err)
+		return throttleError(fmt.Errorf("failed to close: %w", err))
 	}
 
 	level.Debug(rw.logger).Log("msg", "object uploaded to gcs", "objectName", backend.ObjectFileName(keypath, name), "size", written)
@@ -198,7 +199,7 @@ func (rw *readerWriter) List(ctx context.Context, keypath backend.KeyPath) ([]st
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("iterating blocks: %w", err)
+			return nil, throttleError(fmt.Errorf("iterating blocks: %w", err))
 		}
 
 		obj := strings.TrimSuffix(strings.TrimPrefix(attrs.Prefix, prefix), "/")
@@ -268,7 +269,7 @@ func (rw *readerWriter) ListBlocks(ctx context.Context, tenant string) ([]uuid.U
 					return
 				}
 				if err != nil {
-					errChan <- fmt.Errorf("iterating blocks: %w", err)
+					errChan <- throttleError(fmt.Errorf("iterating blocks: %w", err))
 					return
 				}
 
@@ -350,7 +351,7 @@ func (rw *readerWriter) Find(ctx context.Context, keypath backend.KeyPath, f bac
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("iterating objects: %w", err)
+			return throttleError(fmt.Errorf("iterating objects: %w", err))
 		}
 
 		opts := backend.FindMatch{
@@ -568,7 +569,28 @@ func readError(err error) error {
 		return backend.ErrDoesNotExist
 	}
 
-	return err
+	return throttleError(err)
+}
+
+// throttleError marks err as backend.ErrThrottled when the storage service is shedding load,
+// keeping the original error wrapped. Other errors are returned unchanged.
+func throttleError(err error) error {
+	if err == nil || errors.Is(err, backend.ErrThrottled) || !isThrottle(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", backend.ErrThrottled, err)
+}
+
+func isThrottle(err error) bool {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) && gerr.Code == http.StatusTooManyRequests {
+		return true
+	}
+
+	// The storage front end sheds load by closing the connection with an HTTP/2 GOAWAY
+	// carrying ENHANCE_YOUR_CALM. The standard library's error type for it is unexported,
+	// so it can only be matched by its text.
+	return strings.Contains(err.Error(), "ErrCode=ENHANCE_YOUR_CALM")
 }
 
 func createPreconditions(version backend.Version) (preconditions storage.Conditions, err error) {

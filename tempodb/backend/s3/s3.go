@@ -236,7 +236,7 @@ func (rw *readerWriter) Write(ctx context.Context, name string, keypath backend.
 	)
 	if err != nil {
 		span.SetStatus(codes.Error, "error writing object to s3 backend")
-		return fmt.Errorf("error writing object to s3 backend, object %s: %w", objName, err)
+		return throttleError(fmt.Errorf("error writing object to s3 backend, object %s: %w", objName, err))
 	}
 	level.Debug(rw.logger).Log("msg", "object uploaded to s3", "objectName", objName, "size", info.Size)
 
@@ -401,7 +401,7 @@ func (rw *readerWriter) List(_ context.Context, keypath backend.KeyPath) ([]stri
 		// ListObjects(bucket, prefix, nextMarker, delimiter string, maxKeys int)
 		res, err := rw.core.ListObjects(rw.cfg.Bucket, prefix, nextMarker, "/", 0)
 		if err != nil {
-			return nil, fmt.Errorf("error listing blocks in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
+			return nil, throttleError(fmt.Errorf("error listing blocks in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err))
 		}
 		isTruncated = res.IsTruncated
 		nextMarker = res.NextMarker
@@ -463,7 +463,7 @@ func (rw *readerWriter) ListBlocks(
 
 				res, err = rw.core.ListObjectsV2(rw.cfg.Bucket, prefix, startAfter, res.NextContinuationToken, "", 0)
 				if err != nil {
-					errChan <- fmt.Errorf("error finding objects in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
+					errChan <- throttleError(fmt.Errorf("error finding objects in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err))
 					return
 				}
 
@@ -549,7 +549,7 @@ func (rw *readerWriter) Find(ctx context.Context, keypath backend.KeyPath, f bac
 		default:
 			res, err = rw.core.ListObjectsV2(rw.cfg.Bucket, prefix, "", nextToken, "", 0)
 			if err != nil {
-				return fmt.Errorf("error finding objects in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
+				return throttleError(fmt.Errorf("error finding objects in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err))
 			}
 
 			isTruncated = res.IsTruncated
@@ -832,7 +832,40 @@ func readError(err error) error {
 	if err != nil && minio.ToErrorResponse(err).Code == minio.NoSuchKey {
 		return backend.ErrDoesNotExist
 	}
-	return err
+	return throttleError(err)
+}
+
+// throttleError marks err as backend.ErrThrottled when the storage service is shedding load,
+// keeping the original error wrapped. Other errors are returned unchanged.
+func throttleError(err error) error {
+	if err == nil || errors.Is(err, backend.ErrThrottled) || !isThrottle(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", backend.ErrThrottled, err)
+}
+
+// throttleCodes are the S3 error codes that S3 and S3-compatible stores use to ask a client to slow down.
+var throttleCodes = map[string]struct{}{
+	"SlowDown":                 {},
+	"TooManyRequests":          {},
+	"TooManyRequestsException": {},
+	"RequestLimitExceeded":     {},
+	"ThrottlingException":      {},
+	"Throttling":               {},
+	"RequestThrottled":         {},
+}
+
+func isThrottle(err error) bool {
+	// minio.ToErrorResponse does not unwrap, so look for the response through wrapping first.
+	var resp minio.ErrorResponse
+	if !errors.As(err, &resp) {
+		resp = minio.ToErrorResponse(err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	_, ok := throttleCodes[resp.Code]
+	return ok
 }
 
 func parseKMSEncryptionContext(data string) (map[string]string, error) {
