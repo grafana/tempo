@@ -375,7 +375,7 @@ func formatSyntaxError(kind, ottl string, err *participle.UnexpectedTokenError) 
 	}
 	pos := err.Position()
 	if near := nearParseError(ottl, pos.Offset); near != "" {
-		return fmt.Sprintf("%s has invalid syntax near `%s`:%s", kind, near, expected)
+		return fmt.Sprintf("%s has invalid syntax near %#q:%s", kind, near, expected)
 	}
 	return fmt.Sprintf("%s has invalid syntax:%s", kind, expected)
 }
@@ -388,7 +388,7 @@ func formatErrorWithPosition(kind, ottl string, err error, pos lexer.Position) s
 		msg = err.Error()
 	}
 	if near := nearParseError(ottl, pos.Offset); near != "" {
-		return fmt.Sprintf("%s failed to parse near `%s`: %s", kind, near, msg)
+		return fmt.Sprintf("%s failed to parse near %#q: %s", kind, near, msg)
 	}
 	return fmt.Sprintf("%s failed to parse: %s", kind, msg)
 }
