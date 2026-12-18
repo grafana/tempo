@@ -283,7 +283,7 @@ func (s searchTagSharder) backendRequests(ctx context.Context, tenantID string, 
 	endT := time.Unix(int64(end), 0)
 	blocks := blockMetasForSearch(s.reader.BlockMetas(tenantID), startT, endT, acceptAllBlocks)
 	if len(blocks) > 0 {
-		startJobCostQuery(ctx, s.estimator, tenantID, jobcost.OpMetadata)
+		s.estimator.StartQuery(tenantID, jobcost.OpMetadata)
 	}
 
 	targetBytesPerRequest := s.cfg.TargetBytesPerRequest

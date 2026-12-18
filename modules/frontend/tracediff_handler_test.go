@@ -93,7 +93,6 @@ func TestTraceDiffHandlerFetchTraceForDiff(t *testing.T) {
 	require.True(t, proto.Equal(trace, actual.Trace))
 	require.Equal(t, uint64(123), actual.Metrics.GetInspectedBytes())
 	require.NotNil(t, gotReq)
-	require.Nil(t, gotReq.Context().Value(unreportedJobsCtxKey{}), "the jobs of a diff are reported")
 	require.Equal(t, "/tempo/api/v2/traces/abc123", gotReq.URL.Path)
 	require.Equal(t, api.HeaderAcceptProtobuf, gotReq.Header.Get(api.HeaderAccept))
 }
