@@ -1572,6 +1572,36 @@ func TestClampDateRangeReq(t *testing.T) {
 		})
 	}
 
+	subSecondNow := refNow.Add(400 * time.Millisecond)
+	clampedEnd := subSecondNow.Add(-endBuffer)
+	testsStartNearClampedEnd := []struct {
+		name          string
+		start         time.Time
+		expectedStart time.Time
+	}{
+		{"start in same second as clamped end", clampedEnd.Truncate(time.Second), subSecondNow.Add(-defStart)},
+		{"start one second before clamped end", clampedEnd.Truncate(time.Second).Add(-time.Second), clampedEnd.Truncate(time.Second).Add(-time.Second)},
+		{"start after clamped end", clampedEnd.Add(time.Minute).Truncate(time.Second), subSecondNow.Add(-defStart)},
+	}
+
+	for _, tt := range testsStartNearClampedEnd {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Until(subSecondNow))
+				req := makeReq(map[string]string{
+					"start": strconv.FormatInt(tt.start.Unix(), 10),
+					"end":   strconv.FormatInt(subSecondNow.Add(time.Minute).Unix(), 10),
+				})
+				start, end, err := ClampDateRangeReq(req, defStart, endBuffer)
+				require.NoError(t, err)
+
+				assert.Equal(t, tt.expectedStart, start)
+				assert.Equal(t, clampedEnd, end)
+				assert.Less(t, start.Unix(), end.Unix())
+			})
+		})
+	}
+
 	// Invalid timestamp parsing tests
 	testsInvalidParsing := []struct {
 		name   string
