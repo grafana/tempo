@@ -18,7 +18,9 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/grafana/dskit/user"
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
+	"github.com/grafana/tempo/v3/modules/frontend/jobcost"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
+	"github.com/grafana/tempo/v3/modules/frontend/querybudget"
 	"github.com/grafana/tempo/v3/modules/overrides"
 	"github.com/grafana/tempo/v3/pkg/api"
 	"github.com/grafana/tempo/v3/pkg/model/tracediff"
@@ -85,15 +87,82 @@ func TestTraceDiffHandlerFetchTraceForDiff(t *testing.T) {
 	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
 
-	actual, err := fetchTraceForDiff(context.Background(), "test-tenant", api.TraceDiffTraceRequest{TraceID: traceID}, nil, "/tempo", tracePipeline, o, combiner.NewTypedTraceByIDV2, log.NewNopLogger(), nil)
+	actual, err := fetchTraceForDiff(context.Background(), "test-tenant", api.TraceDiffTraceRequest{TraceID: traceID}, nil, "/tempo", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), log.NewNopLogger(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, actual)
 	require.True(t, proto.Equal(trace, actual.Trace))
 	require.Equal(t, uint64(123), actual.Metrics.GetInspectedBytes())
 	require.NotNil(t, gotReq)
-	require.NotNil(t, gotReq.Context().Value(unreportedJobsCtxKey{}), "the jobs of a diff are not reported")
+	require.Nil(t, gotReq.Context().Value(unreportedJobsCtxKey{}), "the jobs of a diff are reported")
 	require.Equal(t, "/tempo/api/v2/traces/abc123", gotReq.URL.Path)
 	require.Equal(t, api.HeaderAcceptProtobuf, gotReq.Header.Get(api.HeaderAccept))
+}
+
+// a diff is admitted once by the query budget, and the jobs of both traces are reported and settled like the jobs
+// of trace by id queries
+func TestTraceDiffHandlerReportsJobs(t *testing.T) {
+	const tenant = "test-tenant"
+	reg := prometheus.NewRegistry()
+
+	// the tenant is in debt, so the diff is rejected in dry run, once for both traces
+	budget := querybudget.New(testBudgetLimits{tenant: {querybudget.ModeDryRun, 1, 1000}}, reg)
+	budget.Admit([]string{tenant}, jobcost.OpTraceByID).Query.Charge(tenant, jobcost.Cost{Estimate: 5000})
+
+	estimator := jobcost.NewEstimator(jobcost.DefaultConfig())
+	reporter := newJobReporter(jobcost.OpTraceByID, estimator, newTestJobCostMetrics(estimator, reg))
+
+	inspected := map[string]uint64{"abc123": 300, "def456": 500}
+	tracePipeline := newQueryBudgetAdmitWare(budget, jobcost.OpTraceByID, false).Wrap(pipeline.AsyncRoundTripperFunc[combiner.PipelineResponse](func(req pipeline.Request) (pipeline.Responses[combiner.PipelineResponse], error) {
+		tracePath := req.HTTPRequest().URL.Path
+		traceID := tracePath[strings.LastIndex(tracePath, "/")+1:]
+		respBytes, err := proto.Marshal(&tempopb.TraceByIDResponse{
+			Trace:   tempotest.MakeTrace(1, []byte(traceID)),
+			Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: inspected[traceID]},
+		})
+		require.NoError(t, err)
+		return pipeline.NewAsyncResponse(traceDiffJobResponse{
+			resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{api.HeaderContentType: []string{api.HeaderAcceptProtobuf}},
+				Body:       io.NopCloser(bytes.NewReader(respBytes)),
+			},
+			cost:   jobcost.Cost{Kind: jobcost.KindBlock, Base: 1, Estimate: 1000},
+			tenant: tenant,
+		}), nil
+	}))
+	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, reporter, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
+	req = req.WithContext(user.InjectOrgID(req.Context(), tenant))
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	require.Equal(t, http.StatusOK, resp.Code)
+
+	traces := map[string]string{"tenant": tenant, "op": "traces"}
+	require.Equal(t, 1.0, counterValue(t, reg, "tempo_query_frontend_query_budget_rejected_queries_total", map[string]string{"tenant": tenant, "op": "traces", "mode": querybudget.ModeDryRun}))
+	require.Equal(t, 2000.0, counterValue(t, reg, "tempo_query_frontend_job_cost_estimated_bytes_total", traces))
+	require.Equal(t, 800.0, counterValue(t, reg, "tempo_query_frontend_job_cost_inspected_bytes_total", traces))
+	require.Equal(t, 1200.0, counterValue(t, reg, "tempo_query_frontend_query_budget_refunded_total", traces))
+}
+
+// traceDiffJobResponse is the response of a job with its cost and tenant.
+type traceDiffJobResponse struct {
+	resp   *http.Response
+	cost   jobcost.Cost
+	tenant string
+}
+
+func (r traceDiffJobResponse) HTTPResponse() *http.Response { return r.resp }
+func (r traceDiffJobResponse) RequestData() any             { return nil }
+func (r traceDiffJobResponse) IsMetadata() bool             { return false }
+func (r traceDiffJobResponse) Cost() jobcost.Cost           { return r.cost }
+func (r traceDiffJobResponse) Tenant() string               { return r.tenant }
+
+// testTraceDiffReporter returns a reporter of trace by id jobs that doesn't write to the metrics of the frontend.
+func testTraceDiffReporter() *jobReporter {
+	return newJobReporter(jobcost.OpTraceByID, nil, newTestJobCostMetrics(nil, prometheus.NewRegistry()))
 }
 
 func traceDiffTestPipeline(t *testing.T, traces map[string]*tempopb.TraceByIDResponse) pipeline.AsyncRoundTripper[combiner.PipelineResponse] {
@@ -242,7 +311,7 @@ func TestTraceDiffHandlerReturnsDiff(t *testing.T) {
 			})
 			o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
 			require.NoError(t, err)
-			handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
+			handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
 
 			req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(tt.body))
 			req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
@@ -288,7 +357,7 @@ func TestTraceDiffHandlerRejectsOversizedCombinedInput(t *testing.T) {
 		},
 	}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
-	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
 	req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
@@ -308,7 +377,7 @@ func TestTraceDiffHandlerAppliesTraceRedactor(t *testing.T) {
 	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
 	dataAccessController := &traceDiffDataAccessController{redactor: traceDiffHidingRedactor{}}
-	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, nil, log.NewNopLogger(), dataAccessController), log.NewNopLogger(), noOpQueryTracker{})
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, log.NewNopLogger(), dataAccessController), log.NewNopLogger(), noOpQueryTracker{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
 	req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
@@ -327,7 +396,7 @@ func TestTraceDiffHandlerMapsWrappedTraceFetchStatus(t *testing.T) {
 	})
 	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
-	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
 	req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
@@ -347,7 +416,7 @@ func TestTraceDiffHandlerDataAccessErrorReturnsBadRequest(t *testing.T) {
 	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
 	dataAccessController := &traceDiffDataAccessController{err: errors.New("policy rejected")}
-	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, nil, log.NewNopLogger(), dataAccessController), log.NewNopLogger(), noOpQueryTracker{})
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, log.NewNopLogger(), dataAccessController), log.NewNopLogger(), noOpQueryTracker{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
 	req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
@@ -370,7 +439,7 @@ func TestTraceDiffHandlerRejectsPartialTraces(t *testing.T) {
 	})
 	o, err := overrides.NewOverrides(overrides.Config{}, nil, prometheus.NewRegistry())
 	require.NoError(t, err)
-	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
+	handler := newHandler(nil, newTraceDiffHandler(Config{}, "", tracePipeline, o, combiner.NewTypedTraceByIDV2, testTraceDiffReporter(), nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/traces/diff", strings.NewReader(`{"base":{"traceId":"abc123"},"compare":{"traceId":"def456"}}`))
 	req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
@@ -404,7 +473,7 @@ func TestTraceDiffHandlerSkeleton(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := newHandler(nil, newTraceDiffHandler(Config{}, "", nil, nil, nil, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
+			handler := newHandler(nil, newTraceDiffHandler(Config{}, "", nil, nil, nil, nil, nil, log.NewNopLogger(), nil), log.NewNopLogger(), noOpQueryTracker{})
 			req := httptest.NewRequest(tt.method, "/api/v2/traces/diff", strings.NewReader(tt.body))
 			req = req.WithContext(user.InjectOrgID(req.Context(), "test-tenant"))
 			resp := httptest.NewRecorder()

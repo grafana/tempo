@@ -77,7 +77,7 @@ func QueryShapeFromContext(ctx context.Context) (QueryShape, bool) {
 }
 
 // EstimatedBytesAdder returns a function that adds to the estimated bytes of the jobs of the query whose cell
-// is installed on ctx. Without a cell the function does nothing. It is meant to be called once per query.
+// is installed on ctx. Without a cell the function does nothing. It is meant to be called once per combiner.
 func EstimatedBytesAdder(ctx context.Context) func(bytes uint64) {
 	cell := queryShapeCellFromContext(ctx)
 	if cell == nil {
