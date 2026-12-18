@@ -133,6 +133,12 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		slots = len(r.defLevels)
 	}
 
+	if r.slot < c.expandEnd {
+		if v := c.nextDictListElement(seeking); v != nil {
+			return v, true
+		}
+	}
+
 	for r.slot < slots {
 		rep, def := 0, int(r.maxDef)
 		if r.repLevels != nil {
@@ -169,6 +175,10 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 			continue
 		}
 
+		if c.expandLists && index >= 0 && r.inList(r.slot-1, c.maxDefinitionLevel) {
+			return c.startDictExpansion(r.slot-1, r.index-1, seeking), true
+		}
+
 		if index < 0 {
 			r.value = pq.Value{}.Level(rep, def, r.column)
 		} else {
@@ -177,4 +187,73 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		return &r.value, true
 	}
 	return nil, false
+}
+
+// inList reports whether slot t is an element of a list with more than one element, where lvl
+// is the repetition level of the list's elements after the first.
+func (r *dictPageReader) inList(t, lvl int) bool {
+	if r.repLevels == nil {
+		return false
+	}
+	return int(r.repLevels[t]) == lvl || (t+1 < len(r.repLevels) && int(r.repLevels[t+1]) == lvl)
+}
+
+// startDictExpansion is startExpansion for a pushed-down page: the filter kept slot t, which
+// holds index position it, and the iterator rewinds to the first element of its list. All
+// elements of a list with more than one element are present, so slots and index positions
+// move together.
+func (c *SyncIterator) startDictExpansion(t, it int, seeking bool) *pq.Value {
+	r := &c.dictPageReader
+	lvl := c.maxDefinitionLevel
+	s := t
+	if !seeking || c.seekDefinitionLevel < lvl { // a seek inside the list may have skipped its first elements
+		for s > 0 && int(r.repLevels[s]) == lvl {
+			s--
+		}
+	}
+	e := t + 1
+	for e < len(r.repLevels) && int(r.repLevels[e]) == lvl {
+		e++
+	}
+
+	is := it - (t - s)
+	c.curr[lvl] -= int32(t - s)
+	c.currPageN -= t - s
+	r.slot = s + 1
+	r.index = is + 1
+	c.expandEnd = e
+	c.stats.ExpandedValues += int64(e - s - 1)
+
+	r.value = r.dict.Index(r.indexes[is]).Level(int(r.repLevels[s]), int(r.defLevels[s]), r.column)
+	return &r.value
+}
+
+// nextDictListElement is nextListElement for a pushed-down page.
+func (c *SyncIterator) nextDictListElement(seeking bool) *pq.Value {
+	r := &c.dictPageReader
+	lvl := c.maxDefinitionLevel
+	for r.slot < c.expandEnd {
+		rep, def := int(r.repLevels[r.slot]), int(r.defLevels[r.slot])
+		index := r.indexes[r.index]
+		r.slot++
+		r.index++
+		c.curr.Next(rep, def, lvl)
+		c.currPageN++
+
+		if seeking && c.beforeSeekTarget() {
+			if c.seekDefinitionLevel < lvl {
+				// The seek target is above the list, so the remaining elements are before it too.
+				rest := c.expandEnd - r.slot
+				c.curr[lvl] += int32(rest)
+				r.slot += rest
+				r.index += rest
+				c.currPageN += rest
+			}
+			continue
+		}
+
+		r.value = r.dict.Index(index).Level(rep, def, r.column)
+		return &r.value
+	}
+	return nil
 }
