@@ -194,15 +194,15 @@ func TestExtrapolationFilterInteraction(t *testing.T) {
 	// `{resource.service.name="shop-backend"} | rate() with(extrapolate=true)`
 	// after extractConditions + applyExtrapolation + optimize().
 	req := traceql.FetchSpansRequest{
-		AllConditions: true,
 		Conditions: []traceql.Condition{
 			{
 				Attribute: traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, "service.name"),
 				Op:        traceql.OpEqual,
 				Operands:  []traceql.Static{traceql.NewStaticString("shop-backend")},
+				Required:  traceql.ConditionSpanRequired,
 			},
-			{Attribute: traceql.IntrinsicSpanMultiplierAttribute},
-			{Attribute: traceql.IntrinsicSpanStartTimeAttribute},
+			{Attribute: traceql.IntrinsicSpanMultiplierAttribute, Required: traceql.ConditionSpanRequired},
+			{Attribute: traceql.IntrinsicSpanStartTimeAttribute, Required: traceql.ConditionSpanRequired},
 		},
 	}
 

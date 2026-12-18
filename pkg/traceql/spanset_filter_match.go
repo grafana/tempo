@@ -115,7 +115,7 @@ func checkIfSupported(expr *RootExpr) (*SpansetFilter, error) {
 	// 1. trace-level intrinsics
 	// 2. trace-scoped attributes.
 	var req FetchSpansRequest
-	filter.Expression.extractConditions(&req)
+	filter.Expression.extractConditions(&req, ConditionOptional)
 	for _, c := range req.Conditions {
 		if c.Attribute.Intrinsic != IntrinsicNone {
 			if _, ok := matchSpansSupportedIntrinsics[c.Attribute.Intrinsic]; !ok {
@@ -138,7 +138,7 @@ func checkIfSupported(expr *RootExpr) (*SpansetFilter, error) {
 // intrinsic. When it doesn't, the caller can skip the per-span event x link expansion.
 func (f *SpansetFilter) ReferencesEventOrLink() bool {
 	var req FetchSpansRequest
-	f.Expression.extractConditions(&req)
+	f.Expression.extractConditions(&req, ConditionOptional)
 	for _, c := range req.Conditions {
 		switch c.Attribute.Scope {
 		case AttributeScopeEvent, AttributeScopeLink:

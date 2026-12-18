@@ -986,7 +986,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Range at unscoped",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{.`+LabelHTTPStatusCode+` >= 500}`),
 					parse(t, `{.`+LabelHTTPStatusCode+` <= 600}`),
@@ -996,7 +995,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Range at span scope",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{span.`+LabelHTTPStatusCode+` >= 500}`),
 					parse(t, `{span.`+LabelHTTPStatusCode+` <= 600}`),
@@ -1006,7 +1004,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Range at resource scope",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{resource.`+LabelServiceName+` >= 122}`),
 					parse(t, `{resource.`+LabelServiceName+` <= 124}`),
@@ -1082,7 +1079,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Matches some conditions but not all. Mix of span-level columns",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{span.foo = "baz"}`),                   // no match
 					parse(t, `{span.`+LabelHTTPStatusCode+` > 100}`), // match
@@ -1093,7 +1089,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Matches some conditions but not all. Only span generic attr lookups",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{span.foo = "baz"}`), // no match
 					parse(t, `{span.bar = 123}`),   // match
@@ -1103,7 +1098,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Matches some conditions but not all. Mix of span and resource columns",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{resource.cluster = "cluster"}`),     // match
 					parse(t, `{resource.namespace = "namespace"}`), // match
@@ -1114,7 +1108,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Matches some conditions but not all. Mix of resource columns",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{resource.cluster = "notcluster"}`),  // no match
 					parse(t, `{resource.namespace = "namespace"}`), // match
@@ -1125,7 +1118,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Matches some conditions but not all. Only resource generic attr lookups",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{resource.foo = "abc"}`), // match
 					parse(t, `{resource.bar = 123}`),   // no match
@@ -1135,7 +1127,6 @@ func TestBackendBlockSearchTraceQL(t *testing.T) {
 		{
 			name: "Mix of duration with other conditions",
 			req: traceql.FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []traceql.Condition{
 					parse(t, `{`+LabelName+` = "nothello"}`), // No match
 					parse(t, `{`+LabelDuration+` = 100s }`),  // Match
@@ -1226,8 +1217,13 @@ func TestBackendBlockSearchTraceQLEvents(t *testing.T) {
 }
 
 func makeReq(conditions ...traceql.Condition) traceql.FetchSpansRequest {
+	conds := make([]traceql.Condition, len(conditions))
+	for i, c := range conditions {
+		c.Required = traceql.ConditionOptional
+		conds[i] = c
+	}
 	return traceql.FetchSpansRequest{
-		Conditions: conditions,
+		Conditions: conds,
 		SecondPass: func(s *traceql.Spanset) ([]*traceql.Spanset, error) {
 			return []*traceql.Spanset{s}, nil
 		},

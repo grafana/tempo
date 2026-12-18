@@ -728,30 +728,27 @@ func TestPipelineExtractConditions(t *testing.T) {
 			"{ .foo1 = `a` } | { .foo2 = `b` }",
 			FetchSpansRequest{
 				Conditions: []Condition{
-					newCondition(NewAttribute("foo1"), OpEqual, NewStaticString("a")),
-					newCondition(NewAttribute("foo2"), OpEqual, NewStaticString("b")),
+					newSpanReqCondition(NewAttribute("foo1"), OpEqual, NewStaticString("a")),
+					newSpanReqCondition(NewAttribute("foo2"), OpEqual, NewStaticString("b")),
 				},
-				AllConditions: true,
 			},
 		},
 		{
 			"{ .foo = `a` } | by(.namespace) | count() > 3",
 			FetchSpansRequest{
 				Conditions: []Condition{
-					newCondition(NewAttribute("foo"), OpEqual, NewStaticString("a")),
+					newSpanReqCondition(NewAttribute("foo"), OpEqual, NewStaticString("a")),
 					newCondition(NewAttribute("namespace"), OpNone),
 				},
-				AllConditions: false,
 			},
 		},
 		{
 			"{ .foo = `a` } | avg(duration) > 20ms",
 			FetchSpansRequest{
 				Conditions: []Condition{
-					newCondition(NewAttribute("foo"), OpEqual, NewStaticString("a")),
+					newSpanReqCondition(NewAttribute("foo"), OpEqual, NewStaticString("a")),
 					newCondition(NewIntrinsic(IntrinsicDuration), OpNone),
 				},
-				AllConditions: false,
 			},
 		},
 	}
@@ -760,12 +757,10 @@ func TestPipelineExtractConditions(t *testing.T) {
 			ast, err := Parse(tc.query)
 			require.NoError(t, err)
 
-			actualRequest := FetchSpansRequest{
-				AllConditions: true,
-			}
+			actualRequest := FetchSpansRequest{}
 			pipeline, ok := ast.SinglePipeline()
 			require.True(t, ok)
-			pipeline.extractConditions(&actualRequest)
+			pipeline.extractConditions(&actualRequest, ConditionSpanRequired)
 			require.Equal(t, tc.request, actualRequest)
 		})
 	}

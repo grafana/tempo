@@ -693,11 +693,11 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 		"minimal": {
 			q: "{} | rate()",
 			expectedReq: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
 					{
 						// In this case start time is in the first pass
 						Attribute: IntrinsicSpanStartTimeAttribute,
+						Required:  ConditionSpanRequired,
 					},
 				},
 			},
@@ -705,10 +705,10 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 		"dedupe": {
 			q: "{} | rate()",
 			expectedReq: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
 					{
 						Attribute: IntrinsicSpanStartTimeAttribute,
+						Required:  ConditionSpanRequired,
 					},
 				},
 			},
@@ -716,12 +716,12 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 		"secondPass": {
 			q: "{duration > 10s} | rate() by (resource.cluster)",
 			expectedReq: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
 					{
 						Attribute: IntrinsicDurationAttribute,
 						Op:        OpGreater,
 						Operands:  Operands{NewStaticDuration(10 * time.Second)},
+						Required:  ConditionSpanRequired,
 					},
 				},
 				SecondPassConditions: []Condition{
@@ -739,23 +739,26 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 		"optimizations": {
 			q: "{duration > 10s} | rate() by (name, resource.service.name)",
 			expectedReq: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
 					{
 						Attribute: IntrinsicDurationAttribute,
 						Op:        OpGreater,
 						Operands:  Operands{NewStaticDuration(10 * time.Second)},
+						Required:  ConditionSpanRequired,
 					},
 					{
 						// Intrinsic moved to first pass
 						Attribute: IntrinsicNameAttribute,
+						Required:  ConditionSpanRequired,
 					},
 					{
 						// Resource service name is treated as an intrinsic and moved to the first pass
 						Attribute: NewScopedAttribute(AttributeScopeResource, false, "service.name"),
+						Required:  ConditionSpanRequired,
 					},
 					{
 						Attribute: IntrinsicSpanStartTimeAttribute,
+						Required:  ConditionSpanRequired,
 					},
 				},
 			},
@@ -763,7 +766,6 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 		"structural_rate_by": {
 			q: "{name=`foo`} > {} | rate() by (name)",
 			expectedReq: FetchSpansRequest{
-				AllConditions: false,
 				Conditions: []Condition{
 					{
 						Attribute: NewIntrinsic(IntrinsicStructuralChild),
@@ -772,6 +774,7 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 						Attribute: IntrinsicNameAttribute,
 						Op:        OpEqual,
 						Operands:  Operands{NewStaticString("foo")},
+						Required:  ConditionTraceRequired,
 					},
 				},
 				SecondPassConditions: []Condition{
@@ -812,12 +815,14 @@ func TestOptimizeFetchSpansRequest(t *testing.T) {
 	}
 
 	tc := []struct {
-		name     string
-		input    FetchSpansRequest
-		expected FetchSpansRequest
+		name              string
+		canSkipSecondPass bool
+		input             FetchSpansRequest
+		expected          FetchSpansRequest
 	}{
 		{
-			name: "Not able to be optimized because not all conditions",
+			name:              "Not able to be optimized because not all conditions are span-required",
+			canSkipSecondPass: true,
 			input: FetchSpansRequest{
 				SecondPass: secondPass,
 				SecondPassConditions: []Condition{
@@ -834,53 +839,70 @@ func TestOptimizeFetchSpansRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "Intrinsics moved to first pass and second pass eliminated",
+			name:              "Not able to be optimized when pipeline has post-filter ops (e.g. count() > 5)",
+			canSkipSecondPass: false,
 			input: FetchSpansRequest{
-				AllConditions: true,
-				SecondPass:    secondPass,
+				Conditions: []Condition{
+					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), Required: ConditionSpanRequired},
+				},
+				SecondPass: secondPass,
+			},
+			expected: FetchSpansRequest{
+				Conditions: []Condition{
+					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), Required: ConditionSpanRequired},
+				},
+				SecondPass: secondPass,
+			},
+		},
+		{
+			name:              "Intrinsics moved to first pass and second pass eliminated",
+			canSkipSecondPass: true,
+			input: FetchSpansRequest{
+				Conditions: []Condition{
+					{Attribute: IntrinsicSpanStartTimeAttribute, Required: ConditionSpanRequired},
+				},
+				SecondPass: secondPass,
 				SecondPassConditions: []Condition{
 					{Attribute: IntrinsicNameAttribute},
 					{Attribute: NewScopedAttribute(AttributeScopeResource, false, "service.name")},
 				},
 			},
 			expected: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: IntrinsicNameAttribute},
-					{Attribute: NewScopedAttribute(AttributeScopeResource, false, "service.name")},
+					{Attribute: IntrinsicSpanStartTimeAttribute, Required: ConditionSpanRequired},
+					{Attribute: IntrinsicNameAttribute, Required: ConditionSpanRequired},
+					{Attribute: NewScopedAttribute(AttributeScopeResource, false, "service.name"), Required: ConditionSpanRequired},
 				},
 			},
 		},
 		{
-			name: "Unscoped cannot be optimized",
+			name:              "Unscoped cannot be optimized",
+			canSkipSecondPass: true,
 			input: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: NewScopedAttribute(AttributeScopeNone, false, "http.status_code")},
+					{Attribute: NewScopedAttribute(AttributeScopeNone, false, "http.status_code"), Required: ConditionSpanRequired},
 				},
 				SecondPass: secondPass,
 			},
 			expected: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: NewScopedAttribute(AttributeScopeNone, false, "http.status_code")},
+					{Attribute: NewScopedAttribute(AttributeScopeNone, false, "http.status_code"), Required: ConditionSpanRequired},
 				},
 				SecondPass: secondPass,
 			},
 		},
 		{
-			name: "Single scoped non-intrinsic can still elminiate second pass",
+			name:              "Single scoped non-intrinsic can still eliminate second pass",
+			canSkipSecondPass: true,
 			input: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code")},
+					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), Required: ConditionSpanRequired},
 				},
 				SecondPass: secondPass,
 			},
 			expected: FetchSpansRequest{
-				AllConditions: true,
 				Conditions: []Condition{
-					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code")},
+					{Attribute: NewScopedAttribute(AttributeScopeSpan, false, "http.status_code"), Required: ConditionSpanRequired},
 				},
 			},
 		},
@@ -890,7 +912,7 @@ func TestOptimizeFetchSpansRequest(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			// Make a copy
 			actual := &c.input
-			optimize(actual)
+			optimize(actual, c.canSkipSecondPass)
 
 			// Instead of comparing func pointers, check if they are both set or not
 			if c.expected.SecondPass != nil {

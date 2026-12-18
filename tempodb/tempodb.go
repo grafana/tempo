@@ -728,7 +728,7 @@ func redactionIDsFromQuery(ctx context.Context, block common.BackendBlock, query
 
 	// Request trace-level metadata in the second pass so each returned spanset carries its
 	// TraceID (the first pass only fetches the columns needed to satisfy the conditions).
-	req.SecondPassConditions = traceql.SearchMetaConditionsWithout(req.Conditions, req.AllConditions)
+	req.SecondPassConditions = traceql.SearchMetaConditionsWithout(req.Conditions)
 	req.SecondPass = func(inSS *traceql.Spanset) ([]*traceql.Spanset, error) {
 		if inSS == nil || len(inSS.Spans) == 0 {
 			return nil, nil
