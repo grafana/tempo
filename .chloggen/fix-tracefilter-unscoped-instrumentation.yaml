@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: query-frontend
+note: Match search behavior for unscoped attributes in the trace-by-ID TraceQL filter.
+issues: []
+subtext:
+user: electron0zero

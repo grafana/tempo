@@ -25,7 +25,7 @@ import (
 //   - under an OR, vp5 stops correlating a scope's conditions (allConditions flips off), so it can match
 //     `(event.a && event.b) || z` on two different events - we still require one event with both.
 //   - vp5 lets an unscoped `.k` reach an event/link only when a scoped `event.k` condition named that
-//     same key - we resolve unscoped against span/resource/instrumentation only (no key tracking).
+//     same key - we resolve unscoped against span/resource only (no key tracking).
 //   - `child.attr = nil` on a span whose events/links don't all carry attr, and vp5's storage quirks
 //     (unscoped `.abc = nil` matching every span, array-member negation) which no evaluate path mirrors.
 func TestFilterParityWithNormalSearch(t *testing.T) {
@@ -63,6 +63,7 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 		{name: "matches a link attribute", query: `{ link.rel = "child" }`},
 		{name: "matches an instrumentation attribute", query: `{ instrumentation.telemetry.sdk = "otel" }`},
 		{name: "matches the instrumentation:name intrinsic", query: `{ instrumentation:name = "authz-scope" }`},
+		{name: "unscoped does not reach an instrumentation attribute", query: `{ .telemetry.sdk = "otel" }`},
 		{name: "same-event AND", query: `{ event.exception.message = "boom" && event:name = "exception" }`},
 		{name: "cross-event AND no match", query: `{ event.exception.message = "boom" && event.level = "error" }`},
 		{name: "event dup key second value", query: `{ event.cache.key = "user:2" }`},
