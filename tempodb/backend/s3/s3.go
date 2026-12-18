@@ -12,12 +12,15 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/grafana/tempo/v3/tempodb/backend/instrumentation"
 
@@ -36,11 +39,24 @@ import (
 
 // readerWriter can read/write from an s3 backend
 type readerWriter struct {
-	logger     gkLog.Logger
-	cfg        *Config
-	core       *minio.Core
-	hedgedCore *minio.Core
-	sse        encrypt.ServerSide
+	logger            gkLog.Logger
+	cfg               *Config
+	core              *minio.Core
+	hedgedCore        *minio.Core
+	sse               encrypt.ServerSide
+	conditionalWrites conditionalWrites
+}
+
+type conditionalWrites struct {
+	// support is a conditionalWriteSupport. WriteVersioned probes the backend while it's
+	// unknown, and every recheckInterval while it's unsupported. Unless it's supported,
+	// WriteVersioned is best-effort.
+	support atomic.Int32
+	// checkedAt is when the backend was last found not to support conditional writes, in Unix nanoseconds.
+	checkedAt       atomic.Int64
+	recheckInterval time.Duration
+	// probes shares a probe with the requests that wait for it
+	probes singleflight.Group
 }
 
 var tracer = otel.Tracer("tempodb/backend/s3")
@@ -108,10 +124,15 @@ func New(cfg *Config) (backend.RawReader, backend.RawWriter, backend.Compactor, 
 	return rw, rw, rw, err
 }
 
-// NewVersionedReaderWriter creates a client to perform versioned requests. Note that write requests are
-// best-effort since the S3 API does not support precondition headers.
+// NewVersionedReaderWriter creates a client to perform versioned requests. Its write requests use
+// conditional writes, which make them safe against concurrent requests, once it found that the
+// backend supports them. For backends that don't, write requests are best-effort.
 func NewVersionedReaderWriter(cfg *Config) (backend.VersionedReaderWriter, error) {
-	return internalNew(cfg, true, nil)
+	rw, err := internalNew(cfg, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	return rw, nil
 }
 
 // Backend is the S3 backend, for backends that build on it.
@@ -187,6 +208,10 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		core:       core,
 		hedgedCore: hedgedCore,
 		sse:        encryption,
+
+		conditionalWrites: conditionalWrites{
+			recheckInterval: conditionalWritesRecheckInterval,
+		},
 	}
 
 	return rw, nil
@@ -221,26 +246,35 @@ func (rw *readerWriter) Write(ctx context.Context, name string, keypath backend.
 
 	span.SetAttributes(attribute.String("object", name))
 
+	_, err := rw.putObject(derivedCtx, name, keypath, data, size, getPutObjectOptions(rw))
+	if err != nil {
+		span.SetStatus(codes.Error, "error writing object to s3 backend")
+		return err
+	}
+
+	return nil
+}
+
+// putObject writes an object with a single request, or with a multipart upload if it is bigger
+// than the part size and options don't disable that.
+func (rw *readerWriter) putObject(ctx context.Context, name string, keypath backend.KeyPath, data io.Reader, size int64, options minio.PutObjectOptions) (minio.UploadInfo, error) {
 	keypath = backend.KeyPathWithPrefix(keypath, rw.cfg.Prefix)
 	objName := backend.ObjectFileName(keypath, name)
 
-	putObjectOptions := getPutObjectOptions(rw)
-
 	info, err := rw.core.Client.PutObject(
-		derivedCtx,
+		ctx,
 		rw.cfg.Bucket,
 		objName,
 		data,
 		size,
-		putObjectOptions,
+		options,
 	)
 	if err != nil {
-		span.SetStatus(codes.Error, "error writing object to s3 backend")
-		return fmt.Errorf("error writing object to s3 backend, object %s: %w", objName, err)
+		return minio.UploadInfo{}, fmt.Errorf("error writing object to s3 backend, object %s: %w", objName, err)
 	}
 	level.Debug(rw.logger).Log("msg", "object uploaded to s3", "objectName", objName, "size", info.Size)
 
-	return nil
+	return info, nil
 }
 
 // AppendObject implements backend.Writer
@@ -600,10 +634,71 @@ func (rw *readerWriter) ReadRange(ctx context.Context, name string, keypath back
 func (rw *readerWriter) Shutdown() {
 }
 
+// WriteVersioned writes the object if it has the version, with a conditional write when the
+// backend supports it. Otherwise the request is best-effort.
 func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath backend.KeyPath, data io.Reader, size int64, version backend.Version) (backend.Version, error) {
-	// Note there is a potential data race here because S3 does not support conditional headers. If
-	// another process writes to the same object in between ReadVersioned and Write its changes will
-	// be overwritten.
+	if rw.needsProbe() {
+		if err := rw.ensureProbed(ctx, keypath); err != nil {
+			return "", err
+		}
+	}
+	if rw.support() != conditionalWritesSupported {
+		return rw.writeVersionedBestEffort(ctx, name, keypath, data, size, version)
+	}
+
+	derivedCtx, span := tracer.Start(ctx, "s3.WriteVersioned", trace.WithAttributes(
+		attribute.String("object", name),
+	))
+	defer span.End()
+
+	options := getPutObjectOptions(rw)
+	// send the object in a single request, which carries the preconditions
+	options.DisableMultipart = true
+	if err := applyPreconditions(&options, version); err != nil {
+		return "", err
+	}
+
+	// keep the content, to compare it with the object if the preconditions fail
+	body, err := tempo_io.ReadAllWithEstimate(data, size)
+	if err != nil {
+		span.SetStatus(codes.Error, "error reading object content")
+		return "", fmt.Errorf("error reading object content: %w", err)
+	}
+
+	// putObject doesn't hedge requests, a hedged copy would fail its preconditions
+	putCtx, attempts := withAttemptCounter(derivedCtx)
+	info, err := rw.putObject(putCtx, name, keypath, bytes.NewReader(body), int64(len(body)), options)
+	if err == nil {
+		return backend.Version(info.ETag), nil
+	}
+
+	err = conditionalWriteError(err, version)
+	switch {
+	case errors.Is(err, backend.ErrVersionDoesNotMatch):
+		// a retry fails its preconditions if an earlier attempt was applied
+		if attempts.Load() > 1 {
+			current, ok, confirmErr := rw.confirmWrite(derivedCtx, name, keypath, body)
+			if ok {
+				return current, nil
+			}
+			if confirmErr != nil {
+				err = confirmErr
+			}
+		}
+	case errors.Is(err, errConditionalWritesUnsupported):
+		// The backend supported preconditions when it was probed but doesn't anymore. This
+		// request fails, the following ones are best-effort until a recheck finds support again.
+		rw.setUnsupported()
+		level.Warn(rw.logger).Log("msg", "s3 backend rejected a conditional write, versioned writes are best-effort", "bucket", rw.cfg.Bucket, "err", err)
+	}
+	span.SetStatus(codes.Error, "error writing object to s3 backend")
+	return "", err
+}
+
+func (rw *readerWriter) writeVersionedBestEffort(ctx context.Context, name string, keypath backend.KeyPath, data io.Reader, size int64, version backend.Version) (backend.Version, error) {
+	// Note there is a potential data race here because the backend doesn't support conditional
+	// headers. If another process writes to the same object in between ReadVersioned and Write its
+	// changes will be overwritten.
 	// TODO use rw.hedgedCore.GetObject, don't download the full object
 	_, currentVersion, err := rw.ReadVersioned(ctx, name, keypath)
 	if err != nil && !errors.Is(err, backend.ErrDoesNotExist) {
@@ -620,7 +715,7 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 		return "", backend.ErrVersionDoesNotMatch
 	}
 
-	// TODO extract Write to a separate method which returns minio.UploadInfo, saves us a GetObject request
+	// TODO use rw.putObject, which returns the ETag of the object, saves us a GetObject request
 	err = rw.Write(ctx, name, keypath, data, size, nil)
 	if err != nil {
 		return "", err
@@ -631,9 +726,9 @@ func (rw *readerWriter) WriteVersioned(ctx context.Context, name string, keypath
 }
 
 func (rw *readerWriter) DeleteVersioned(ctx context.Context, name string, keypath backend.KeyPath, version backend.Version) error {
-	// Note there is a potential data race here because S3 does not support conditional headers. If
-	// another process writes to the same object in between ReadVersioned and Delete its changes will
-	// be overwritten.
+	// Note there is a potential data race here because the minio client can't send a precondition
+	// with a delete request, even though S3 supports If-Match for DeleteObject. If another process
+	// writes to the same object in between ReadVersioned and Delete its changes will be deleted.
 	// TODO use rw.hedgedCore.GetObject, don't download the full object
 	// ReadVersioned and Delete both add the configured prefix; pre-prefixing here would double it.
 	_, currentVersion, err := rw.ReadVersioned(ctx, name, keypath)
@@ -783,9 +878,9 @@ func createCore(cfg *Config, hedge bool, wrap TransportWrapper) (*minio.Core, er
 		customTransport.TLSClientConfig = tlsConfig
 	}
 
-	var base http.RoundTripper = customTransport
+	var base http.RoundTripper = attemptCountingTransport{next: customTransport}
 	if wrap != nil {
-		base = wrap(customTransport, creds)
+		base = wrap(base, creds)
 	}
 
 	// add instrumentation

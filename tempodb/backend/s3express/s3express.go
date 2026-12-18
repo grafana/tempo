@@ -65,7 +65,8 @@ func New(cfg *Config) (backend.RawReader, backend.RawWriter, backend.Compactor, 
 }
 
 // NewVersionedReaderWriter creates a client to perform versioned requests. Like with the s3
-// backend, write requests are best-effort.
+// backend, write requests use conditional writes if they are supported, and are best-effort if
+// they aren't.
 func NewVersionedReaderWriter(cfg *Config) (backend.VersionedReaderWriter, error) {
 	rw, err := internalNew(cfg, true, nil)
 	if err != nil {
