@@ -335,15 +335,8 @@ func (c *Compactor) finishBlock(ctx context.Context, block *streamingBlock, l lo
 	)
 
 	span.AddEvent("wrote compacted block")
-	span.SetAttributes(
-		attribute.String("blockID", block.meta.BlockID.String()),
-		attribute.String("fingerprint.version", fpVersion),
-		attribute.Int64("fingerprint.computed", fpStats.Computed),
-		attribute.Int64("fingerprint.preserved", fpStats.Preserved),
-		attribute.Int64("fingerprint.empty", fpStats.Empty),
-		attribute.Int64("fingerprint.unavailable", fpStats.Unavailable),
-		attribute.Int64("fingerprint.duration_ns", fpStats.Duration.Nanoseconds()),
-	)
+	span.SetAttributes(attribute.String("blockID", block.meta.BlockID.String()))
+	setFingerprintSpanAttributes(span, fpVersion, fpStats)
 
 	if c.opts.FingerprintStats != nil {
 		c.opts.FingerprintStats(fpVersion, fpStats)
