@@ -421,21 +421,13 @@ func TestRedactBlockQueryArrayAttributes(t *testing.T) {
 				name  string
 				query string
 				want  []string
-				// genericErr is the error expected when full_command is in the generic column.
-				genericErr string
 			}{
 				{name: "equal", query: `{resource.service.name = "claude-code-cli" && span.full_command = "ls"}`, want: hexTraceIDs(idMixed, idAllLs)},
 				{name: "not equal", query: `{resource.service.name = "claude-code-cli" && span.full_command != "ls"}`, want: hexTraceIDs(idMixed, idNoLs)},
 				{name: "regex", query: `{resource.service.name = "claude-code-cli" && span.full_command =~ "l.*"}`, want: hexTraceIDs(idMixed, idAllLs)},
 				{name: "existence", query: `{resource.service.name = "claude-code-cli" && span.full_command != nil}`, want: hexTraceIDs(idMixed, idAllLs, idNoLs)},
-				// The optimizer folds an || of = on one attribute into IN, which the engine refuses against an
-				// array from the generic column. The job fails and nothing is deleted.
-				{
-					name:       "or of equalities",
-					query:      `{resource.service.name = "claude-code-cli" && (span.full_command = "ls" || span.full_command = "cd")}`,
-					want:       hexTraceIDs(idMixed, idAllLs, idNoLs),
-					genericErr: "array operators must consist of a scalar and an array operand",
-				},
+				// The optimizer folds an || of = on one attribute into IN, which then runs against an array.
+				{name: "or of equalities", query: `{resource.service.name = "claude-code-cli" && (span.full_command = "ls" || span.full_command = "cd")}`, want: hexTraceIDs(idMixed, idAllLs, idNoLs)},
 				{name: "or of negation and equality", query: `{resource.service.name = "claude-code-cli" && (span.full_command != "ls" || span.full_command = "pwd")}`, want: hexTraceIDs(idMixed, idNoLs)},
 				{name: "or across string and int arrays", query: `{resource.service.name = "claude-code-cli" && (span.full_command = "ls" || span.exit_code = 1)}`, want: hexTraceIDs(idMixed, idAllLs, idIntMixed)},
 				{name: "not equal with or group", query: `{(resource.service.name = "claude-code-cli" || resource.namespace = "none") && span.full_command != "ls"}`, want: hexTraceIDs(idMixed, idNoLs)},
@@ -444,10 +436,6 @@ func TestRedactBlockQueryArrayAttributes(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					_, found, _, err := c.RedactBlock(ctx, blk.BlockMeta(), testTenantID, nil, tc.query, tempopb.RedactionMode_REDACTION_MODE_DRY_RUN, RedactionWindow{})
-					if tc.genericErr != "" && layout.dc == nil {
-						require.ErrorContains(t, err, tc.genericErr)
-						return
-					}
 					require.NoError(t, err)
 					require.Equal(t, len(tc.want), found)
 					require.Equal(t, tc.want, survivingTraceIDs(t, r, blk.BlockMeta(), tc.query))

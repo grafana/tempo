@@ -30,7 +30,7 @@ import (
 const blockFilterMaxResults = 1_000_000
 
 // buildVp5Block builds and opens an in-memory vparquet5 block from trace. you can query it with searchVp5Block.
-func buildVp5Block(tb testing.TB, trace *tempopb.Trace) common.BackendBlock {
+func buildVp5Block(tb testing.TB, trace *tempopb.Trace, dedicatedColumns ...backend.DedicatedColumn) common.BackendBlock {
 	tb.Helper()
 	ctx := context.Background()
 
@@ -46,6 +46,7 @@ func buildVp5Block(tb testing.TB, trace *tempopb.Trace) common.BackendBlock {
 	meta.TotalObjects = 1
 	meta.StartTime = start
 	meta.EndTime = end
+	meta.DedicatedColumns = dedicatedColumns
 
 	cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, RowGroupSizeBytes: 100_000_000}
 	enc, err := encoding.FromVersionForWrites(vparquet5.VersionString)
