@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/grafana/tempo/v3/tempodb/backend"
@@ -21,6 +22,11 @@ var tracer = otel.Tracer("tempodb/encoding/vparquet5")
 type backendBlock struct {
 	meta *backend.BlockMeta
 	r    backend.Reader
+
+	attributeIndexMu     sync.Mutex
+	attributeIndexOpened bool
+	attributeIndex       *attributeIndexReader
+	attributeIndexErr    error
 }
 
 var _ common.BackendBlock = (*backendBlock)(nil)
