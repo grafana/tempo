@@ -237,6 +237,7 @@ func (t *Table) Pager(opts ...PagerOption) Pager {
 	t.Style().Box.PageSeparator = tempPageSep
 	// render
 	t.pager.pages = strings.Split(t.Render(), tempPageSep)
+	t.pager.index = 0
 
 	return &t.pager
 }
@@ -262,7 +263,7 @@ func (t *Table) ResetRows() {
 // output) when rendered as a table. Rows that are longer than this limit will
 // be "snipped" to the length. Length has to be a positive value to take effect.
 //
-// Deprecated: in favor if Style().Size.WidthMax
+// Deprecated: in favor of Style().Size.WidthMax
 func (t *Table) SetAllowedRowLength(length int) {
 	t.allowedRowLength = length
 }
@@ -824,9 +825,13 @@ func (t *Table) estimatedRenderLength() int {
 func (t *Table) render(out *strings.Builder) string {
 	outStr := out.String()
 	if t.suppressTrailingSpaces {
+		isTrailingSpace := unicode.IsSpace
+		if t.renderMode == renderModeTSV {
+			isTrailingSpace = tsvIsTrailingSpace
+		}
 		var trimmed []string
 		for _, line := range strings.Split(outStr, "\n") {
-			trimmed = append(trimmed, strings.TrimRightFunc(line, unicode.IsSpace))
+			trimmed = append(trimmed, strings.TrimRightFunc(line, isTrailingSpace))
 		}
 		outStr = strings.Join(trimmed, "\n")
 	}
@@ -963,8 +968,16 @@ func (t *Table) wrapCell(colIdx int, colStr string) string {
 func (t *Table) wrapRow(row rowStr, hint renderHint) (int, rowStr) {
 	colMaxLines := 0
 	rowWrapped := make(rowStr, len(row))
+	var mci mergedColumnIndices
+	if hint.isHeaderRow || hint.isFooterRow {
+		mci = t.getMergedColumnIndices(row, hint)
+	}
 	for colIdx, colStr := range row {
-		rowWrapped[colIdx] = t.wrapCell(colIdx, colStr)
+		if t.shouldWrapHeaderFooter(colIdx, hint, mci) {
+			rowWrapped[colIdx] = text.WrapSoft(colStr, t.maxColumnLengths[colIdx])
+		} else {
+			rowWrapped[colIdx] = t.wrapCell(colIdx, colStr)
+		}
 		// a cell that is being merged into the one above renders empty in this
 		// row, so its (possibly wrapped) height must not stretch the row and
 		// leave blank lines trailing the merged content; see issue #261
@@ -1147,4 +1160,26 @@ func (t *Table) mergedColumnIsConstant(rows []rowStr, start, end, colIdx int) bo
 		}
 	}
 	return true
+}
+
+// shouldWrapHeaderFooter reports whether the Header/Footer cell in the column
+// should wrap to the column width instead of setting it (see
+// ColumnConfig.WrapHeaderFooter). Cells merged horizontally with others span
+// more than one column, and are left alone.
+func (t *Table) shouldWrapHeaderFooter(colIdx int, hint renderHint, mci mergedColumnIndices) bool {
+	return (hint.isHeaderRow || hint.isFooterRow) && !hint.isAutoIndexRow &&
+		t.renderMode == renderModeDefault &&
+		t.columnConfigMap[colIdx].WrapHeaderFooter && !mci.contains(colIdx)
+}
+
+// longestWordLen returns the width of the longest word in the string, ignoring
+// any escape sequences.
+func longestWordLen(str string) int {
+	longest := 0
+	for _, word := range strings.Fields(str) {
+		if wordLen := text.StringWidthWithoutEscSequences(word); wordLen > longest {
+			longest = wordLen
+		}
+	}
+	return longest
 }

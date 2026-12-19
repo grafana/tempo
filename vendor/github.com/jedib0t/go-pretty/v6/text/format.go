@@ -21,57 +21,60 @@ const (
 func (tc Format) Apply(text string) string {
 	switch tc {
 	case FormatLower:
-		return strings.ToLower(text)
+		return formatText(text, strings.ToLower)
 	case FormatTitle:
 		return toTitle(text)
 	case FormatUpper:
-		return toUpper(text)
+		return formatText(text, strings.ToUpper)
 	default:
 		return text
 	}
 }
 
 func toTitle(text string) string {
-	prev, inEscSeq := ' ', false
-	return strings.Map(
-		func(r rune) rune {
-			if r == EscapeStartRune {
-				inEscSeq = true
-			}
-			if !inEscSeq {
-				if isSeparator(prev) {
-					prev = r
-					r = unicode.ToUpper(r)
-				} else {
-					prev = r
-				}
-			}
-			if inEscSeq && r == EscapeStopRune {
-				inEscSeq = false
-			}
-			return r
-		},
-		text,
-	)
+	// prev is shared by all the calls to toTitleRune, so that the escape
+	// sequences between the runs of text do not start a new word
+	prev := ' '
+	toTitleRune := func(r rune) rune {
+		previous := prev
+		prev = r
+		if isSeparator(previous) {
+			return unicode.ToUpper(r)
+		}
+		return r
+	}
+	return formatText(text, func(run string) string {
+		return strings.Map(toTitleRune, run)
+	})
 }
 
-func toUpper(text string) string {
-	inEscSeq := false
-	return strings.Map(
-		func(r rune) rune {
-			if r == EscapeStartRune {
-				inEscSeq = true
-			}
-			if !inEscSeq {
-				r = unicode.ToUpper(r)
-			}
-			if inEscSeq && r == EscapeStopRune {
-				inEscSeq = false
-			}
-			return r
-		},
-		text,
-	)
+// formatText applies format to each run of visible text in the given text, in
+// order, and copies the escape sequences between the runs as they are.
+func formatText(text string, format func(string) string) string {
+	if !strings.ContainsRune(text, EscapeStartRune) {
+		return format(text)
+	}
+
+	var out strings.Builder
+	out.Grow(len(text))
+	esp := EscSeqParser{skipParse: true}
+	runStart, runIsEscSeq := 0, false
+	endRun := func(runEnd int) {
+		if runIsEscSeq {
+			out.WriteString(text[runStart:runEnd])
+		} else if runStart < runEnd {
+			out.WriteString(format(text[runStart:runEnd]))
+		}
+		runStart = runEnd
+	}
+	for idx, r := range text {
+		if isEscSeq := esp.ParseRune(r); isEscSeq != runIsEscSeq {
+			endRun(idx)
+			runIsEscSeq = isEscSeq
+		}
+	}
+	endRun(len(text))
+	return out.String()
 }
 
 // isSeparator returns true if the given rune is a separator. This function is

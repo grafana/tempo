@@ -2,7 +2,6 @@ package text
 
 import (
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -18,7 +17,7 @@ type hyperlinkWrapper struct {
 }
 
 func wrapHyperlinks(str string, width int, soft, keepNewlines bool) string {
-	str = expandHyperlinkTabs(str)
+	str = expandTabs(str)
 	if hyperlinkWordWidth(str) <= width {
 		return str
 	}
@@ -27,7 +26,7 @@ func wrapHyperlinks(str string, width int, soft, keepNewlines bool) string {
 	if keepNewlines {
 		separator = "\n"
 	}
-	for paragraphIdx, paragraph := range hyperlinkParagraphs(str, separator) {
+	for paragraphIdx, paragraph := range splitParagraphs(str, separator) {
 		if paragraphIdx > 0 {
 			for range separator {
 				w.newline(false)
@@ -40,7 +39,7 @@ func wrapHyperlinks(str string, width int, soft, keepNewlines bool) string {
 }
 
 func (w *hyperlinkWrapper) paragraph(paragraph string, soft bool) {
-	words := hyperlinkWords(paragraph)
+	words := escSeqFields(paragraph)
 	for idx, word := range words {
 		spacing := 0
 		if w.lineLen > 0 {
@@ -59,26 +58,9 @@ func (w *hyperlinkWrapper) paragraph(paragraph string, soft bool) {
 	}
 }
 
-func expandHyperlinkTabs(str string) string {
-	if !strings.ContainsRune(str, '\t') {
-		return str
-	}
-	var out strings.Builder
-	for len(str) > 0 {
-		token, rest, escape := hyperlinkToken(str)
-		str = rest
-		if !escape && token == "\t" {
-			out.WriteString("    ")
-		} else {
-			out.WriteString(token)
-		}
-	}
-	return out.String()
-}
-
 func (w *hyperlinkWrapper) word(word string) {
 	for len(word) > 0 {
-		token, rest, escape := hyperlinkToken(word)
+		token, rest, escape := escSeqToken(word)
 		if !escape {
 			// text is written out a grapheme cluster at a time, so that a
 			// cluster is not split between two lines
@@ -142,23 +124,6 @@ func (w *hyperlinkWrapper) newline(pad bool) {
 	w.lineLen = 0
 }
 
-func hyperlinkParagraphs(str, separator string) []string {
-	var paragraphs []string
-	var paragraph strings.Builder
-	for len(str) > 0 {
-		token, rest, escape := hyperlinkToken(str)
-		if !escape && strings.HasPrefix(str, separator) {
-			paragraphs = append(paragraphs, paragraph.String())
-			paragraph.Reset()
-			str = str[len(separator):]
-		} else {
-			paragraph.WriteString(token)
-			str = rest
-		}
-	}
-	return append(paragraphs, paragraph.String())
-}
-
 func hyperlinkTarget(token string) (uri, end string, complete bool) {
 	switch {
 	case strings.HasSuffix(token, "\x1b\\"):
@@ -173,41 +138,10 @@ func hyperlinkTarget(token string) (uri, end string, complete bool) {
 	return
 }
 
-// Keep escape sequences intact while finding word boundaries, including spaces
-// in OSC parameters. Only visible whitespace separates words.
-func hyperlinkWords(str string) []string {
-	var words []string
-	var word strings.Builder
-	visible := false
-	for len(str) > 0 {
-		token, rest, escape := hyperlinkToken(str)
-		str = rest
-		r, _ := utf8.DecodeRuneInString(token)
-		if !escape && unicode.IsSpace(r) {
-			if visible {
-				words = append(words, word.String())
-				word.Reset()
-				visible = false
-			}
-		} else {
-			word.WriteString(token)
-			visible = visible || !escape
-		}
-	}
-	if word.Len() > 0 {
-		if !visible && len(words) > 0 {
-			words[len(words)-1] += word.String()
-		} else {
-			words = append(words, word.String())
-		}
-	}
-	return words
-}
-
 func hyperlinkWordWidth(word string) int {
 	width := 0
 	for len(word) > 0 {
-		token, rest, escape := hyperlinkToken(word)
+		token, rest, escape := escSeqToken(word)
 		word = rest
 		if !escape {
 			r, _ := utf8.DecodeRuneInString(token)
@@ -221,7 +155,7 @@ func hyperlinkWordWidth(word string) int {
 // in word, or 0 if there is none.
 func hyperlinkClusterWidth(word string, wrapLen int) int {
 	for len(word) > 0 {
-		_, rest, escape := hyperlinkToken(word)
+		_, rest, escape := escSeqToken(word)
 		if !escape {
 			_, clusterWidth := wrapCluster(word, wrapLen)
 			return clusterWidth
@@ -229,34 +163,4 @@ func hyperlinkClusterWidth(word string, wrapLen int) int {
 		word = rest
 	}
 	return 0
-}
-
-func hyperlinkToken(str string) (token, rest string, escape bool) {
-	if str[0] != byte(EscapeStartRune) {
-		_, size := utf8.DecodeRuneInString(str)
-		return str[:size], str[size:], false
-	}
-	// The parser also resets its state after its size limit. Find actual OSC 8
-	// terminators here so a reset cannot split a URL into visible text.
-	if strings.HasPrefix(str, escapeStartConcealOSI) {
-		for idx := len(escapeStartConcealOSI); idx < len(str); idx++ {
-			if str[idx] == '\a' {
-				return str[:idx+1], str[idx+1:], true
-			}
-			if str[idx] == byte(EscapeStartRune) && idx+1 < len(str) && str[idx+1] == '\\' {
-				return str[:idx+2], str[idx+2:], true
-			}
-		}
-		return str, "", true
-	}
-	parser := EscSeqParser{skipParse: true}
-	for idx, r := range str {
-		parser.Consume(r)
-		if !parser.InSequence() {
-			_, size := utf8.DecodeRuneInString(str[idx:])
-			end := idx + size
-			return str[:end], str[end:], true
-		}
-	}
-	return str, "", true
 }
