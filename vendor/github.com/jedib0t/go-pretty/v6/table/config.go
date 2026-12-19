@@ -68,6 +68,12 @@ type ColumnConfig struct {
 	WidthMaxEnforcer WidthEnforcer
 	// WidthMin defines the minimum character length of the column
 	WidthMin int
+
+	// WrapHeaderFooter stops Header and Footer cells from widening the column.
+	// They word-wrap (text.WrapSoft) to the width the other rows need instead,
+	// and only their longest word counts towards the column width. Has no
+	// effect on horizontally merged cells or in CSV/HTML/Markdown/TSV modes.
+	WrapHeaderFooter bool
 }
 
 func (c ColumnConfig) getWidthMaxEnforcer() WidthEnforcer {

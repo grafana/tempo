@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"unicode"
 )
 
 // AutoIndexColumnID returns a unique Column ID/Name for the given Column Number.
@@ -87,6 +88,16 @@ func isNumber(x interface{}) bool {
 
 type mergedColumnIndices map[int]int
 
+// contains reports whether the column is part of any of the merged ranges.
+func (m mergedColumnIndices) contains(colIdx int) bool {
+	for startIdx, endIdx := range m {
+		if colIdx >= startIdx && colIdx <= endIdx {
+			return true
+		}
+	}
+	return false
+}
+
 func objAsSlice(in interface{}) []interface{} {
 	var out []interface{}
 	if in != nil {
@@ -144,4 +155,11 @@ func getSortedKeys(input map[int]map[int]int) ([]int, map[int][]int) {
 	}
 	sort.Ints(keys)
 	return keys, subkeysMap
+}
+
+// tsvIsTrailingSpace returns true if the rune is whitespace that can be trimmed
+// off the end of a line of TSV output: any whitespace but a tab, as a trailing
+// tab separates an empty field from the one before it.
+func tsvIsTrailingSpace(r rune) bool {
+	return r != '\t' && unicode.IsSpace(r)
 }
