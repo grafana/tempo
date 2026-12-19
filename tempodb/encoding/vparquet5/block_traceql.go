@@ -3272,8 +3272,8 @@ func createAttributeIterator(makeIter makeIterFn, conditions []traceql.Condition
 			attrFltPreds = append(attrFltPreds, nil)
 			boolPreds = append(boolPreds, nil)
 			continue
-		case traceql.OpExists:
-			// Similarly scan all value types, but we can skip nils.
+		case traceql.OpExists, traceql.OpNotEqual, traceql.OpNotIn:
+			// Scan all non-nil values so array attributes retain all elements for second-pass evaluation.
 			attrStringPreds = append(attrStringPreds, skipNils)
 			attrIntPreds = append(attrIntPreds, skipNils)
 			attrFltPreds = append(attrFltPreds, skipNils)

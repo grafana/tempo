@@ -551,7 +551,42 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 		)
 
 		if lhs.Type.isArray() && rhs.Type.isArray() {
-			return NewStaticNil(), errors.New("array operators must consist of a scalar and an array operand")
+			if !o.Op.isArrayOp() {
+				return NewStaticNil(), errors.New("array operators must consist of a scalar and an array operand")
+			}
+
+			elemOp := o.Op.toElementOp()
+			matchAll := elemOp == OpNotEqual || elemOp == OpNotRegex
+			lhsElems := lhs.Elements()
+			rhsElems := rhs.Elements()
+
+			for _, lElem := range lhsElems {
+				for j, rElem := range rhsElems {
+					var exp []*regexp.Regexp
+					if len(o.compiledExpressions) > j {
+						exp = o.compiledExpressions[j : j+1]
+					}
+
+					res, exp, err := binOpExecuteScalar(elemOp, lElem, rElem, exp)
+					if err != nil {
+						return NewStaticNil(), err
+					}
+
+					if len(o.compiledExpressions) == j {
+						o.compiledExpressions = append(o.compiledExpressions, exp...)
+					}
+
+					match, ok := res.Bool()
+					if matchAll && (!ok || !match) {
+						return NewStaticBool(false), nil
+					}
+					if !matchAll && ok && match {
+						return NewStaticBool(true), nil
+					}
+				}
+			}
+
+			return NewStaticBool(matchAll), nil
 		}
 
 		// determine which side is the array and which is the scalar

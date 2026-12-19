@@ -1927,13 +1927,26 @@ func TestBinOp(t *testing.T) {
 			rhs: NewStaticInt(2),
 			err: errors.New("array operators require array on the right side"),
 		},
-		// Array operations can't have two arrays
+		// Array-to-array rewrite operators (IN / NOT IN) compare element pairs
 		{
-			op:  OpNotIn,
-			lhs: NewStaticIntArray([]int{1, 2}),
-			rhs: NewStaticIntArray([]int{2, 3}),
-			err: errors.New("array operators must consist of a scalar and an array operand"),
+			op:       OpNotIn,
+			lhs:      NewStaticIntArray([]int{1, 2}),
+			rhs:      NewStaticIntArray([]int{2, 3}),
+			expected: NewStaticBool(false),
 		},
+		{
+			op:       OpNotIn,
+			lhs:      NewStaticIntArray([]int{1, 2}),
+			rhs:      NewStaticIntArray([]int{3, 4}),
+			expected: NewStaticBool(true),
+		},
+		{
+			op:       OpIn,
+			lhs:      NewStaticIntArray([]int{1, 2}),
+			rhs:      NewStaticIntArray([]int{2, 3}),
+			expected: NewStaticBool(true),
+		},
+		// Non-array operators can't have two arrays
 		{
 			op:  OpEqual,
 			lhs: NewStaticIntArray([]int{1, 2}),
