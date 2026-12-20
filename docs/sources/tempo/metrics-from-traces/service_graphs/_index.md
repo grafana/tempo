@@ -65,6 +65,9 @@ The processor detects virtual nodes in two ways:
 - **Uninstrumented server (missing server span):** A `client` span doesn't have its matching `server` span, but has a peer attribute present. In this case, the client called an external service that doesn't send spans. The processor uses the peer attribute value as the virtual server node name.
   - The default peer attributes are `peer.service`, `db.name`, `db.system`, and `db.system.name`.
   - The processor searches the attributes in order and uses the first match as the virtual node name.
+  - For virtual servers, the Tempo metrics-generator records the client span duration
+    in both `traces_service_graph_request_server_seconds` and `traces_service_graph_request_client_seconds`.
+    This duration includes network time.
 
 The processor identifies a database node when the span has at least one `db.namespace`, `db.name`, `db.system`, or `db.system.name` attribute.
 

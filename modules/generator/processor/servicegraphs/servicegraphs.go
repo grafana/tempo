@@ -518,6 +518,8 @@ func (p *Processor) onExpire(e *store.Edge) {
 		// If client span does not have its matching server span, but has a peer attribute present,
 		// we make the assumption that a call was made to an external service, for which Tempo won't receive spans.
 		e.ServerService = e.PeerNode
+		// As with database calls, the client span is the only available duration.
+		e.ServerLatencySec = e.ClientLatencySec
 
 		if p.Cfg.EnableVirtualNodeLabel {
 			e.Dimensions[virtualNodeLabel] = "server"

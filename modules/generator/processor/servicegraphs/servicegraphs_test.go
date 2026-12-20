@@ -383,7 +383,7 @@ func TestServiceGraphs_virtualNodes(t *testing.T) {
 	cfg := Config{}
 	cfg.RegisterFlagsAndApplyDefaults("", nil)
 
-	cfg.HistogramBuckets = []float64{0.04}
+	cfg.HistogramBuckets = []float64{0.0005, 0.04}
 	cfg.Wait = time.Nanosecond
 
 	p, err := New(cfg, "test", testRegistry, log.NewNopLogger(), prometheus.NewCounter(prometheus.CounterOpts{}), prometheus.NewCounter(prometheus.CounterOpts{}))
@@ -424,6 +424,17 @@ func TestServiceGraphs_virtualNodes(t *testing.T) {
 
 	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_total`, virtualProducerToConsumer))
 	assert.Equal(t, 0.0, testRegistry.Query(`traces_service_graph_request_failed_total`, virtualProducerToConsumer))
+
+	// The only observation for the virtual server comes from the client span.
+	assert.Equal(t, 0.000705792, testRegistry.Query(`traces_service_graph_request_client_seconds_sum`, clientToVirtualPeerLabels))
+	assert.Equal(t, 0.000705792, testRegistry.Query(`traces_service_graph_request_server_seconds_sum`, clientToVirtualPeerLabels))
+	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_server_seconds_count`, clientToVirtualPeerLabels))
+	assert.Equal(t, 0.0, testRegistry.Query(`traces_service_graph_request_server_seconds_bucket`, withLe(clientToVirtualPeerLabels, 0.0005)))
+	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_server_seconds_bucket`, withLe(clientToVirtualPeerLabels, 0.04)))
+
+	// A virtual client still has an instrumented server.
+	assert.Equal(t, 0.045834496, testRegistry.Query(`traces_service_graph_request_server_seconds_sum`, userToServerLabels))
+	assert.Equal(t, 0.0, testRegistry.Query(`traces_service_graph_request_client_seconds_sum`, userToServerLabels))
 }
 
 func TestServiceGraphs_exemplarsCarryTraceID(t *testing.T) {
