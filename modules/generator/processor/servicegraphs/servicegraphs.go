@@ -267,6 +267,7 @@ func (p *Processor) consume(resourceSpans []*v1_trace.ResourceSpans) (err error)
 						e.SetTraceID(span.TraceId)
 						e.SpanKind = span.Kind
 						e.ConnectionType = connectionType
+						e.HasClientSpan = true
 						e.ClientService = svcName
 						e.ClientLatencySec = spanDurationSec(span)
 						e.ClientEndTimeUnixNano = span.EndTimeUnixNano
@@ -290,6 +291,7 @@ func (p *Processor) consume(resourceSpans []*v1_trace.ResourceSpans) (err error)
 							e.SetTraceID(span.TraceId)
 						}
 						e.ConnectionType = connectionType
+						e.HasServerSpan = true
 						e.ServerService = svcName
 						e.ServerLatencySec = spanDurationSec(span)
 						e.ServerStartTimeUnixNano = span.StartTimeUnixNano
@@ -507,6 +509,10 @@ func (p *Processor) onExpire(e *store.Edge) {
 				e.ClientService = "user"
 			}
 
+			if !e.HasClientSpan {
+				e.ClientLatencySec = e.ServerLatencySec
+			}
+
 			if p.Cfg.EnableVirtualNodeLabel {
 				e.Dimensions[virtualNodeLabel] = "client"
 			}
@@ -518,8 +524,9 @@ func (p *Processor) onExpire(e *store.Edge) {
 		// If client span does not have its matching server span, but has a peer attribute present,
 		// we make the assumption that a call was made to an external service, for which Tempo won't receive spans.
 		e.ServerService = e.PeerNode
-		// As with database calls, the client span is the only available duration.
-		e.ServerLatencySec = e.ClientLatencySec
+		if !e.HasServerSpan {
+			e.ServerLatencySec = e.ClientLatencySec
+		}
 
 		if p.Cfg.EnableVirtualNodeLabel {
 			e.Dimensions[virtualNodeLabel] = "server"

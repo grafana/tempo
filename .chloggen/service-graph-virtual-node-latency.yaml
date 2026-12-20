@@ -8,7 +8,7 @@ change_type: bug_fix
 component: metrics-generator
 
 # A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
-note: Record the client span duration in the service graph server latency histogram for virtual servers that previously showed zero latency.
+note: Use the available span's duration for both service graph latency histograms when the client or server is a virtual node.
 
 # (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
 # .chloggen/README.md.

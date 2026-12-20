@@ -43,6 +43,9 @@ type Edge struct {
 	// the Edge will be considered as failed.
 	Failed bool
 
+	// A span can be present even when its service.name is empty.
+	HasClientSpan, HasServerSpan bool
+
 	// Additional dimension to add to the metrics
 	Dimensions map[string]string
 
