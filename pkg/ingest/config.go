@@ -104,7 +104,7 @@ var (
 	ErrInconsistentSASLCredentials       = errors.New("the SASL username and password must be both configured to enable SASL authentication")
 	ErrInvalidProducerCompression        = errors.New("the configured producer compression must be one of: none, gzip, snappy, lz4, zstd")
 	ErrInvalidSASLMechanism              = fmt.Errorf("the configured SASL mechanism is invalid, must be one of: %s", strings.Join(saslMechanismOptions, ", "))
-	ErrSASLMSKIAMBadConfig               = errors.New("exactly one of static credentials, file path, or HTTP socket path must be configured to enable SASL AWS_MSK_IAM authentication")
+	ErrSASLMSKIAMBadConfig               = errors.New("at most one of static credentials (access key and secret key), file path, or HTTP socket path can be configured for SASL AWS_MSK_IAM authentication; with none, the AWS SDK default credential chain is used")
 	ErrInvalidAPIVersionsMaxVersion      = fmt.Errorf("the configured ApiVersions max version must be between 0 and %d (0 removes the cap)", supportedAPIVersionsMaxVersion())
 	ErrInvalidMaxDecompressBatchBytes    = fmt.Errorf("the configured max decompress batch bytes must be between 0 and %d (0 uses the Kafka client default of 1 GiB)", DefaultMaxDecompressBatchBytes)
 	ErrSASLOauthbearerBadConfig          = errors.New("exactly one of OAuth token, file path, or HTTP socket path must be configured to enable SASL OAUTHBEARER authentication")
@@ -553,12 +553,24 @@ func (cfg *KafkaAuthMSKIAMConfig) Validate() error {
 	if cfg.HTTPSocketPath != "" && cfg.HTTPSocketTimeout == 0 {
 		cfg.HTTPSocketTimeout = 10 * time.Second
 	}
+	if cfg.usesDefaultCredentials() {
+		if cfg.Secret.SessionToken.String() != "" {
+			return errIncompleteMSKIAMSecret
+		}
+		return nil
+	}
 	return kafkaSASLConfig[KafkaMSKIAMStaticConfig]{
 		Secret:            cfg.Secret,
 		FilePath:          cfg.FilePath,
 		HTTPSocketPath:    cfg.HTTPSocketPath,
 		HTTPSocketTimeout: cfg.HTTPSocketTimeout,
 	}.Validate(ErrSASLMSKIAMBadConfig)
+}
+
+// A session token alone isn't a credential source. Validate rejects it.
+func (cfg KafkaAuthMSKIAMConfig) usesDefaultCredentials() bool {
+	return cfg.FilePath == "" && cfg.HTTPSocketPath == "" &&
+		cfg.Secret.AccessKey.String() == "" && cfg.Secret.SecretKey.String() == ""
 }
 
 // KafkaMSKIAMStaticConfig holds static AWS_MSK_IAM credentials.
