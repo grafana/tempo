@@ -1240,7 +1240,7 @@ func (s *Static) sumInto(o *Static) {
 func (s Static) divideBy(f float64) Static {
 	switch s.Type {
 	case TypeInt:
-		return NewStaticFloat(float64(s.valScalar) / f) // there's no integer division in traceql
+		return NewStaticFloat(float64(int(s.valScalar)) / f) // there's no integer division in traceql
 	case TypeDuration:
 		return NewStaticDuration(time.Duration(s.valScalar) / time.Duration(f))
 	case TypeFloat:
