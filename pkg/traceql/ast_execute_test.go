@@ -1946,6 +1946,18 @@ func TestBinOp(t *testing.T) {
 			rhs:      NewStaticIntArray([]int{2, 3}),
 			expected: NewStaticBool(true),
 		},
+		{
+			op:       OpRegexMatchNone,
+			lhs:      NewStaticStringArray([]string{"foo", "bar"}),
+			rhs:      NewStaticStringArray([]string{"^b.*", "^z.*"}),
+			expected: NewStaticBool(false),
+		},
+		{
+			op:       OpRegexMatchNone,
+			lhs:      NewStaticStringArray([]string{"foo", "bar"}),
+			rhs:      NewStaticStringArray([]string{"^x.*", "^z.*"}),
+			expected: NewStaticBool(true),
+		},
 		// Non-array operators can't have two arrays
 		{
 			op:  OpEqual,

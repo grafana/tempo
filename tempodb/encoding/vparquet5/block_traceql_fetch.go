@@ -1243,7 +1243,7 @@ func createScopedAttributeIterator(makeIter makeIterFn, conditions []traceql.Con
 			attrFltPreds = append(attrFltPreds, nil)
 			boolPreds = append(boolPreds, nil)
 			continue
-		case traceql.OpExists, traceql.OpNotEqual, traceql.OpNotIn:
+		case traceql.OpExists, traceql.OpNotEqual, traceql.OpNotIn, traceql.OpRegexMatchNone:
 			// Scan all non-nil values so array attributes retain all elements for second-pass evaluation.
 			skipNils := &parquetquery.SkipNilsPredicate{}
 			attrStringPreds = append(attrStringPreds, skipNils)
