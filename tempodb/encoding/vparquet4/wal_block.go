@@ -700,7 +700,7 @@ func (b *walBlock) Fetch(ctx context.Context, req traceql.FetchSpansRequest, _ c
 		attribute.String("blockID", b.meta.BlockID.String()),
 		attribute.String("tenantID", b.meta.TenantID),
 		attribute.Int("numConditions", len(req.Conditions)),
-		attribute.Bool("allConditions", req.AllConditions),
+		attribute.Bool("allConditions", req.AllSpanRequired()),
 		attribute.Bool("secondPassSelectAll", req.SecondPassSelectAll),
 	))
 	defer span.End()

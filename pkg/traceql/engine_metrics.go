@@ -1210,7 +1210,7 @@ func (e *Engine) CompileMetricsQueryRange(req *tempopb.QueryRangeRequest, opts .
 
 		if me.maxExemplars > 0 {
 			cb := func() bool { return me.exemplarCount < me.maxExemplars }
-			meta := ExemplarMetaConditionsWithout(cb, storageReq.SecondPassConditions, storageReq.AllConditions)
+			meta := ExemplarMetaConditionsWithout(cb, storageReq.SecondPassConditions)
 			storageReq.SecondPassConditions = append(storageReq.SecondPassConditions, meta...)
 		}
 
@@ -1230,7 +1230,7 @@ func (e *Engine) CompileMetricsQueryRange(req *tempopb.QueryRangeRequest, opts .
 			return pipeline.evaluate([]*Spanset{s})
 		}
 
-		optimize(&storageReq)
+		optimize(&storageReq, pipelineCanSkipSecondPass(pipeline))
 		bme.evals[key] = me
 	}
 
@@ -1278,9 +1278,39 @@ func (e *Engine) applySampleHints(expr *RootExpr, pipeline Pipeline, req *FetchS
 	}
 }
 
+// pipelineCanSkipSecondPass reports whether every pipeline element can be fully
+// evaluated by storage (no structural ops, aggregates, grouping, scalar filters,
+// or post-select filters).
+func pipelineCanSkipSecondPass(p Pipeline) bool {
+	if NeedsFullTrace(p) {
+		return false
+	}
+	seenSelect := false
+	for _, el := range p.Elements {
+		switch e := el.(type) {
+		case Pipeline:
+			if !pipelineCanSkipSecondPass(e) {
+				return false
+			}
+		case *SpansetFilter:
+			if seenSelect {
+				return false
+			}
+		case SelectOperation:
+			seenSelect = true
+		case CoalesceOperation:
+			// no-op for span filtering
+		default:
+			// GroupOperation, ScalarFilter, SpansetOperation, etc.
+			return false
+		}
+	}
+	return true
+}
+
 // optimize numerous things within the request that is specific to metrics.
-func optimize(req *FetchSpansRequest) {
-	if !req.AllConditions || req.SecondPassSelectAll {
+func optimize(req *FetchSpansRequest, canSkipSecondPass bool) {
+	if !canSkipSecondPass || !req.AllSpanRequired() || req.SecondPassSelectAll {
 		return
 	}
 
@@ -1293,7 +1323,7 @@ func optimize(req *FetchSpansRequest) {
 	}
 
 	// There is an issue where multiple conditions &&'ed on the same
-	// attribute can look like AllConditions==true, but are implemented
+	// attribute can all be ConditionSpanRequired, but are implemented
 	// in the storage layer like ||'ed and require the second pass callback (engine).
 	// TODO(mdisibio) - This would be a big performance improvement if we can fix the storage layer
 	// Example:
@@ -1321,8 +1351,14 @@ func optimize(req *FetchSpansRequest) {
 			return
 		}
 
-		// Move all to first pass
-		req.Conditions = append(req.Conditions, req.SecondPassConditions...)
+		// Move all to first pass. Non-callback intrinsics are present on every
+		// span so mark them ConditionSpanRequired to preserve AllSpanRequired().
+		for _, c := range req.SecondPassConditions {
+			if c.CallBack == nil {
+				c.Required = ConditionSpanRequired
+			}
+			req.Conditions = append(req.Conditions, c)
+		}
 		req.SecondPassConditions = nil
 	}
 
@@ -1335,8 +1371,8 @@ func optimize(req *FetchSpansRequest) {
 
 	// Finally if the entire remaining first layer is intrinsics, then we can
 	// elmininate the callback.
-	// TODO(mdisibio): We can't eliminate the callback if other conditions exist, despite AllConditions, because the storage layer
-	// doesn't strictly honor AllConditions for multiple attributes of the same type in the shared columns.
+	// TODO(mdisibio): We can't eliminate the callback if other conditions exist, despite AllSpanRequired(), because the storage layer
+	// doesn't strictly honor span-required semantics for multiple attributes of the same type in the shared columns.
 	// For example: { span.string_a = "foo" && span.string_b = "bar" } | rate()
 	// This query requires the callback to assert the attributes correctly.
 	// Dedicated columns aren't affected but we don't have the information to distinguish that here.

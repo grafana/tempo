@@ -73,7 +73,7 @@ func survivingTraceIDs(t *testing.T, r Reader, meta *backend.BlockMeta, query st
 	_, _, filter, req, err := traceql.Compile(query)
 	require.NoError(t, err)
 
-	req.SecondPassConditions = traceql.SearchMetaConditionsWithout(req.Conditions, req.AllConditions)
+	req.SecondPassConditions = traceql.SearchMetaConditionsWithout(req.Conditions)
 	req.SecondPass = func(inSS *traceql.Spanset) ([]*traceql.Spanset, error) {
 		if inSS == nil || len(inSS.Spans) == 0 {
 			return nil, nil

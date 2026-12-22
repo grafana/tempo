@@ -246,7 +246,7 @@ func (c weightRequestWare) setTraceQLWeight(req Request) {
 		return
 	}
 
-	for _, spanReq := range subReqs {
+	for key, spanReq := range subReqs {
 		conditions := 0
 		regexConditions := 0
 		for _, cond := range spanReq.Conditions {
@@ -260,7 +260,7 @@ func (c weightRequestWare) setTraceQLWeight(req Request) {
 		if regexConditions >= c.weights.MaxRegexConditions || conditions >= c.weights.MaxTraceQLConditions {
 			weight++
 		}
-		if !spanReq.AllConditions {
+		if !spanReq.AllSpanRequired() || traceql.NeedsFullTrace(rootExpr.Pipeline[key]) {
 			weight++
 			shape.HasOr = true
 		}

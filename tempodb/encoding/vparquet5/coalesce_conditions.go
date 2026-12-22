@@ -9,8 +9,8 @@ import "github.com/grafana/tempo/v3/pkg/traceql"
 //	the >= condition. it also is currently ignoring situations where allconditions is true, but some of these
 //	improvements apply to that case as well.
 func coalesceConditions(f *traceql.FetchSpansRequest) {
-	// only do this if all conditions is false for now. it's safer and all conditions queries tend to be quite quick
-	if !f.AllConditions {
+	// only do this if not all conditions are span-required for now. it's safer and all-span-required queries tend to be quite quick
+	if !f.AllSpanRequired() {
 		prevLen := 0
 		for len(f.Conditions) != prevLen { // check combinations until we can't coalesce any more
 			prevLen = len(f.Conditions)
@@ -47,6 +47,7 @@ func coalesce(c1, c2 traceql.Condition) (traceql.Condition, bool) {
 	if c1.Attribute == c2.Attribute &&
 		c1.Op == c2.Op &&
 		operandsEqual(c1, c2) {
+		c1.Required = max(c1.Required, c2.Required)
 		return c1, true
 	}
 

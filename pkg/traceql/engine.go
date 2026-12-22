@@ -43,11 +43,11 @@ func Compile(query string, opts ...CompileOption) (*RootExpr, Pipeline, SpansetF
 	if !ok {
 		return nil, Pipeline{}, nil, nil, ErrMathNotSupported
 	}
-	req := FetchSpansRequest{AllConditions: true}
-	requests := expr.extractConditions(req)
+	requests := expr.extractConditions(FetchSpansRequest{})
 	if len(requests) != 1 { // should never happen, but just in case
 		return nil, Pipeline{}, nil, nil, ErrMathNotSupported
 	}
+	var req FetchSpansRequest
 	for _, v := range requests {
 		req = v
 	}
@@ -64,7 +64,7 @@ func CompileFetchSpanRequests(query string, opts ...CompileOption) (*RootExpr, m
 	if err := expr.validate(); err != nil {
 		return nil, nil, err
 	}
-	return expr, expr.extractConditions(FetchSpansRequest{AllConditions: true}), nil
+	return expr, expr.extractConditions(FetchSpansRequest{}), nil
 }
 
 // ExecuteSearch executes a search query. Options control AST optimization and hint behavior.
@@ -120,7 +120,7 @@ func (e *Engine) ExecuteSearch(ctx context.Context, searchReq *tempopb.SearchReq
 	span.SetAttributes(attribute.String("fetchSpansRequest", fmt.Sprint(fetchSpansRequest)))
 
 	// calculate search meta conditions.
-	meta := SearchMetaConditionsWithout(fetchSpansRequest.Conditions, fetchSpansRequest.AllConditions)
+	meta := SearchMetaConditionsWithout(fetchSpansRequest.Conditions)
 	fetchSpansRequest.SecondPassConditions = append(fetchSpansRequest.SecondPassConditions, meta...)
 
 	if watchers.Active() {
