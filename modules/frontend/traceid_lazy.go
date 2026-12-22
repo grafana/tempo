@@ -21,43 +21,37 @@ import (
 )
 
 const (
-	// lazyInitialWindowFactor sizes the first wave: it covers lazyInitialWindowFactor * safety window
-	// back from now. A trace whose oldest part is less than half a safety window old is found, and
-	// its search is over, in this wave.
+	// lazyInitialWindowFactor times the safety window is how far back the first wave reaches.
 	lazyInitialWindowFactor = 1.5
 
-	// lazyMaxTrackedSpans bounds the span ids that a search remembers per request, and the spans that
-	// are read from a response. A trace that has more spans is searched for in full, like today.
+	// lazyMaxTrackedSpans caps the span ids tracked per request. Bigger traces are searched in full.
 	lazyMaxTrackedSpans = 100_000
 
-	// lazyMaxWindow is the largest window, about 146 years. A window of this size covers every block.
-	// It is halved, so that sizes can be compared and added to now without overflowing.
+	// lazyMaxWindow is the largest window, about 146 years. It covers all blocks.
 	lazyMaxWindow = math.MaxInt64 / 2
 )
 
 // End reasons of a lazy search.
 const (
-	lazyEndStopRule          = "stop_rule"          // the blocks that are left are all older than the safety window
-	lazyEndExhausted         = "exhausted"          // a trace was found and every block was searched
-	lazyEndOrphansUnresolved = "orphans_unresolved" // as exhausted, spans were left without their parent
+	lazyEndStopRule          = "stop_rule"          // the remaining blocks are older than the safety window
+	lazyEndExhausted         = "exhausted"          // found, all blocks searched
+	lazyEndOrphansUnresolved = "orphans_unresolved" // as exhausted, a parent span was not found
 	lazyEndUnknown           = "unknown"            // as exhausted, a response could not be used
-	lazyEndNotFound          = "not_found"          // every block was searched and there was no trace
+	lazyEndNotFound          = "not_found"          // all blocks searched, no trace
 	lazyEndError             = "error"              // a job failed or returned a status that ends the query
-	lazyEndCancelled         = "cancelled"          // the context ended before the search did
+	lazyEndCancelled         = "cancelled"          // the context ended first
 )
 
 var _ pipeline.WavePlanner = (*lazyTraceIDPlanner)(nil)
 
 type fullTraceByIDSearchKey struct{}
 
-// lazyJob is attached to a job as its response data, so that Inspect can read it.
+// lazyJob is the response data of a job.
 type lazyJob struct {
-	// external is set for the job that searches the external backend. It is not part of the search
-	// and is never counted as a hit.
+	// external is set for the external backend job, which never counts as a hit.
 	external bool
-	// oldestStart is the oldest start of the blocks of the job. A trace that a job without blocks
-	// finds, like the live job, is as recent as now. The zero value stands for unknown, which extends
-	// the search to all blocks.
+	// oldestStart is the oldest block start of the job, now for the live job. The zero value means
+	// unknown, which extends the search to all blocks.
 	oldestStart time.Time
 }
 
@@ -70,13 +64,13 @@ type lazyMetrics struct {
 
 // lazySummary is what lazyTraceIDPlanner.Inspect found in a response.
 type lazySummary struct {
-	// stop is set if more jobs don't help, because the query ends with this response.
+	// stop is set if the query ends with this response.
 	stop bool
 	// hit is set if the response has a trace that counts.
 	hit bool
-	// unknown is set if the response can't be used to tell the oldest part and the orphans.
+	// unknown is set if the response can't tell the oldest part and the orphans.
 	unknown bool
-	// from is the oldest of the block starts of the job and of the span starts.
+	// from is the oldest of the block starts of the job and the span starts.
 	from time.Time
 
 	spanIDs   [][8]byte
@@ -86,51 +80,46 @@ type lazySummary struct {
 // lazyTraceIDPlanner plans the jobs of a trace by id request without time range, wave by wave.
 //
 // Blocks are searched newest first. A wave covers the blocks within a window back from now, and the
-// windows grow with every wave. Blocks are ordered by the time they were ingested, so the parts of
-// a trace are expected to be in blocks that are close to each other.
+// window grows with every wave.
 //
-// F is the oldest of the starts of the blocks of every job that found the trace, and of the starts
-// of the spans that were found. A job doesn't say which of its blocks had the trace, so the oldest
-// block counts. The children of a long-running span can be ingested as early as its start, so
-// counting the span starts makes the search reach back that far. W is the safety window.
+// F is the oldest of the block starts of every job that found the trace, and the starts of the
+// spans found. A job doesn't say which of its blocks had the trace, so its oldest block counts.
+// W is the safety window.
 //
-// Stop rule: once the trace is found, the search ends when the newest block that is left ended no
-// later than F - W. Blocks are ordered by their end, so all older blocks are skipped as well.
+// Stop rule: once the trace is found, the search ends when the newest block left ended no later
+// than F - W.
 //
-// Orphan rule: while a span that was found has a parent that was not found, the stop rule is off. A
-// parent can be ingested long after its children, or never, so the search goes on until the parent
-// is found or until all blocks are searched.
+// Orphan rule: while a found span has a parent that wasn't found, the stop rule is off. The search
+// goes on until the parent is found or all blocks are searched.
 type lazyTraceIDPlanner struct {
 	cfg     LazySearchConfig
 	metrics *lazyMetrics
-	// jobsPerQuery observes the number of jobs that were sent
+	// jobsPerQuery observes the number of jobs sent
 	jobsPerQuery prometheus.Observer
 	span         trace.Span
 
-	// buildLive and buildBlocks create the jobs, with their lazyJob as response data. buildBlocks gets
-	// blocks that are ordered newest first.
+	// buildLive and buildBlocks create the jobs, with a lazyJob as response data.
 	buildLive   func() ([]pipeline.Request, error)
 	buildBlocks func(blocks []*backend.BlockMeta) (pipeline.Request, error)
-	// blocksPerJob returns the number of blocks per job for a wave of n blocks.
+	// blocksPerJob returns the blocks per job for a wave of n blocks.
 	blocksPerJob func(n int) int
 
 	started time.Time
 	now     time.Time
 	blocks  []*backend.BlockMeta // ordered newest first
 	cursor  int
-	// window is the index of the next window. It is ahead of waves, because windows without blocks
-	// are skipped.
+	// window is the index of the next window. It is ahead of waves, because empty windows are skipped.
 	window int
 
 	hit         bool
-	hitFrom     time.Time // F, see above
+	hitFrom     time.Time // F
 	stopped     bool      // a job failed or the query ends
 	ruleStopped bool      // the stop rule ended the search
-	runErr      error     // why the query ended, if it failed
-	// unknown is set if a response could not be used. The search can't end early.
+	runErr      error     // the error of a failed request or of the context
+	// unknown is set if a response could not be used. The search can't end early then.
 	unknown bool
-	// seen are the ids of the spans that were found, and pending the ids of parents that are not
-	// found yet. Both are nil once unknown is set.
+	// seen are the ids of the spans found, pending the ids of parents not found yet. Both are nil
+	// once unknown is set.
 	seen    map[[8]byte]struct{}
 	pending map[[8]byte]struct{}
 
@@ -166,8 +155,7 @@ func (p *lazyTraceIDPlanner) NextWave() ([]pipeline.Request, error) {
 
 	var reqs []pipeline.Request
 
-	// the first wave also has the live jobs. it is sent even if it has no blocks, because the
-	// live jobs may find the trace and end the search
+	// the first wave has the live jobs and is sent even without blocks
 	first := p.waves == 0
 	if first {
 		live, err := p.buildLive()
@@ -199,19 +187,17 @@ func (p *lazyTraceIDPlanner) NextWave() ([]pipeline.Request, error) {
 	return reqs, nil
 }
 
-// Inspect implements pipeline.WavePlanner. It only uses the state that doesn't change after the
-// planner was created, so it can run for many responses at once.
+// Inspect implements pipeline.WavePlanner. It only reads state that doesn't change.
 func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.PipelineResponse) any {
 	job, _ := req.ResponseData().(lazyJob)
 	res := resp.HTTPResponse()
 
 	switch res.StatusCode {
-	case http.StatusNotFound: // a v1 response without the trace
+	case http.StatusNotFound: // v1 miss
 		return lazySummary{}
-	case http.StatusOK:
-		// read the body below
+	case http.StatusOK: // read the body below
 	default:
-		// the combiner ends the query, or the status is unknown. either way more jobs don't help.
+		// the combiner ends the query, or the status is unknown
 		return lazySummary{stop: true}
 	}
 
@@ -220,14 +206,14 @@ func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.Pipelin
 	}
 
 	if res.Body == nil || res.Body == http.NoBody {
-		// there is nothing to read, so nothing to rely on
+		// nothing to read
 		return p.unknownHit(job)
 	}
 
 	buff, err := tempo_io.ReadAllWithEstimate(res.Body, res.ContentLength)
 	_ = res.Body.Close()
 	if err != nil {
-		// the consumer reads the same error from the body
+		// the consumer gets the same error
 		res.Body = io.NopCloser(&failingReader{err: err})
 		return lazySummary{stop: true}
 	}
@@ -268,7 +254,7 @@ func (p *lazyTraceIDPlanner) Observe(summary any) {
 		return
 	}
 
-	// the order of the responses doesn't matter: a parent that is found later is removed from pending
+	// a parent that is found later is removed from pending, so the response order doesn't matter
 	for _, id := range s.spanIDs {
 		p.seen[id] = struct{}{}
 		delete(p.pending, id)
@@ -318,22 +304,22 @@ func (p *lazyTraceIDPlanner) Done(err error) {
 	}
 }
 
-// unknownHit is the summary of a response that has a trace but can't be scanned for its spans.
+// unknownHit is the summary of a response that has a trace but can't be scanned.
 func (p *lazyTraceIDPlanner) unknownHit(job lazyJob) lazySummary {
 	return lazySummary{hit: true, unknown: true, from: p.oldestStart(job, traceScan{})}
 }
 
-// oldestStart returns the oldest of the start of the blocks of the job and of the spans.
+// oldestStart returns the oldest of the block starts of the job and the span starts.
 func (p *lazyTraceIDPlanner) oldestStart(job lazyJob, scan traceScan) time.Time {
 	from := job.oldestStart
 	if scan.spanCount > 0 {
-		// a start above the range of int64 turns negative, which can only extend the search
+		// an overflowing start turns negative, which only extends the search
 		if start := time.Unix(0, int64(scan.minStart)); start.Before(from) {
 			from = start
 		}
 	}
 	if from.After(p.now) {
-		// nothing is more recent than now, and a wrong start in the future must not end the search
+		// a start in the future must not end the search
 		return p.now
 	}
 	return from
@@ -344,22 +330,19 @@ func (p *lazyTraceIDPlanner) setUnknown() {
 	p.seen, p.pending = nil, nil
 }
 
-// hasOrphans reports whether a span that was found has a parent that was not found, or whether that
-// can't be told.
+// hasOrphans reports whether a found span has a parent that wasn't found, or whether that is unknown.
 func (p *lazyTraceIDPlanner) hasOrphans() bool {
 	return p.unknown || len(p.pending) > 0
 }
 
-// nextBlocks returns the blocks of the next wave, and moves on to the following window. The wave is
-// cut short at the end of the search. If skipEmpty is false, the wave may have no blocks. Else
-// windows without blocks are skipped.
+// nextBlocks returns the blocks of the next wave. If skipEmpty is set, empty windows are skipped.
 func (p *lazyTraceIDPlanner) nextBlocks(skipEmpty bool) []*backend.BlockMeta {
 	for p.cursor < len(p.blocks) {
-		// lower is the exclusive lower bound of the block ends of this wave
+		// lower is the exclusive lower bound of the block ends of the wave
 		size := p.windowSize(p.window)
 		lower := p.now.Add(-size)
 		if size >= lazyMaxWindow {
-			// the largest window covers every block, even those older than now - lazyMaxWindow
+			// the largest window covers all blocks, even the oldest
 			lower = time.Time{}
 		}
 		if p.hit && !p.hasOrphans() {
@@ -369,7 +352,7 @@ func (p *lazyTraceIDPlanner) nextBlocks(skipEmpty bool) []*backend.BlockMeta {
 				p.ruleStopped = true
 				return nil
 			}
-			// the wave is cut short at F - W
+			// cut the wave at F - W
 			if lower.Before(boundary) {
 				lower = boundary
 			}
@@ -422,13 +405,13 @@ func (p *lazyTraceIDPlanner) endReason() string {
 	case p.ruleStopped:
 		return lazyEndStopRule
 	default:
-		// the context ended before the search did
+		// the context ended first
 		return lazyEndCancelled
 	}
 }
 
-// lazyBlockEnd is the time a block is ordered by. Blocks without an end, or from the future, are
-// as recent as it gets, so they are always searched first.
+// lazyBlockEnd is the time a block is ordered by. Blocks without an end, or from the future, count
+// as now.
 func lazyBlockEnd(b *backend.BlockMeta, now time.Time) time.Time {
 	if b.EndTime.IsZero() || b.EndTime.After(now) {
 		return now
@@ -436,13 +419,12 @@ func lazyBlockEnd(b *backend.BlockMeta, now time.Time) time.Time {
 	return b.EndTime
 }
 
-// failingReader makes the error of a body that could not be read available to the consumer.
+// failingReader returns the error of a body that could not be read.
 type failingReader struct{ err error }
 
 func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }
 
 // withFullTraceByIDSearch makes trace by id requests search all blocks, even if lazy search is enabled.
-// It is for callers that can't work with a trace that is missing its oldest spans.
 func withFullTraceByIDSearch(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fullTraceByIDSearchKey{}, true)
 }
@@ -489,7 +471,7 @@ func newLazyMetrics(registerer prometheus.Registerer) *lazyMetrics {
 func lazyJobFromBlocks(blocks []*backend.BlockMeta) lazyJob {
 	var oldest time.Time
 	for i, b := range blocks {
-		// a block without start could be from any time
+		// a block without a start could be from any time
 		if i == 0 || b.StartTime.Before(oldest) {
 			oldest = b.StartTime
 		}

@@ -39,7 +39,6 @@ func traceByIDResponseBody(t *testing.T, resp *tempopb.TraceByIDResponse) []byte
 	return b
 }
 
-// planResponse is a response of a job to the planner.
 type planResponse struct{ res *http.Response }
 
 func (r planResponse) HTTPResponse() *http.Response { return r.res }
@@ -60,7 +59,7 @@ func missResponse(t *testing.T) planResponse {
 	return okResponse(traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 10}}))
 }
 
-// planBlock is a block that ended age ago, and lasted span.
+// planBlock is a block that ended age ago and lasted span.
 func planBlock(now time.Time, name string, age, span time.Duration) *backend.BlockMeta {
 	return &backend.BlockMeta{
 		TenantID:  name, // the name of the block in the test
@@ -69,16 +68,14 @@ func planBlock(now time.Time, name string, age, span time.Duration) *backend.Blo
 	}
 }
 
-// planRun runs a planner like the scheduler does. It returns the blocks of every wave.
+// planRun runs a planner like the scheduler does.
 type planRun struct {
 	t       *testing.T
 	now     time.Time
 	planner *lazyTraceIDPlanner
 	jobs    map[pipeline.Request][]*backend.BlockMeta
-	// hit says whether a request finds the trace
-	hit func(blocks []*backend.BlockMeta, live bool) bool
-	// spans are the spans of the trace a request finds. By default one root span that starts with
-	// the oldest block of the request, or now for the live job.
+	hit     func(blocks []*backend.BlockMeta, live bool) bool
+	// spans are the spans a request finds. By default one root span at the start of the oldest block, or now for the live job.
 	spans func(blocks []*backend.BlockMeta, live bool) []testSpan
 }
 
@@ -100,13 +97,11 @@ func newPlanRun(t *testing.T, cfg LazySearchConfig, now time.Time, blocks []*bac
 	return r
 }
 
-// respond gives the planner the response of a request, like the scheduler does.
 func (r *planRun) respond(req pipeline.Request, resp planResponse) {
 	r.planner.Observe(r.planner.Inspect(req, resp))
 }
 
-// next plans a wave and responds to its jobs. It returns the names of the live and block jobs
-// of the wave, nil if the search is over.
+// next plans a wave and responds to its jobs. It returns the names of its jobs, nil if the search is over.
 func (r *planRun) next() (live int, blocks [][]string) {
 	reqs, err := r.planner.NextWave()
 	require.NoError(r.t, err)
@@ -371,7 +366,6 @@ func TestLazyTraceIDPlannerNotFoundResponse(t *testing.T) {
 	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
 	run := newPlanRun(t, cfg, now, []*backend.BlockMeta{planBlock(now, "1h", time.Hour, time.Hour), planBlock(now, "700h", 700*time.Hour, time.Hour)}, 5)
 
-	// 404 is a miss, the body is not read
 	reqs, err := run.planner.NextWave()
 	require.NoError(t, err)
 	for _, req := range reqs {
@@ -390,7 +384,6 @@ func TestLazyTraceIDPlannerWindowSize(t *testing.T) {
 	require.Equal(t, 36*time.Hour, p.windowSize(0))
 	require.Equal(t, 144*time.Hour, p.windowSize(1))
 	require.Equal(t, 576*time.Hour, p.windowSize(2))
-	// no overflow
 	require.Greater(t, p.windowSize(1000), time.Duration(0))
 }
 
@@ -433,7 +426,7 @@ func TestFullTraceByIDSearchRequested(t *testing.T) {
 	require.True(t, fullTraceByIDSearchRequested(withFullTraceByIDSearch(context.Background())))
 }
 
-// lazyQuerier plays the queriers of the sharder tests. It finds the trace in the blocks it is told to.
+// lazyQuerier fakes the queriers. It finds the trace in the blocks it is told to.
 type lazyQuerier struct {
 	names map[backend.UUID]string // block names by id
 	ends  map[string]time.Time    // end of the blocks by name
@@ -643,7 +636,6 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 				resp, done, err := resps.Next(ctx)
 				require.NoError(t, err)
 				if resp != nil {
-					// the body is intact after the planner read it
 					body, err := io.ReadAll(resp.HTTPResponse().Body)
 					require.NoError(t, err)
 					decoded := &tempopb.TraceByIDResponse{}
@@ -691,7 +683,6 @@ func TestLazyTraceIDPlannerInspectReadError(t *testing.T) {
 	summary := run.planner.Inspect(pipeline.NewHTTPRequest(&http.Request{}), resp)
 	require.True(t, summary.(lazySummary).stop)
 
-	// the consumer sees the error as well
 	_, err := io.ReadAll(resp.HTTPResponse().Body)
 	require.ErrorIs(t, err, wantErr)
 }
@@ -905,7 +896,7 @@ func blockSpans(hits map[string][]testSpan, blocks []*backend.BlockMeta) []testS
 	return out
 }
 
-// Responses come in any order, the result is the same.
+// The response order doesn't change the result.
 func TestLazyTraceIDPlannerResponseOrder(t *testing.T) {
 	var (
 		now = time.Unix(1_700_000_000, 0)
@@ -959,7 +950,6 @@ func TestLazyTraceIDPlannerCapsTrackedSpans(t *testing.T) {
 	require.Nil(t, run.planner.seen)
 	require.Nil(t, run.planner.pending)
 
-	// the trace is searched for in full
 	reqs, err := run.planner.NextWave()
 	require.NoError(t, err)
 	require.NotEmpty(t, reqs)
@@ -998,7 +988,6 @@ func TestLazyTraceIDPlannerBuildError(t *testing.T) {
 		_, err := run.planner.NextWave()
 		require.ErrorIs(t, err, wantErr)
 
-		// and stays failed
 		_, err = run.planner.NextWave()
 		require.ErrorIs(t, err, wantErr)
 	})

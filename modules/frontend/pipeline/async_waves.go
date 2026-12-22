@@ -8,34 +8,29 @@ import (
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
 )
 
-// WavePlanner decides which requests NewAsyncWaves sends and when it stops. Every request is
-// expected to return a single response.
+// WavePlanner plans the waves of requests of NewAsyncWaves. Every request returns a single response.
 type WavePlanner interface {
-	// NextWave returns the requests of the next wave. An empty result ends the query, an error ends
-	// it as well and is sent to the consumer. It is first called before any request is sent, and
-	// again once every response of the previous wave was observed. Calls are serialized with Observe.
+	// NextWave returns the requests of the next wave. An empty result ends the query. An error ends
+	// it and is sent to the consumer. Calls are serialized with Observe and Done.
 	NextWave() ([]Request, error)
 
-	// Inspect is called with every response of a request, before Observe and before the response
-	// is delivered. Calls run concurrently with each other and with the other methods, so Inspect
-	// may only use state that doesn't change after the planner was created. It may replace the body
-	// of the response if it has read it. It returns a summary of the response for Observe.
+	// Inspect is called for every response, before Observe and before delivery. It runs concurrently,
+	// so it may only read state that doesn't change. It may replace the body of the response. The
+	// returned summary is passed to Observe.
 	Inspect(req Request, resp combiner.PipelineResponse) any
 
-	// Observe is called with the summary of Inspect. Calls are serialized, with each other and with
-	// NextWave and Done, and should be cheap. It is not called after Done.
+	// Observe is called with the summary of Inspect. Calls are serialized with NextWave and Done and
+	// should be cheap. It is not called after Done.
 	Observe(summary any)
 
-	// Done is called once, when no more requests are sent, for whatever reason. err is the error
-	// of a failed request or of the context. It is nil if the planner ended the query. Calls are
-	// serialized with Observe and NextWave.
+	// Done is called once when the query ends. err is the error of a failed request or of the
+	// context, nil otherwise.
 	Done(err error)
 }
 
-// NewAsyncWaves sends the requests of each wave of the planner to next, up to concurrentReqs at a
-// time (0 means all at once), and only asks for the next wave once the previous one is observed.
-// Delivery of the responses to the consumer does not delay the next wave. It is meant for requests
-// that return a single response, and stops planning when a request fails or ctx is done.
+// NewAsyncWaves sends the requests of each wave to next, up to concurrentReqs at a time (0 means
+// all at once). The next wave is planned once the previous one is observed, without waiting for
+// the consumer. It stops when a request fails or ctx is done.
 func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner, next AsyncRoundTripper[combiner.PipelineResponse]) Responses[combiner.PipelineResponse] {
 	asyncResp := newAsyncResponse()
 
@@ -46,12 +41,12 @@ func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner,
 
 	go func() {
 		var (
-			delivery sync.WaitGroup // every response is delivered before the response is completed
-			observe  sync.Mutex     // serializes the calls of the planner, except Inspect
-			failure  error          // guarded by observe, the first error
-			finished bool           // guarded by observe, Done was called
+			delivery sync.WaitGroup // responses that are being delivered
+			observe  sync.Mutex     // serializes planner calls, except Inspect
+			failure  error          // first error, guarded by observe
+			finished bool           // Done was called, guarded by observe
 		)
-		// fail sends the error to the consumer and keeps the first one for Done
+		// fail sends err to the consumer and keeps the first error for Done
 		fail := func(err error) {
 			asyncResp.SendError(err)
 			observe.Lock()
@@ -102,8 +97,7 @@ func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner,
 				go func(req Request) {
 					defer delivery.Done()
 
-					// this request is observed, and its slot is free, before its response is
-					// delivered: a slow consumer must not hold back the next wave
+					// observe and free the slot before delivery, so a slow consumer doesn't delay the next wave
 					observedDone := sync.OnceFunc(func() {
 						if slots != nil {
 							<-slots

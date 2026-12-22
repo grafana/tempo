@@ -14,10 +14,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/util/test"
 )
 
-// TestLazySearch verifies that trace by id requests without start and end are searched lazily when
-// query_frontend.trace_by_id.lazy_search is enabled, and return the same trace as requests with a
-// time range, which always search all blocks. Aged blocks can't be created here, because block times
-// follow the ingestion time. The stop rule and the growth of the waves are covered by unit tests.
+// TestLazySearch checks that requests without start and end find the same trace as requests with a range.
 func TestLazySearch(t *testing.T) {
 	util.RunIntegrationTests(t, util.TestHarnessConfig{
 		ConfigOverlay: "config-lazy-search.yaml",
@@ -54,7 +51,6 @@ func TestLazySearch(t *testing.T) {
 		})
 
 		t.Run("the frontend searched lazily", func(t *testing.T) {
-			// two lookups without range found a trace, one did not
 			frontend := h.Services[util.ServiceQueryFrontend]
 			require.NoError(t, frontend.WaitSumMetricsWithOptions(
 				e2e.GreaterOrEqual(3),

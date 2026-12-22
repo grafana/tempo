@@ -137,7 +137,7 @@ Parameters:
 - `end = (unix epoch seconds)`
   Optional. Along with `start` define a time range from which traces should be returned. Providing both `start` and `end` includes traces for the specified time range only. If the parameters aren't provided then Tempo checks for the trace across all blocks in backend. If the parameters are provided, it only checks in the blocks within the specified time range, this can result in trace not being found or partial results if it doesn't fall in the specified time range.
 
-  With the experimental `query_frontend.trace_by_id.lazy_search.enabled` setting, requests without `start` and `end` search the newest blocks first and stop once every remaining block ended more than `safety_window` before the start of the oldest part of the trace found so far. Spans that are linked to a found span by their parent span ids are returned. Other spans that were ingested more than `safety_window` before the oldest span found can be missing. Pass `start` and `end` to search all blocks in a range.
+  With the experimental `query_frontend.trace_by_id.lazy_search.enabled` setting, requests without `start` and `end` search the newest blocks first and stop early. Spans more than `safety_window` older than the oldest span found can be missing. Pass `start` and `end` to search all blocks in a range.
 
 When span pruning is applied, the response also includes a `pruneStatus` field. It's omitted when the trace wasn't pruned.
 
@@ -193,7 +193,7 @@ Parameters:
 - `end = (unix epoch seconds)`
   Optional. Along with `start` define a time range from which traces should be returned. Providing both `start` and `end` includes traces for the specified time range only. If the parameters aren't provided then Tempo checks for the trace across all blocks in backend. If the parameters are provided, it only checks in the blocks within the specified time range, this can result in trace not being found or partial results if it doesn't fall in the specified time range.
 
-  With the experimental `query_frontend.trace_by_id.lazy_search.enabled` setting, requests without `start` and `end` search the newest blocks first and stop once every remaining block ended more than `safety_window` before the start of the oldest part of the trace found so far. Spans that are linked to a found span by their parent span ids are returned. Other spans that were ingested more than `safety_window` before the oldest span found can be missing. Pass `start` and `end` to search all blocks in a range.
+  With the experimental `query_frontend.trace_by_id.lazy_search.enabled` setting, requests without `start` and `end` search the newest blocks first and stop early. Spans more than `safety_window` older than the oldest span found can be missing. Pass `start` and `end` to search all blocks in a range.
 
 {{< admonition type="warning" >}}
 Span pruning is experimental. The `span_pruning*` parameters, their behavior, and the response format may change in future releases.

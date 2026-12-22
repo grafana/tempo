@@ -13,7 +13,6 @@ import (
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
 )
 
-// testMaxSpans is the span cap the scans of the tests use.
 const testMaxSpans = 100_000
 
 func spanID(b byte) []byte { return []byte{0, 0, 0, 0, 0, 0, 0, b} }
@@ -48,7 +47,6 @@ func TestScanTraceByIDResponse(t *testing.T) {
 		return b
 	}
 
-	// spans with ids that are not valid, in a trace with a valid span
 	oddIDs := &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: []*v1.Span{
 		{SpanId: []byte{1, 2, 3}, ParentSpanId: []byte{1}, StartTimeUnixNano: 50},
 		{SpanId: spanID(7), ParentSpanId: make([]byte, 8), StartTimeUnixNano: 60}, // zero parent is no parent
@@ -127,7 +125,6 @@ func TestScanTraceByIDResponse(t *testing.T) {
 			want: traceScan{found: true},
 		},
 		{
-			// field 1 of the response as a varint
 			name: "wrong wire type of the trace",
 			body: []byte{0x08, 0x01},
 			want: traceScan{found: true},
@@ -143,14 +140,12 @@ func TestScanTraceByIDResponse(t *testing.T) {
 }
 
 func TestScanTraceByIDResponseWrongWireTypes(t *testing.T) {
-	// a span with the span id (field 2) and the start time (field 7) in the wrong wire type
 	for name, span := range map[string][]byte{
 		"span id as varint":    {0x10, 0x01},
 		"parent id as varint":  {0x20, 0x01},
 		"start time as varint": {0x38, 0x01},
 	} {
 		t.Run(name, func(t *testing.T) {
-			// trace(1) > resource spans(1) > scope spans(2) > spans(2) > span
 			b := wrapField(1, wrapField(1, wrapField(2, wrapField(2, span))))
 			got := scanTraceByIDResponse(b, testMaxSpans)
 			require.False(t, got.ok)
@@ -159,7 +154,6 @@ func TestScanTraceByIDResponseWrongWireTypes(t *testing.T) {
 	}
 }
 
-// wrapField returns a length delimited field with the number num and the value b.
 func wrapField(num byte, b []byte) []byte {
 	out := []byte{num<<3 | wireBytes}
 	out = append(out, protoVarint(uint64(len(b)))...)
@@ -189,7 +183,6 @@ func TestScanTraceByIDResponseLastFieldWins(t *testing.T) {
 	require.Equal(t, [][8]byte{idOf(2)}, got.spanIDs)
 	require.Equal(t, uint64(9), got.minStart)
 
-	// the scanner agrees with Unmarshal
 	var resp tempopb.TraceByIDResponse
 	require.NoError(t, resp.Unmarshal(b))
 	sp := resp.Trace.ResourceSpans[0].ScopeSpans[0].Spans[0]
@@ -217,7 +210,7 @@ func TestScanTraceByIDResponseMaxSpans(t *testing.T) {
 	require.Equal(t, 9, got.spanCount)
 }
 
-// The scanner agrees with Unmarshal on every input that Unmarshal can read.
+// FuzzScanTraceByIDResponse checks that the scanner agrees with Unmarshal.
 func FuzzScanTraceByIDResponse(f *testing.F) {
 	for _, resp := range []*tempopb.TraceByIDResponse{
 		{},

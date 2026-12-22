@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakePlanner returns the prepared waves one by one and records what happens.
 type fakePlanner struct {
 	waves   [][]Request
 	err     error // returned by the call to NextWave after the waves
@@ -117,7 +116,6 @@ func TestAsyncWavesObservesWavesInOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resps, 6)
 
-	// a wave is only requested once all the responses of the previous waves were observed
 	require.Equal(t, []int{0, 3, 5, 6}, planner.observed)
 	require.Equal(t, 1, planner.done)
 	require.NoError(t, planner.doneErr)
@@ -138,7 +136,6 @@ func TestAsyncWavesReplacesResponse(t *testing.T) {
 	planner := &fakePlanner{
 		waves: [][]Request{newWaveRequests(ctx, 1)},
 		inspect: func(_ Request, resp combiner.PipelineResponse) {
-			// the planner read the body and puts it back
 			body, err := io.ReadAll(resp.HTTPResponse().Body)
 			require.NoError(t, err)
 			resp.HTTPResponse().Body = io.NopCloser(strings.NewReader(string(body) + "!"))
@@ -213,7 +210,6 @@ func TestAsyncWavesStopsOnError(t *testing.T) {
 	_, err := drain(ctx, t, NewAsyncWaves(ctx, 0, planner, next))
 	require.ErrorIs(t, err, wantErr)
 
-	// the second wave is never requested
 	require.Eventually(t, func() bool {
 		planner.mu.Lock()
 		defer planner.mu.Unlock()
@@ -255,14 +251,12 @@ func TestAsyncWavesStopsWhenContextIsCancelled(t *testing.T) {
 	require.Error(t, planner.doneErr)
 }
 
-// A consumer that has not read a response yet must not delay the next wave.
 func TestAsyncWavesDoesNotWaitForDelivery(t *testing.T) {
 	ctx := context.Background()
 	planner := &fakePlanner{waves: [][]Request{newWaveRequests(ctx, 2), newWaveRequests(ctx, 2)}}
 
 	resps := NewAsyncWaves(ctx, 0, planner, okRoundTripper("x"))
 
-	// nothing is consumed, both waves are still planned
 	require.Eventually(t, func() bool {
 		planner.mu.Lock()
 		defer planner.mu.Unlock()
