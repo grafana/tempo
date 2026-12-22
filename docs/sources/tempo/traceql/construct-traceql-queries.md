@@ -170,9 +170,9 @@ or for a single query with the `array_fetch` hint:
 The hint is an unsafe query hint and requires the `unsafe_query_hints` override.
 It takes precedence over the `array_fetch` override.
 
-Fetching whole arrays reads more data, which can make queries slower.
-It's supported for vParquet5 blocks.
-Exemplar labels of metrics queries can still contain only part of an array.
+Fetching whole arrays processes more values,
+which can make queries on long arrays slower.
+In vParquet5 blocks, exemplar labels of metrics queries can still contain only part of an array.
 
 ### Use structural operators
 
