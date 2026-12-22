@@ -1230,6 +1230,43 @@ query_frontend:
         # EXPERIMENTAL
         [span_pruning_enabled_by_default: <bool> | default = false]
 
+        # Search the blocks for trace-by-ID requests without `start` and `end` in waves, newest
+        # blocks first, and stop once a trace is found and every block that is left ended more than
+        # `safety_window` before the start of the oldest part of the trace found so far. Requests with
+        # `start` or `end` always search all blocks in their range. The search takes several waves
+        # when a trace is old or doesn't exist, so a lookup that finds nothing is slower, and reads
+        # the same blocks as without this setting.
+        #
+        # Spans that are linked to a found span by their parent span ids are always returned. Other
+        # spans of the trace that were ingested more than `safety_window` before the oldest span
+        # that was found can be missing, and the response doesn't tell. Spans must have correct
+        # start times for this to hold.
+        #
+        # A span whose parent was not found keeps the search going until the parent is found or all
+        # blocks are searched. A trace that has a span with a parent that was never ingested, like a
+        # root span whose caller isn't instrumented, therefore costs a full search. The metric
+        # `tempo_query_frontend_trace_by_id_lazy_total{end="orphans_unresolved"}` counts them. The same
+        # goes for responses that can't be read, partial traces, and traces with more than 100000 spans.
+        #
+        # The queriers must be upgraded first, to a version that searches the blocks that a job
+        # lists (grafana/tempo#8003). Older queriers search every block in the block id range of a
+        # job, which is most of their blocks.
+        #
+        # `safety_window` must be greater than 0, `window_growth_factor` at least 1.1, and
+        # `blocks_per_shard` greater than 0.
+        # EXPERIMENTAL
+        lazy_search:
+            [enabled: <bool> | default = false]
+
+            # How much older than the oldest part of the trace found so far the blocks can be that are
+            # still searched. It should be well above the time that blocks can be off by, which is up
+            # to twice `ingestion_time_range_slack` of the block-builder WAL (2h by default).
+            [safety_window: <duration> | default = 24h]
+
+            # How many times further back every wave reaches than the previous one. The first wave
+            # reaches back 1.5 times the safety window.
+            [window_growth_factor: <float> | default = 4]
+
         # If set to a non-zero value, it's value will be used to decide if metadata query is within SLO or not.
         # Query is within SLO if it returned 200 within duration_slo seconds OR processed throughput_slo bytes/s data.
         # NOTE: Requires `duration_slo` AND `throughput_bytes_slo` to be configured.
