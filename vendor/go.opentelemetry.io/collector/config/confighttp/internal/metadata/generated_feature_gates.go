@@ -6,10 +6,11 @@ import (
 	"go.opentelemetry.io/collector/featuregate"
 )
 
-var ConfighttpFramedSnappyFeatureGate = featuregate.GlobalRegistry().MustRegister(
-	"confighttp.framedSnappy",
-	featuregate.StageBeta,
-	featuregate.WithRegisterDescription("Content encoding 'snappy' will compress/decompress block snappy format while 'x-snappy-framed' will compress/decompress framed snappy format."),
-	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector/issues/10584"),
-	featuregate.WithRegisterFromVersion("v0.125.0"),
+var PkgConfighttpPrioritizeNewKeepaliveFeatureGate = featuregate.GlobalRegistry().MustRegister(
+	"pkg.confighttp.PrioritizeNewKeepalive",
+	featuregate.StageStable,
+	featuregate.WithRegisterDescription("When enabled, the Keepalive configuration is prioritized over the deprecated configuration fields."),
+	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector/issues/9380"),
+	featuregate.WithRegisterFromVersion("v0.162.0"),
+	featuregate.WithRegisterToVersion("v0.166.0"),
 )
