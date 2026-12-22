@@ -39,11 +39,11 @@ func TestValidateErr(t *testing.T) {
 	var err error
 
 	out, err = runCobra(t, "validate", "--help")
-	assert.Contains(t, out, validateUsage)
+	assertUsage(t, validateUsage, out)
 	assert.Empty(t, err)
 
 	out, err = runCobra(t, "validate")
-	assert.Contains(t, out, validateUsage)
+	assertUsage(t, validateUsage, out)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
