@@ -31,12 +31,11 @@ var spanPath = [...]uint64{traceResourceSpansField, resourceScopeSpansField, sco
 
 // traceScan is what a lazy search wants to know about a marshalled tempopb.TraceByIDResponse.
 type traceScan struct {
-	// found is set if the response has a trace that is not empty. It is set for data that can't be
-	// read, because a search that goes on for longer is always safe.
+	// found is set if the trace is not empty, or if the data can't be read.
 	found bool
-	// ok is false if the response could not be read completely. Everything else is unreliable then.
+	// ok is false if the response could not be read completely. The rest is unreliable then.
 	ok bool
-	// partial is set if the trace was cut at the size limit, and spans are missing.
+	// partial is set if the trace was cut at the size limit.
 	partial bool
 	// truncated is set if the trace has more spans than were collected.
 	truncated bool
@@ -60,8 +59,7 @@ type scanner struct {
 	maxSpans int
 }
 
-// walk calls span with every span at the end of path in b. It clears ok if b is not valid, or if a
-// field on the path has the wrong wire type.
+// walk calls span for every span at the end of path in b. It clears ok on invalid data.
 func (s *scanner) walk(b []byte, path []uint64) {
 	for len(b) > 0 && s.ok && !s.truncated {
 		f, rest, ok := nextField(b)
@@ -89,7 +87,7 @@ func (s *scanner) walk(b []byte, path []uint64) {
 func (s *scanner) span(b []byte) {
 	var (
 		id, parent []byte
-		start      uint64 // a span without start time starts in 1970, which can only extend a search
+		start      uint64 // no start time means 1970, which only extends a search
 	)
 
 	for len(b) > 0 {
@@ -132,22 +130,19 @@ func (s *scanner) span(b []byte) {
 	}
 	s.spanCount++
 
-	// an id of another length would never be matched, so it is not tracked
+	// ids of another length can never be matched
 	if len(id) == 8 {
 		s.spanIDs = append(s.spanIDs, [8]byte(id))
 	}
-	// an all-zero parent id means that the span is a root
+	// an all-zero parent id is a root
 	if len(parent) == 8 && [8]byte(parent) != ([8]byte{}) {
 		s.parentIDs = append(s.parentIDs, [8]byte(parent))
 	}
 }
 
-// scanTraceByIDResponse scans a marshalled tempopb.TraceByIDResponse for the ids and the start times
-// of its spans. It collects at most maxSpans spans. It is cheaper than unmarshalling the response,
-// because it doesn't allocate the spans.
-//
-// Anything it can't read or trust is reported as a response that has a trace and is not ok. A
-// search never ends early because of a response it did not understand.
+// scanTraceByIDResponse scans a marshalled tempopb.TraceByIDResponse for the ids and start times of
+// its spans, up to maxSpans. It is cheaper than unmarshalling. Data it can't read is reported as a
+// trace with ok false, so a search never ends early because of it.
 func scanTraceByIDResponse(b []byte, maxSpans int) traceScan {
 	sc := scanner{traceScan: traceScan{ok: true}, maxSpans: maxSpans}
 

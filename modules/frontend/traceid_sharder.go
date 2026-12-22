@@ -117,8 +117,8 @@ func (s asyncTraceSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 	}, s.next), nil
 }
 
-// lazySearch reports whether the blocks of the request are searched lazily. A request with start or
-// end is always searched in full, even if its mode ignores the range, like mode=ingesters.
+// lazySearch reports whether the request is searched lazily. Requests with start or end never are,
+// even if their mode ignores the range, like mode=ingesters.
 func (s asyncTraceSharder) lazySearch(req pipeline.Request) bool {
 	if !s.cfg.LazySearch.Enabled || fullTraceByIDSearchRequested(req.Context()) {
 		return false
@@ -135,7 +135,7 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 		return nil, err
 	}
 
-	// ends when the planner is done, the sharder returns long before
+	// ended by the planner
 	ctx, span := tracer.Start(parent.Context(), "frontend.LazyTraceByID")
 
 	now := s.now()
@@ -166,8 +166,7 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 		return reqs, nil
 	}
 	planner.buildBlocks = func(blocks []*backend.BlockMeta) (pipeline.Request, error) {
-		// The range is for queriers that poll the blocklist and ignore the blocks. They search all
-		// of their blocks within it, so it is as narrow as the blocks allow.
+		// queriers that ignore the blocks search the block id range
 		minID, maxID := blockIDRange(blocks)
 		req, err := s.blockRequest(parent, userID, traceByIDReq, minID, maxID, blocks)
 		if err != nil {
@@ -178,7 +177,7 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 	}
 	planner.blocksPerJob = func(n int) int {
 		perJob := int(s.cfg.BlocksPerShard)
-		// never exceed the max queue depth, a job with more blocks is better than a failed query
+		// don't exceed the max queue depth
 		if s.maxDynamicBlockShards > 0 && (n+perJob-1)/perJob > s.maxDynamicBlockShards {
 			perJob = (n + s.maxDynamicBlockShards - 1) / s.maxDynamicBlockShards
 		}
@@ -309,8 +308,8 @@ func (s *asyncTraceSharder) externalRequest(parent pipeline.Request, userID stri
 	})
 }
 
-// blockRequest builds the job that searches the given blocks. Queriers that poll the blocklist
-// ignore the blocks and search their own blocks between blockStart and blockEnd instead.
+// blockRequest builds the job that searches the given blocks. Queriers that ignore the blocks search
+// the block id range instead.
 func (s *asyncTraceSharder) blockRequest(parent pipeline.Request, userID string, traceByIDReq *tempopb.TraceByIDRequest, blockStart, blockEnd []byte, blocks []*backend.BlockMeta) (pipeline.Request, error) {
 	shardBlocks := backend.TraceByIDBlocksFromMetas(blocks)
 

@@ -17,7 +17,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/util"
 )
 
-// minLazyWindowGrowthFactor is the smallest growth factor of lazy search waves.
+// minLazyWindowGrowthFactor is the smallest allowed window growth factor.
 const minLazyWindowGrowthFactor = 1.1
 
 var statVersion = usagestats.NewString("frontend_version")
@@ -91,7 +91,7 @@ type TraceByIDConfig struct {
 	SLO              SLOConfig `yaml:",inline"`
 	ExternalEnabled  bool      `yaml:"external_enabled,omitempty"`
 
-	// LazySearch searches the blocks of requests without a time range newest first, and stops early.
+	// LazySearch searches blocks newest first and stops early.
 	// EXPERIMENTAL: config and behavior may change.
 	LazySearch LazySearchConfig `yaml:"lazy_search,omitempty"`
 
@@ -104,26 +104,18 @@ type TraceByIDConfig struct {
 
 // LazySearchConfig configures the lazy search of trace by id requests without start and end.
 //
-// Blocks are searched in waves, newest first. Once a trace is found, the search ends when all blocks
-// that are left ended more than SafetyWindow before the oldest part of the trace that was found, and
-// no span is left without its parent. Spans that are linked to a found span by their parent ids are
-// always returned. Other spans that were ingested more than SafetyWindow before the oldest span that
-// was found can be missing.
-//
-// Queriers must be upgraded before the query-frontends. Queriers that ignore the blocks a job
-// carries (before grafana/tempo#8003) search every block in the block id range of the job instead,
-// which is most of their blocklist.
+// Blocks are searched in waves, newest first. The search ends when the blocks that are left are
+// older than SafetyWindow before the oldest part of the trace found. Spans older than that can be
+// missing, unless they are linked to a found span by parent ids. Queriers must be upgraded first.
 type LazySearchConfig struct {
 	Enabled bool `yaml:"enabled,omitempty"`
-	// SafetyWindow is how much older than the oldest part of the trace found so far the blocks can
-	// be that are still searched.
+	// SafetyWindow is how far before the oldest part of the trace found the search continues.
 	SafetyWindow time.Duration `yaml:"safety_window,omitempty"`
-	// WindowGrowthFactor is how many times larger every wave is than the previous one.
+	// WindowGrowthFactor is how many times further back a wave reaches than the previous one.
 	WindowGrowthFactor float64 `yaml:"window_growth_factor,omitempty"`
 }
 
-// Validate checks the config of an enabled lazy search. blocksPerShard is trace_by_id.blocks_per_shard,
-// which sizes the jobs of a wave.
+// Validate checks the config if lazy search is enabled. blocksPerShard is trace_by_id.blocks_per_shard.
 func (c LazySearchConfig) Validate(blocksPerShard uint) error {
 	if !c.Enabled {
 		return nil
@@ -131,7 +123,7 @@ func (c LazySearchConfig) Validate(blocksPerShard uint) error {
 	if c.SafetyWindow <= 0 {
 		return errors.New("lazy_search.safety_window must be greater than 0")
 	}
-	// a factor close to 1 gives a wave for every sliver of time, and a lot of work to find the next one
+	// a factor close to 1 gives a huge number of tiny waves
 	if !(c.WindowGrowthFactor >= minLazyWindowGrowthFactor) || math.IsInf(c.WindowGrowthFactor, 0) { // also rejects NaN
 		return fmt.Errorf("lazy_search.window_growth_factor must be at least %v", minLazyWindowGrowthFactor)
 	}

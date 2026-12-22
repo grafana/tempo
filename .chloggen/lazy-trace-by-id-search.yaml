@@ -6,17 +6,15 @@ change_type: enhancement
 component: query-frontend
 
 # A brief description of the change. Surround with quotes ("") if it must start with a backtick (`).
-note: Add experimental lazy search for trace by ID requests without `start` and `end`, which searches the newest blocks first and stops early (`query_frontend.trace_by_id.lazy_search`)
+note: Add experimental lazy search for trace by ID requests without `start` and `end` (`query_frontend.trace_by_id.lazy_search`)
 
 # (Optional) PR number(s), e.g. [7339]. Leave blank to auto-fill at release. See
 # .chloggen/README.md.
-issues: []
+issues: [8689]
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  Disabled by default. When enabled, spans that are not linked to a found span by parent span ids and are more than `safety_window` older than the oldest span found can be missing from the response. Lookups that find nothing take several waves.
-  Upgrade the queriers before the query-frontends: queriers that don't use the blocklist of a job search most of their blocks for every job.
-  Adds `tempo_query_frontend_trace_by_id_lazy_total`, `tempo_query_frontend_trace_by_id_lazy_waves`, `tempo_query_frontend_trace_by_id_lazy_blocks_total` and `tempo_query_frontend_trace_by_id_lazy_duration_seconds`.
+  Searches the newest blocks first and stops early. Disabled by default. Spans more than `safety_window` older than the oldest span found can be missing. Upgrade the queriers before the query-frontends.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: stoewer
