@@ -3257,6 +3257,34 @@ func hasAttr(attrs []attrVal, a traceql.Attribute) bool {
 	return false
 }
 
+// continuesList reports whether the entry at i continues the dedicated column list of the entry before it.
+// Every element of a list after the first has the list level as repetition level.
+func continuesList(res *parquetquery.IteratorResult, i, listLevel int) bool {
+	return i < len(res.Entries) && res.Entries[i].Value.RepetitionLevel() == listLevel && res.Entries[i].Key == res.Entries[i-1].Key
+}
+
+// dedicatedArray converts the list of a dedicated column that starts at the entry i into an array and returns
+// the number of entries it used. Dedicated columns only hold strings and ints.
+func dedicatedArray(res *parquetquery.IteratorResult, i, listLevel int) (traceql.Static, int) {
+	n := 1
+	for continuesList(res, i+n, listLevel) {
+		n++
+	}
+	entries := res.Entries[i : i+n]
+	if entries[0].Value.Kind() == parquet.ByteArray {
+		values := make([]string, n)
+		for j := range values {
+			values[j] = unsafeToString(entries[j].Value.Bytes())
+		}
+		return traceql.NewStaticStringArray(values), n
+	}
+	values := make([]int, n)
+	for j := range values {
+		values[j] = int(entries[j].Value.Int64())
+	}
+	return traceql.NewStaticIntArray(values), n
+}
+
 // createDedicatedExistenceIterator also reads generic attributes for != nil, = nil and select/by, because values of another type than the dedicated column are written there.
 func createDedicatedExistenceIterator(makeIter, makeNilIter makeIterFn, cond traceql.Condition, columnPath string,
 	definitionLevel int, keyPath string, newGenericIter func() (parquetquery.Iterator, error),
@@ -3485,7 +3513,8 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	var durationNanos uint64
 
 	// Merge all individual columns into the span
-	for _, kv := range res.Entries {
+	for i := 0; i < len(res.Entries); i++ {
+		kv := res.Entries[i]
 		switch kv.Key {
 		case columnPathSpanID:
 			sp.id = kv.Value.ByteArray()
@@ -3546,8 +3575,13 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 			}
 			sp.addSpanAttr(traceql.IntrinsicSpanMultiplierAttribute, traceql.NewStaticFloat(m))
 		default:
-			// TODO - This exists for span-level dedicated columns like http.status_code
-			// Are nils possible here?
+			// span-level dedicated columns like http.status_code. A list with more than one element becomes an array.
+			if continuesList(res, i+1, DefinitionLevelResourceSpansILSSpanAttrs) {
+				v, n := dedicatedArray(res, i, DefinitionLevelResourceSpansILSSpanAttrs)
+				sp.addSpanAttr(newSpanAttr(kv.Key), v)
+				i += n - 1
+				continue
+			}
 			switch kv.Value.Kind() {
 			case parquet.Boolean:
 				sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticBool(kv.Value.Boolean()))
@@ -3721,7 +3755,14 @@ func (c *batchCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	}
 
 	// Gather Attributes from dedicated resource-level columns
-	for _, e := range res.Entries {
+	for i := 0; i < len(res.Entries); i++ {
+		e := res.Entries[i]
+		if continuesList(res, i+1, DefinitionLevelResourceAttrs) {
+			v, n := dedicatedArray(res, i, DefinitionLevelResourceAttrs)
+			c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: v})
+			i += n - 1
+			continue
+		}
 		switch e.Value.Kind() {
 		case parquet.Int64:
 			c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.NewStaticInt(int(e.Value.Int64()))})
@@ -4044,7 +4085,8 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 		}
 	}
 
-	for _, e := range res.Entries {
+	for i := 0; i < len(res.Entries); i++ {
+		e := res.Entries[i]
 		switch e.Key {
 		case ColumnPathEventName:
 			// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
@@ -4062,8 +4104,13 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 				})
 			}
 		default:
-			// TODO - This exists for span-level dedicated columns like http.status_code
-			// Are nils possible here?
+			// event-level dedicated columns. A list with more than one element becomes an array.
+			if continuesList(res, i+1, DefinitionLevelResourceSpansILSSpanEventAttrs) {
+				v, n := dedicatedArray(res, i, DefinitionLevelResourceSpansILSSpanEventAttrs)
+				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: v})
+				i += n - 1
+				continue
+			}
 			switch e.Value.Kind() {
 			case parquet.Boolean:
 				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: traceql.NewStaticBool(e.Value.Boolean())})
