@@ -53,7 +53,16 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 }
 
 // fetchSpans is the core logic for span-only fetch, like fetch is for Fetch. Callers open the parquet file and pass row groups.
-func fetchSpans(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spanOnlyIterator, error) {
+func fetchSpans(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (traceql.SpanIterator, error) {
+	if shouldPruneRowGroups(req) {
+		return fetchWithRowGroupPruning[traceql.Span](pf, rowGroups, req, dc, func(rgs []parquet.RowGroup) (*spanOnlyIterator, error) {
+			return fetchSpansRowGroups(ctx, req, pf, rgs, dc)
+		})
+	}
+	return fetchSpansRowGroups(ctx, req, pf, rowGroups, dc)
+}
+
+func fetchSpansRowGroups(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spanOnlyIterator, error) {
 	makeIter := makeIterFunc(ctx, rowGroups, pf)
 	makeNilIter := makeNilIterFunc(ctx, rowGroups, pf)
 	iter, span, err := create(makeIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllSpanRequired(), false, dc, req.SpanSampler)
