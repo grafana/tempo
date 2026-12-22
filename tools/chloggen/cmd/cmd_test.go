@@ -20,15 +20,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
 	"github.com/grafana/tempo/tools/chloggen/internal/chlog"
 	"github.com/grafana/tempo/tools/chloggen/internal/config"
 )
+
+// flagPadding matches runs of column padding, including a preceding pflag bool hint "[=true|false]".
+// Both the hint and the padding width differ between pflag versions.
+var flagPadding = regexp.MustCompile(`(\[=true\|false\])?  +`)
 
 func getSampleEntries() []*chlog.Entry {
 	return []*chlog.Entry{
@@ -161,6 +167,12 @@ func runCobra(t *testing.T, args ...string) (string, error) {
 	require.NoError(t, ioErr, "read stdout")
 
 	return string(out), err
+}
+
+// assertUsage asserts that got contains the usage text want, ignoring the formatting of flag hints and padding.
+func assertUsage(t *testing.T, want, got string) {
+	t.Helper()
+	assert.Contains(t, flagPadding.ReplaceAllString(got, "  "), flagPadding.ReplaceAllString(want, "  "))
 }
 
 func readBytes(path string) ([]byte, error) {

@@ -43,15 +43,15 @@ func TestRoot(t *testing.T) {
 	var err error
 
 	out, err = runCobra(t)
-	assert.Contains(t, out, rootUsage)
+	assertUsage(t, rootUsage, out)
 	assert.Empty(t, err)
 
 	out, err = runCobra(t, "--help")
-	assert.Contains(t, out, rootUsage)
+	assertUsage(t, rootUsage, out)
 	assert.Empty(t, err)
 
 	out, err = runCobra(t, "--config", "foo.yaml")
-	assert.Contains(t, out, rootUsage)
+	assertUsage(t, rootUsage, out)
 	assert.Empty(t, err)
 }
 

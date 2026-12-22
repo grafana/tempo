@@ -41,15 +41,15 @@ func TestNewErr(t *testing.T) {
 	var err error
 
 	out, err = runCobra(t, "new", "--help")
-	assert.Contains(t, out, newUsage)
+	assertUsage(t, newUsage, out)
 	assert.Empty(t, err)
 
 	out, err = runCobra(t, "new")
-	assert.Contains(t, out, newUsage)
+	assertUsage(t, newUsage, out)
 	assert.ErrorContains(t, err, `required flag(s) "filename" not set`)
 
 	out, err = runCobra(t, "new", "--filename", "my-change")
-	assert.Contains(t, out, newUsage)
+	assertUsage(t, newUsage, out)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
