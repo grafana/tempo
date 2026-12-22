@@ -150,6 +150,30 @@ This query finds spans where no element of the `Accept` header matches the patte
 { span.http.request.header.Accept !~ "application.*" }
 ```
 
+#### Fetch whole arrays
+
+{{< docs/experimental product="Whole array fetching" >}}
+
+By default, Tempo reads only the array elements that match a condition.
+Search results and `by()` groups can then contain only part of an array,
+and `!=` and `!~` can match arrays that contain the value.
+
+With `array_fetch`, Tempo reads the whole array of each attribute in a condition,
+so the rules above apply to the whole array.
+Enable it for a tenant with the `array_fetch` override,
+or for a single query with the `array_fetch` hint:
+
+```
+{ span.foo != "bar" } with(array_fetch=true)
+```
+
+The hint is an unsafe query hint and requires the `unsafe_query_hints` override.
+It takes precedence over the `array_fetch` override.
+
+Fetching whole arrays reads more data, which can make queries slower.
+It's supported for vParquet5 blocks.
+Exemplar labels of metrics queries can still contain only part of an array.
+
 ### Use structural operators
 
 Find traces that include the `frontend` service, where either that service or a downstream service includes a span where an error is set.

@@ -1122,6 +1122,8 @@ func (e *Engine) CompileMetricsQueryRange(req *tempopb.QueryRangeRequest, opts .
 		extrapolate = b
 	}
 
+	arrayFetch := cfg.resolveArrayFetch(expr.Hints)
+
 	bme := &batchMetricsEvaluator{
 		evals:    make(map[string]*metricsEvaluator, len(expr.Pipeline)),
 		watchers: watchers,
@@ -1133,6 +1135,7 @@ func (e *Engine) CompileMetricsQueryRange(req *tempopb.QueryRangeRequest, opts .
 		}
 
 		storageReq := storageReqs[key]
+		storageReq.ArrayFetch = arrayFetch
 
 		if extrapolate {
 			applyExtrapolation(sp, &storageReq)

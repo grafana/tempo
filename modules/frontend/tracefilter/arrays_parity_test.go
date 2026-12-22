@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -116,9 +117,16 @@ var arrayParityUnsupported = map[string]bool{
 	`{ .tags = nil }`:                               true,
 }
 
+// arrayParityArrayFetchDivergences lists the divergences that array_fetch doesn't remove, because they
+// aren't caused by partial arrays. vp5 doesn't match spans without events for event attribute nil checks.
+var arrayParityArrayFetchDivergences = map[string]bool{
+	`{ event.etags = nil }`: true,
+}
+
 // TestArrayAttributeParity runs queries on array attributes of every scope, generic and dedicated,
 // against a real vp5 search and the in-memory Filter. Both must agree, except for the pinned
-// divergences, and neither may fail, except for the unsupported queries.
+// divergences, and neither may fail, except for the unsupported queries. With array_fetch vp5 fetches
+// whole arrays, so only the divergences in arrayParityArrayFetchDivergences remain.
 func TestArrayAttributeParity(t *testing.T) {
 	trace, names := makeArrayParityTrace()
 	blocks := map[string]common.BackendBlock{
@@ -128,33 +136,92 @@ func TestArrayAttributeParity(t *testing.T) {
 
 	for _, query := range arrayParityQueries() {
 		for _, kind := range []string{"block", "wal"} {
-			t.Run(kind+"/"+query, func(t *testing.T) {
-				search := arrayParitySearch(t, blocks[kind], names, query)
-				filter := arrayParityFilter(t, trace, names, query)
+			for _, arrayFetch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/array_fetch=%t/%s", kind, arrayFetch, query), func(t *testing.T) {
+					search := arrayParitySearch(t, blocks[kind], names, query, arrayFetch)
+					filter := arrayParityFilter(t, trace, names, query)
 
-				if arrayParityUnsupported[query] {
-					require.Contains(t, search, "error", "vp5 search accepts unsupported query %q", query)
-					require.Contains(t, filter, "error", "filter accepts unsupported query %q", query)
-					return
-				}
+					if arrayParityUnsupported[query] {
+						require.Contains(t, search, "error", "vp5 search accepts unsupported query %q", query)
+						require.Contains(t, filter, "error", "filter accepts unsupported query %q", query)
+						return
+					}
 
-				if pin, ok := arrayParityDivergences[query]; ok {
-					require.Equal(t, pin.search, search, "vp5 search output changed for %q", query)
-					require.Equal(t, pin.filter, filter, "filter output changed for %q", query)
-					require.NotEqual(t, pin.search, pin.filter, "%q is pinned as divergent but both sides agree", query)
-					return
-				}
+					if pin, ok := arrayParityDivergences[query]; ok && (!arrayFetch || arrayParityArrayFetchDivergences[query]) {
+						require.Equal(t, pin.search, search, "vp5 search output changed for %q", query)
+						require.Equal(t, pin.filter, filter, "filter output changed for %q", query)
+						require.NotEqual(t, pin.search, pin.filter, "%q is pinned as divergent but both sides agree", query)
+						return
+					}
 
-				require.NotContains(t, search, "error", "vp5 search failed for %q", query)
-				require.NotContains(t, filter, "error", "filter failed for %q", query)
-				require.Equal(t, filter, search, "vp5 search and filter disagree for %q", query)
-			})
+					require.NotContains(t, search, "error", "vp5 search failed for %q", query)
+					require.NotContains(t, filter, "error", "filter failed for %q", query)
+					require.Equal(t, filter, search, "vp5 search and filter disagree for %q", query)
+				})
+			}
 		}
 	}
 }
 
+// TestArrayAttributeMetricsArrayFetch checks that metrics queries on array attributes return the same
+// results through FetchSpans as through Fetch with array_fetch. Some queries also check the expected
+// result: by() groups by the whole array, and numeric aggregates skip arrays.
+func TestArrayAttributeMetricsArrayFetch(t *testing.T) {
+	trace, _ := makeArrayParityTrace()
+	block := buildVp5Block(t, trace, arrayParityDedicatedColumns()...)
+	start := uint64(999 * time.Second)
+	end := uint64(1001 * time.Second)
+
+	for _, tc := range []struct {
+		query string
+		want  map[string]float64
+	}{
+		{query: `{ span.tags = "a" } | count_over_time() by (span.tags)`, want: map[string]float64{"{\"span.tags\"=\"[`a`, `b`, `c`]\"}": 1, `{"span.tags"="a"}`: 2}},
+		{query: `{ span.dtags = "a" } | count_over_time() by (span.dtags)`, want: map[string]float64{"{\"span.dtags\"=\"[`a`, `b`, `c`]\"}": 1, `{"span.dtags"="a"}`: 2}},
+		{query: `{ span.tags != "a" } | count_over_time()`, want: map[string]float64{`{__name__="count_over_time"}`: 1}},
+		{query: `{ span.dtags != "a" } | count_over_time()`, want: map[string]float64{`{__name__="count_over_time"}`: 1}},
+		{query: `{ span.ports > 100 } | sum_over_time(span.ports)`, want: map[string]float64{`{__name__="sum_over_time"}`: 0}},
+		{query: `{ span.dports > 100 } | sum_over_time(span.dports)`, want: map[string]float64{`{__name__="sum_over_time"}`: 0}},
+		{query: `{ .tags = "b" } | count_over_time() by (.tags)`},
+		{query: `{ resource.rtags = "b" } | count_over_time() by (resource.rtags)`},
+		{query: `{ resource.rdtags = "b" } | count_over_time() by (resource.rdtags)`},
+		{query: `{ event.etags = "b" } | count_over_time() by (event.etags)`},
+		{query: `{ span.ports > 100 } | avg_over_time(duration) by (span.ports)`},
+		{query: `{ span.dports > 100 } | quantile_over_time(duration, .5) by (span.dports)`},
+		{query: `{ span.tags = "b" || name = "D" } | count_over_time() by (span.tags)`},
+		{query: `{ span.tags !~ "a" && span.dtags != "c" } | count_over_time() by (resource.service.name)`},
+		{query: `{ span.tags = "a" } | compare({ span.dtags = "b" })`},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			results := map[bool]map[string]float64{}
+			for _, spanOnly := range []bool{true, false} {
+				req := &tempopb.QueryRangeRequest{Query: tc.query, Step: uint64(2 * time.Second), Start: start, End: end, MaxSeries: 100}
+				eval, err := traceql.NewEngine().CompileMetricsQueryRange(req, traceql.WithArrayFetch(true), traceql.WithSpanOnlyFetch(spanOnly))
+				require.NoError(t, err)
+				require.NoError(t, eval.Do(t.Context(), arrayParityFetcher(block), start, end, int(req.MaxSeries)))
+
+				got := map[string]float64{}
+				for _, s := range eval.Results() {
+					var total float64
+					for _, v := range s.Values {
+						if !math.IsNaN(v) {
+							total += v
+						}
+					}
+					got[s.Labels.String()] = total
+				}
+				results[spanOnly] = got
+			}
+			require.Equal(t, results[false], results[true], "FetchSpans and Fetch disagree")
+			if tc.want != nil {
+				require.Equal(t, tc.want, results[false])
+			}
+		})
+	}
+}
+
 // TestArrayAttributeParityPinsAreUsed fails if a pinned divergence or an unsupported query is no
-// longer part of the queries.
+// longer part of the queries, or if an array_fetch divergence isn't pinned.
 func TestArrayAttributeParityPinsAreUsed(t *testing.T) {
 	queries := map[string]bool{}
 	for _, q := range arrayParityQueries() {
@@ -165,6 +232,10 @@ func TestArrayAttributeParityPinsAreUsed(t *testing.T) {
 	}
 	for q := range arrayParityUnsupported {
 		require.True(t, queries[q], "unsupported query %q is not tested", q)
+	}
+	for q := range arrayParityArrayFetchDivergences {
+		_, ok := arrayParityDivergences[q]
+		require.True(t, ok, "array_fetch divergence %q is not pinned", q)
 	}
 }
 
@@ -192,37 +263,39 @@ func TestArrayAttributeParitySelect(t *testing.T) {
 		{query: `{ .tags != "a" } | select(.tags)`, want: "C{tags=[b,c]}", search: "A{tags=[a,b,c]} C{tags=[b,c]}"},
 	}
 	for _, tc := range cases {
-		t.Run(tc.query, func(t *testing.T) {
-			resp, err := traceql.NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{
-				Query:           tc.query,
-				Limit:           blockFilterMaxResults,
-				SpansPerSpanSet: blockFilterMaxResults,
-			}, arrayParityFetcher(block))
-			require.NoError(t, err)
+		for _, arrayFetch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/array_fetch=%t", tc.query, arrayFetch), func(t *testing.T) {
+				resp, err := traceql.NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{
+					Query:           tc.query,
+					Limit:           blockFilterMaxResults,
+					SpansPerSpanSet: blockFilterMaxResults,
+				}, arrayParityFetcher(block), traceql.WithArrayFetch(arrayFetch))
+				require.NoError(t, err)
 
-			var spans []string
-			for _, tr := range resp.Traces {
-				for _, ss := range tr.SpanSets {
-					for _, sp := range ss.Spans {
-						var attrs []string
-						for _, kv := range sp.Attributes {
-							attrs = append(attrs, kv.Key+"="+anyValueString(kv.Value))
+				var spans []string
+				for _, tr := range resp.Traces {
+					for _, ss := range tr.SpanSets {
+						for _, sp := range ss.Spans {
+							var attrs []string
+							for _, kv := range sp.Attributes {
+								attrs = append(attrs, kv.Key+"="+anyValueString(kv.Value))
+							}
+							sort.Strings(attrs)
+							spans = append(spans, names[sp.SpanID]+"{"+strings.Join(attrs, " ")+"}")
 						}
-						sort.Strings(attrs)
-						spans = append(spans, names[sp.SpanID]+"{"+strings.Join(attrs, " ")+"}")
 					}
 				}
-			}
-			sort.Strings(spans)
-			got := strings.Join(spans, " ")
+				sort.Strings(spans)
+				got := strings.Join(spans, " ")
 
-			if tc.search != "" {
-				require.Equal(t, tc.search, got, "vp5 search output changed for %q", tc.query)
-				require.NotEqual(t, tc.want, tc.search, "%q is pinned as divergent but matches the expected values", tc.query)
-				return
-			}
-			require.Equal(t, tc.want, got)
-		})
+				if tc.search != "" && !arrayFetch {
+					require.Equal(t, tc.search, got, "vp5 search output changed for %q", tc.query)
+					require.NotEqual(t, tc.want, tc.search, "%q is pinned as divergent but matches the expected values", tc.query)
+					return
+				}
+				require.Equal(t, tc.want, got)
+			})
+		}
 	}
 }
 
@@ -335,13 +408,13 @@ func arrayParityDedicatedColumns() []backend.DedicatedColumn {
 }
 
 // arrayParitySearch runs query as a vp5 search and returns the names of the matched spans.
-func arrayParitySearch(t *testing.T, block common.BackendBlock, names map[string]string, query string) string {
+func arrayParitySearch(t *testing.T, block common.BackendBlock, names map[string]string, query string, arrayFetch bool) string {
 	t.Helper()
 	resp, err := traceql.NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{
 		Query:           query,
 		Limit:           blockFilterMaxResults,
 		SpansPerSpanSet: blockFilterMaxResults,
-	}, arrayParityFetcher(block))
+	}, arrayParityFetcher(block), traceql.WithArrayFetch(arrayFetch))
 	if err != nil {
 		return "error: " + err.Error()
 	}

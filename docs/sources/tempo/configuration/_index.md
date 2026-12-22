@@ -2627,6 +2627,13 @@ overrides:
       [metrics_spanonly_fetch: <bool> | default = true]
 
       # EXPERIMENTAL
+      # Per-user toggle for fetching whole array attributes in TraceQL search and
+      # metrics queries, instead of only the elements that match a condition.
+      # Supported for vParquet5 blocks. May be overridden by the array_fetch
+      # query hint if unsafe_query_hints is enabled.
+      [array_fetch: <bool> | default = false]
+
+      # EXPERIMENTAL
       # Per-user toggle for extrapolating TraceQL metrics from the per-span
       # sampling probability by default. May be overridden by the
       # extrapolate query hint.

@@ -64,6 +64,7 @@ type asyncSearchSharder struct {
 	logger                 log.Logger
 	jobsPerQuery           *prometheus.HistogramVec
 	estimator              *jobcost.Estimator
+	overrides              overrides.Interface
 }
 
 // newAsyncSearchSharder creates a sharding middleware for search
@@ -80,6 +81,7 @@ func newAsyncSearchSharder(reader tempodb.Reader, o overrides.Interface, cfg Sea
 			logger:                 logger,
 			jobsPerQuery:           jobsPerQuery,
 			estimator:              estimator,
+			overrides:              o,
 		}
 	})
 }
@@ -224,7 +226,7 @@ func (s *asyncSearchSharder) backendRequests(ctx context.Context, tenantID strin
 	}, nil)
 
 	go func() {
-		buildBackendRequests(ctx, tenantID, parent, searchReq, firstShardIdx, blockIter, s.estimator, reqCh, errFn)
+		buildBackendRequests(ctx, tenantID, parent, searchReq, arrayFetchEnabled(s.overrides, tenantID), firstShardIdx, blockIter, s.estimator, reqCh, errFn)
 	}()
 }
 
@@ -372,10 +374,10 @@ func backendRange(start, end uint32, queryBackendAfter time.Duration) (uint32, u
 
 // buildBackendRequests returns a slice of requests that cover all blocks in the store
 // that are covered by start/end.
-func buildBackendRequests(ctx context.Context, tenantID string, parent pipeline.Request, searchReq *tempopb.SearchRequest, firstShardIdx int, blockIter func(shardIterFn, jobIterFn), estimator *jobcost.Estimator, reqCh chan<- pipeline.Request, errFn func(error)) {
+func buildBackendRequests(ctx context.Context, tenantID string, parent pipeline.Request, searchReq *tempopb.SearchRequest, arrayFetch bool, firstShardIdx int, blockIter func(shardIterFn, jobIterFn), estimator *jobcost.Estimator, reqCh chan<- pipeline.Request, errFn func(error)) {
 	defer close(reqCh)
 
-	queryHash := hashForSearchRequest(searchReq)
+	queryHash := withArrayFetchSalt(hashForSearchRequest(searchReq), arrayFetch)
 	colsToJSON := api.NewDedicatedColumnsToJSON()
 
 	blockIter(nil, func(m *backend.BlockMeta, shard, startPage, pages int) {

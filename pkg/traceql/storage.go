@@ -25,7 +25,8 @@ type Condition struct {
 	Precision time.Duration
 	// FetchAllElements requests whole array values instead of only the elements that match the
 	// condition. The engine sets it when it needs all elements after filtering, e.g. in by(), compare()
-	// or to evaluate negated operators. Storage that ignores it returns only the matching elements.
+	// or to evaluate negated operators. FetchSpans honors it only with FetchSpansRequest.ArrayFetch.
+	// Storage that ignores it returns only the matching elements.
 	FetchAllElements bool
 }
 
@@ -127,6 +128,11 @@ type FetchSpansRequest struct {
 	SecondPass           SecondPassFn
 	SecondPassConditions []Condition
 	SecondPassSelectAll  bool // Ignore second pass conditions and select all attributes
+
+	// ArrayFetch enables fetching whole array attributes. Fetch returns all elements of an array
+	// attribute if one element matches a condition, FetchSpans does so for conditions with the
+	// FetchAllElements hint. Storage that doesn't support it ignores it.
+	ArrayFetch bool
 }
 
 func (f *FetchSpansRequest) appendCondition(c ...Condition) {

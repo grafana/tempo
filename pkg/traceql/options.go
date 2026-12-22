@@ -13,6 +13,8 @@ type compileOptions struct {
 	timeOverlapCutoff float64
 	extrapolate       *bool
 
+	arrayFetch *bool
+
 	engineBytesTracking bool
 	watchers            []SpanWatcher
 }
@@ -85,4 +87,26 @@ func WithExtrapolation(v bool) CompileOption {
 	return func(o *compileOptions) {
 		o.extrapolate = &v
 	}
+}
+
+// WithArrayFetch sets whether storage fetches whole array attributes instead of only the elements that
+// match a condition. When not set the default (off) is used, and this may be overridden by the unsafe
+// query hint [HintArrayFetch] if [WithUnsafeHints] is set.
+func WithArrayFetch(v bool) CompileOption {
+	return func(o *compileOptions) {
+		o.arrayFetch = &v
+	}
+}
+
+// resolveArrayFetch returns whether storage fetches whole array attributes. The query hint takes
+// precedence over the option.
+func (o compileOptions) resolveArrayFetch(hints *Hints) bool {
+	arrayFetch := false
+	if o.arrayFetch != nil {
+		arrayFetch = *o.arrayFetch
+	}
+	if b, ok := hints.GetBool(HintArrayFetch, o.allowUnsafeHints); ok {
+		arrayFetch = b
+	}
+	return arrayFetch
 }
