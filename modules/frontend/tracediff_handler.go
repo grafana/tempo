@@ -174,7 +174,7 @@ func buildTraceDiffTraceByIDRequest(ctx context.Context, apiPrefix string, trace
 		URL:    u,
 		Header: reqHeaders,
 		Body:   http.NoBody,
-	}).WithContext(ctx)
+	}).WithContext(withFullTraceByIDSearch(ctx)) // a diff can't use a trace that is missing its oldest spans
 	req.Header.Set(api.HeaderAccept, api.HeaderAcceptProtobuf)
 
 	return mux.SetURLVars(req, map[string]string{"traceID": traceReq.TraceID})

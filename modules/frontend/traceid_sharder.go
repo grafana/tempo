@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/go-kit/log" //nolint:all //deprecated
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
@@ -36,9 +37,11 @@ type asyncTraceSharder struct {
 	jobsPerQuery          *prometheus.HistogramVec
 	maxDynamicBlockShards int // 0 means uncapped
 	estimator             *jobcost.Estimator
+	lazyMetrics           *lazyMetrics
+	now                   func() time.Time
 }
 
-func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, reader tempodb.Reader, jobsPerQuery *prometheus.HistogramVec, estimator *jobcost.Estimator, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
+func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, reader tempodb.Reader, jobsPerQuery *prometheus.HistogramVec, lazyMetrics *lazyMetrics, estimator *jobcost.Estimator, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
 	return pipeline.AsyncMiddlewareFunc[combiner.PipelineResponse](func(next pipeline.AsyncRoundTripper[combiner.PipelineResponse]) pipeline.AsyncRoundTripper[combiner.PipelineResponse] {
 		// Fixed jobs that are always emitted: 1 ingester (+ 1 external when enabled).
 		fixedJobs := 1
@@ -66,6 +69,8 @@ func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, r
 			jobsPerQuery:          jobsPerQuery,
 			maxDynamicBlockShards: maxDynamicBlockShards,
 			estimator:             estimator,
+			lazyMetrics:           lazyMetrics,
+			now:                   time.Now,
 		}
 	})
 }
@@ -79,6 +84,10 @@ func (s asyncTraceSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 	traceByIDReq, err := api.ParseTraceByIDRequest(pipelineRequest.HTTPRequest())
 	if err != nil {
 		return pipeline.NewBadRequest(err), nil
+	}
+
+	if s.lazySearch(pipelineRequest) {
+		return s.lazyRoundTrip(pipelineRequest, traceByIDReq)
 	}
 
 	reqs, err := s.buildShardedRequests(pipelineRequest, traceByIDReq)
@@ -106,6 +115,91 @@ func (s asyncTraceSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 		pipelineReq := reqs[i]
 		return pipelineReq
 	}, s.next), nil
+}
+
+// lazySearch reports whether the blocks of the request are searched lazily. A request with start or
+// end is always searched in full, even if its mode ignores the range, like mode=ingesters.
+func (s asyncTraceSharder) lazySearch(req pipeline.Request) bool {
+	if !s.cfg.LazySearch.Enabled || fullTraceByIDSearchRequested(req.Context()) {
+		return false
+	}
+
+	query := req.HTTPRequest().URL.Query()
+	return !query.Has("start") && !query.Has("end")
+}
+
+// lazyRoundTrip searches the blocks wave by wave, see lazyTraceIDPlanner.
+func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *tempopb.TraceByIDRequest) (pipeline.Responses[combiner.PipelineResponse], error) {
+	userID, err := validation.ExtractValidTenantID(parent.Context())
+	if err != nil {
+		return nil, err
+	}
+
+	// ends when the planner is done, the sharder returns long before
+	ctx, span := tracer.Start(parent.Context(), "frontend.LazyTraceByID")
+
+	now := s.now()
+	blocks := s.reader.TraceByIDBlockMetas(ctx, userID, time.Time{}, time.Time{})
+	if len(blocks) > 0 {
+		startJobCostQuery(parent.Context(), s.estimator, userID, jobcost.OpTraceByID)
+	}
+	planner := newLazyTraceIDPlanner(s.cfg.LazySearch, now, blocks)
+	planner.metrics = s.lazyMetrics
+	planner.jobsPerQuery = s.jobsPerQuery.WithLabelValues(traceByIDOp)
+	planner.span = span
+	planner.buildLive = func() ([]pipeline.Request, error) {
+		req, err := s.ingesterRequest(parent, userID)
+		if err != nil {
+			return nil, err
+		}
+		req.SetResponseData(lazyJob{oldestStart: now})
+		reqs := []pipeline.Request{req}
+
+		if s.cfg.ExternalEnabled {
+			req, err = s.externalRequest(parent, userID, traceByIDReq)
+			if err != nil {
+				return nil, err
+			}
+			req.SetResponseData(lazyJob{external: true})
+			reqs = append(reqs, req)
+		}
+		return reqs, nil
+	}
+	planner.buildBlocks = func(blocks []*backend.BlockMeta) (pipeline.Request, error) {
+		// The range is for queriers that poll the blocklist and ignore the blocks. They search all
+		// of their blocks within it, so it is as narrow as the blocks allow.
+		minID, maxID := blockIDRange(blocks)
+		req, err := s.blockRequest(parent, userID, traceByIDReq, minID, maxID, blocks)
+		if err != nil {
+			return nil, err
+		}
+		req.SetResponseData(lazyJobFromBlocks(blocks))
+		return req, nil
+	}
+	planner.blocksPerJob = func(n int) int {
+		perJob := int(s.cfg.BlocksPerShard)
+		// never exceed the max queue depth, a job with more blocks is better than a failed query
+		if s.maxDynamicBlockShards > 0 && (n+perJob-1)/perJob > s.maxDynamicBlockShards {
+			perJob = (n + s.maxDynamicBlockShards - 1) / s.maxDynamicBlockShards
+		}
+		return perJob
+	}
+
+	return pipeline.NewAsyncWaves(ctx, s.cfg.ConcurrentShards, planner, s.next), nil
+}
+
+// blockIDRange returns the smallest and the largest id of the blocks.
+func blockIDRange(blocks []*backend.BlockMeta) (minID, maxID []byte) {
+	for _, b := range blocks {
+		id := b.BlockID[:]
+		if minID == nil || bytes.Compare(id, minID) < 0 {
+			minID = id
+		}
+		if maxID == nil || bytes.Compare(id, maxID) > 0 {
+			maxID = id
+		}
+	}
+	return minID, maxID
 }
 
 // blockBoundariesForTenant returns the block boundaries to use when building sharded requests.

@@ -574,3 +574,17 @@ func TestBuildShardedRequestsCost(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockIDRange(t *testing.T) {
+	block := func(last byte) *backend.BlockMeta {
+		return &backend.BlockMeta{BlockID: backend.UUID{15: last}}
+	}
+
+	minID, maxID := blockIDRange(nil)
+	require.Nil(t, minID)
+	require.Nil(t, maxID)
+
+	minID, maxID = blockIDRange([]*backend.BlockMeta{block(5), block(2), block(9), block(4)})
+	require.Equal(t, block(2).BlockID[:], minID)
+	require.Equal(t, block(9).BlockID[:], maxID)
+}
