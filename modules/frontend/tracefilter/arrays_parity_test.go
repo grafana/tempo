@@ -24,6 +24,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet4"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
@@ -124,19 +125,26 @@ var arrayParityArrayFetchDivergences = map[string]bool{
 }
 
 // TestArrayAttributeParity runs queries on array attributes of every scope, generic and dedicated,
-// against a real vp5 search and the in-memory Filter. Both must agree, except for the pinned
-// divergences, and neither may fail, except for the unsupported queries. With array_fetch vp5 fetches
+// against a real search and the in-memory Filter. Both must agree, except for the pinned divergences of
+// vp5, and neither may fail, except for the unsupported queries. With array_fetch vp4 and vp5 fetch
 // whole arrays, so only the divergences in arrayParityArrayFetchDivergences remain.
 func TestArrayAttributeParity(t *testing.T) {
 	trace, names := makeArrayParityTrace()
 	blocks := map[string]common.BackendBlock{
 		"block": buildVp5Block(t, trace, arrayParityDedicatedColumns()...),
 		"wal":   buildVp5WALBlock(t, trace, arrayParityDedicatedColumns()...),
+		// vp4 dedicated columns are scalar, so its blocks store every array in generic columns.
+		"vp4-block": buildBlock(t, vparquet4.VersionString, trace),
+		"vp4-wal":   buildWALBlock(t, vparquet4.VersionString, trace),
 	}
 
 	for _, query := range arrayParityQueries() {
-		for _, kind := range []string{"block", "wal"} {
+		for _, kind := range []string{"block", "wal", "vp4-block", "vp4-wal"} {
 			for _, arrayFetch := range []bool{false, true} {
+				// vp4 is only checked with array_fetch, the pins describe vp5 without it.
+				if strings.HasPrefix(kind, "vp4") && !arrayFetch {
+					continue
+				}
 				t.Run(fmt.Sprintf("%s/array_fetch=%t/%s", kind, arrayFetch, query), func(t *testing.T) {
 					search := arrayParitySearch(t, blocks[kind], names, query, arrayFetch)
 					filter := arrayParityFilter(t, trace, names, query)
@@ -447,10 +455,16 @@ func arrayParityFilter(t *testing.T, trace *tempopb.Trace, names map[string]stri
 // buildVp5WALBlock writes trace to a vp5 WAL block, which is searched by its own code path.
 func buildVp5WALBlock(tb testing.TB, trace *tempopb.Trace, dedicatedColumns ...backend.DedicatedColumn) common.BackendBlock {
 	tb.Helper()
-	meta := backend.NewBlockMeta("single-tenant", uuid.New(), vparquet5.VersionString)
+	return buildWALBlock(tb, vparquet5.VersionString, trace, dedicatedColumns...)
+}
+
+// buildWALBlock writes trace to a WAL block of the given encoding version.
+func buildWALBlock(tb testing.TB, version string, trace *tempopb.Trace, dedicatedColumns ...backend.DedicatedColumn) common.BackendBlock {
+	tb.Helper()
+	meta := backend.NewBlockMeta("single-tenant", uuid.New(), version)
 	meta.DedicatedColumns = dedicatedColumns
 
-	enc, err := encoding.FromVersionForWrites(vparquet5.VersionString)
+	enc, err := encoding.FromVersionForWrites(version)
 	require.NoError(tb, err)
 	block, err := enc.CreateWALBlock(meta, tb.TempDir(), model.CurrentEncoding, 0)
 	require.NoError(tb, err)
