@@ -518,6 +518,16 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(span.foo = "x") } | count() = 2`},
 		{Query: `{ !(name = "MySpan") } | count() = 3`},
 		{Query: `{ !(span.http.status_code > 600) } | count() = 1`},
+		// complementary event/link intrinsic conditions must only match spans with events/links
+		{Query: `{ event:name > "a" || event:name <= "a" } | count() = 1`},
+		{Query: `{ event:name = "event name" || event:name != "event name" } | count() = 1`},
+		{Query: `{ event:name > "a" || event:name <= "a" || name = "RootSpan" } | count() = 2`},
+		{Query: `{ trace:duration > 0s && (event:name > "a" || event:name <= "a") } | count() = 1`},
+		{Query: `{ event:timeSinceStart > 1ms || event:timeSinceStart <= 1ms } | count() = 1`},
+		{Query: `{ event:timeSinceStart + 1ms > 0ms } | count() = 1`},
+		{Query: `{ link:spanID = "0000000000040506" || link:spanID != "0000000000040506" } | count() = 1`},
+		{Query: `{ link:spanID = "0000000000040506" || link:spanID != "0000000000040506" || name = "RootSpan" } | count() = 2`},
+		{Query: `{ link:traceID = "a" || link:traceID != "a" } | count() = 1`},
 		// MySpan has span.foo and is fetched for the duration, which doesn't match
 		{Query: `{ span.foo = nil || duration * 2 > 3s } | count() = 3`},
 		{Query: `{ !(span.foo != nil) || duration * 2 > 3s } | count() = 3`},
@@ -583,6 +593,11 @@ func traceQLNegationRunner(t *testing.T, _ *tempopb.Trace, wantMeta *tempopb.Tra
 		{Query: `{ !(span.foo = "x") } | count() = 3`},
 		{Query: `{ !(name = "MySpan") } | count() = 2`},
 		{Query: `{ !(span.http.status_code > 400) } | count() > 0`},
+		{Query: `{ event:name = "" }`},
+		{Query: `{ event:name > "a" || event:name <= "a" } | count() > 1`},
+		{Query: `{ event:timeSinceStart > 1ms || event:timeSinceStart <= 1ms } | count() > 1`},
+		{Query: `{ link:spanID = "0000000000040506" || link:spanID != "0000000000040506" } | count() > 1`},
+		{Query: `{ link:traceID = "a" || link:traceID != "a" } | count() > 1`},
 		// the attribute has a different type than the value it's compared to. The comparison is unknown,
 		// and so is its negation.
 		{Query: `{ !(span.foo = 5) }`},

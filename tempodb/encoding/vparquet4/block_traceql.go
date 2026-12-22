@@ -1823,12 +1823,20 @@ func createEventIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.
 			if err != nil {
 				return nil, err
 			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
+			}
 			eventIters = append(eventIters, makeIter(ColumnPathEventName, pred, ColumnPathEventName))
 			continue
 		case traceql.IntrinsicEventTimeSinceStart:
 			pred, err := createIntPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, err
+			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
 			}
 			eventIters = append(eventIters, makeIter(columnPathEventTimeSinceStart, pred, columnPathEventTimeSinceStart))
 			continue
@@ -1904,6 +1912,10 @@ func createLinkIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.C
 			if err != nil {
 				return nil, err
 			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
+			}
 			linkIters = append(linkIters, makeIter(columnPathLinkTraceID, pred, columnPathLinkTraceID))
 			continue
 
@@ -1911,6 +1923,10 @@ func createLinkIterator(makeIter, makeNilIter makeIterFn, conditions []traceql.C
 			pred, err := createBytesPredicate(cond.Op, cond.Operands, true)
 			if err != nil {
 				return nil, err
+			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
 			}
 			linkIters = append(linkIters, makeIter(columnPathLinkSpanID, pred, columnPathLinkSpanID))
 			continue
@@ -3927,15 +3943,20 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	for _, e := range res.Entries {
 		switch e.Key {
 		case ColumnPathEventName:
-			ev.attrs = append(ev.attrs, attrVal{
-				a: traceql.IntrinsicEventNameAttribute,
-				s: traceql.NewStaticString(unsafeToString(e.Value.Bytes())),
-			})
+			// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+			if !e.Value.IsNull() {
+				ev.attrs = append(ev.attrs, attrVal{
+					a: traceql.IntrinsicEventNameAttribute,
+					s: traceql.NewStaticString(unsafeToString(e.Value.Bytes())),
+				})
+			}
 		case columnPathEventTimeSinceStart:
-			ev.attrs = append(ev.attrs, attrVal{
-				a: traceql.IntrinsicEventTimeSinceStartAttribute,
-				s: traceql.NewStaticDuration(time.Duration(e.Value.Int64())),
-			})
+			if !e.Value.IsNull() {
+				ev.attrs = append(ev.attrs, attrVal{
+					a: traceql.IntrinsicEventTimeSinceStartAttribute,
+					s: traceql.NewStaticDuration(time.Duration(e.Value.Int64())),
+				})
+			}
 		default:
 			// This is a null value, indicating the attribute doesn't exist
 			if e.Value.IsNull() {
@@ -4018,15 +4039,20 @@ func (c *linkCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	for _, e := range res.Entries {
 		switch e.Key {
 		case columnPathLinkTraceID:
-			l.attrs = append(l.attrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicLinkTraceID),
-				s: traceql.NewStaticString(util.TraceIDToHexString(e.Value.Bytes())),
-			})
+			// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+			if !e.Value.IsNull() {
+				l.attrs = append(l.attrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicLinkTraceID),
+					s: traceql.NewStaticString(util.TraceIDToHexString(e.Value.Bytes())),
+				})
+			}
 		case columnPathLinkSpanID:
-			l.attrs = append(l.attrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicLinkSpanID),
-				s: traceql.NewStaticString(util.SpanIDToHexString(e.Value.Bytes())),
-			})
+			if !e.Value.IsNull() {
+				l.attrs = append(l.attrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicLinkSpanID),
+					s: traceql.NewStaticString(util.SpanIDToHexString(e.Value.Bytes())),
+				})
+			}
 		default:
 			// This is a null value, indicating the attribute doesn't exist
 			if e.Value.IsNull() {

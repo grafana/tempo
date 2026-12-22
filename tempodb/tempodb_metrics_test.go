@@ -42,6 +42,27 @@ func rateOverIntervals(mult float64, counts ...float64) []*tempopb.TimeSeries {
 	}}
 }
 
+// countOverFullRange returns the expected count_over_time() series for 50s intervals over 1..100s.
+func countOverFullRange(mult float64, counts ...float64) []*tempopb.TimeSeries {
+	samples := make([]tempopb.Sample, 0, len(counts))
+	for i, c := range counts {
+		samples = append(samples, tempopb.Sample{TimestampMs: int64(50_000 * (i + 1)), Value: mult * c})
+	}
+	return []*tempopb.TimeSeries{{
+		Labels:  []common_v1.KeyValue{tempopb.MakeKeyValueString("__name__", "count_over_time")},
+		Samples: samples,
+	}}
+}
+
+func requestWithFullRange(q string) *tempopb.QueryRangeRequest {
+	return &tempopb.QueryRangeRequest{
+		Start: 1,
+		End:   100 * uint64(time.Second),
+		Step:  50 * uint64(time.Second),
+		Query: q,
+	}
+}
+
 func requestWithDefaultRange(q string) *tempopb.QueryRangeRequest {
 	return &tempopb.QueryRangeRequest{
 		Start: 1,
@@ -282,6 +303,43 @@ var queryRangeTestCases = []struct {
 		req:        requestWithDefaultRange(`{ link.attr_a = "A" && (link.attr_a != "A" || link.attr_b = nil || link.attr_b = "other") } | rate()`),
 		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
 		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	// Spans 1..50 have a normal event/link, span 51 has an empty event/link, and spans 52..100 have none.
+	{
+		name:       "count_over_time_event_name_complementary",
+		req:        requestWithFullRange(`{ event:name > "a" || event:name <= "a" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_event_name_empty",
+		req:        requestWithFullRange(`{ event:name = "" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 0, 1),
+		expectedL2: countOverFullRange(2, 0, 1),
+	},
+	{
+		name:       "count_over_time_event_time_complementary",
+		req:        requestWithFullRange(`{ event:timeSinceStart > 1ms || event:timeSinceStart <= 1ms } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_event_time_arithmetic",
+		req:        requestWithFullRange(`{ event:timeSinceStart + 1ms > 0ms } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_link_span_id_complementary",
+		req:        requestWithFullRange(`{ link:spanID = "a" || link:spanID != "a" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_link_trace_id_complementary",
+		req:        requestWithFullRange(`{ link:traceID = "a" || link:traceID != "a" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
 	},
 	{
 		name: "rate_with_rootservice_filter",
@@ -2960,30 +3018,43 @@ func TestTempoDBQueryRange(t *testing.T) {
 		// Duration is i seconds
 		sp.EndTimeUnixNano = sp.StartTimeUnixNano + uint64(i*int(time.Second))
 
-		// Deterministic events and links, attributes set per even and odd.
-		sp.Events = []*v1.Span_Event{{
-			Name:         "event_a",
-			TimeUnixNano: sp.StartTimeUnixNano,
-			Attributes: []*common_v1.KeyValue{
-				tempopb.MakeKeyValueStringPtr("attr_a", "A"),
-			},
-		}}
-		sp.Links = []*v1.Span_Link{{
-			TraceId: tid,
-			SpanId:  sp.SpanId,
-			Attributes: []*common_v1.KeyValue{
-				tempopb.MakeKeyValueStringPtr("attr_a", "A"),
-			},
-		}}
-
-		// Service name, plus deterministic events and links (even spans set attr_b, odd spans omit it)
+		// Deterministic events and links: spans 1..50 have normal events/links (even spans set attr_b,
+		// odd spans omit it), span 51 has an empty event/link, and spans 52..100 have neither.
 		var svcName string
 		if i%2 == 0 {
 			svcName = "even"
-			sp.Events[0].Attributes = append(sp.Events[0].Attributes, boolKV("attr_b"))
-			sp.Links[0].Attributes = append(sp.Links[0].Attributes, tempopb.MakeKeyValueStringPtr("attr_b", "B"))
 		} else {
 			svcName = "odd"
+		}
+		switch {
+		case i <= 50:
+			sp.Events = []*v1.Span_Event{{
+				Name:         "event_a",
+				TimeUnixNano: sp.StartTimeUnixNano,
+				Attributes: []*common_v1.KeyValue{
+					tempopb.MakeKeyValueStringPtr("attr_a", "A"),
+				},
+			}}
+			sp.Links = []*v1.Span_Link{{
+				TraceId: tid,
+				SpanId:  sp.SpanId,
+				Attributes: []*common_v1.KeyValue{
+					tempopb.MakeKeyValueStringPtr("attr_a", "A"),
+				},
+			}}
+			if i%2 == 0 {
+				sp.Events[0].Attributes = append(sp.Events[0].Attributes, boolKV("attr_b"))
+				sp.Links[0].Attributes = append(sp.Links[0].Attributes, tempopb.MakeKeyValueStringPtr("attr_b", "B"))
+			}
+		case i == 51:
+			sp.Events = []*v1.Span_Event{{
+				Name:         "",
+				TimeUnixNano: sp.StartTimeUnixNano,
+			}}
+			sp.Links = []*v1.Span_Link{{}}
+		default:
+			sp.Events = nil
+			sp.Links = nil
 		}
 
 		tr := &tempopb.Trace{

@@ -894,12 +894,20 @@ func createEventIterators(
 			if err != nil {
 				return nil, nil, err
 			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
+			}
 			optional = append(optional, makeIter(ColumnPathEventName, pred, ColumnPathEventName))
 			continue
 		case traceql.IntrinsicEventTimeSinceStart:
 			pred, err := createIntPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, nil, err
+			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
 			}
 			optional = append(optional, makeIter(columnPathEventTimeSinceStart, pred, columnPathEventTimeSinceStart))
 			continue
@@ -995,6 +1003,10 @@ func createLinkIterators(makeIter, makeNilIter makeIterFn, conditions []traceql.
 			if err != nil {
 				return nil, nil, err
 			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
+			}
 			optional = append(optional, makeIter(columnPathLinkTraceID, pred, columnPathLinkTraceID))
 			continue
 
@@ -1002,6 +1014,10 @@ func createLinkIterators(makeIter, makeNilIter makeIterFn, conditions []traceql.
 			pred, err := createBytesPredicate(cond.Op, cond.Operands, true)
 			if err != nil {
 				return nil, nil, err
+			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
 			}
 			optional = append(optional, makeIter(columnPathLinkSpanID, pred, columnPathLinkSpanID))
 			continue
@@ -1625,29 +1641,39 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 		// --------------------
 		// Event-level columns:
 		// --------------------
+		// These columns aren't nullable, so a null here means the span didn't have any events at all, so skip them.
 		case ColumnPathEventName:
-			sp.eventAttrs = append(sp.eventAttrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicEventName),
-				s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes())),
-			})
+			if !kv.Value.IsNull() {
+				sp.eventAttrs = append(sp.eventAttrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicEventName),
+					s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes())),
+				})
+			}
 		case columnPathEventTimeSinceStart:
-			sp.eventAttrs = append(sp.eventAttrs, attrVal{
-				a: traceql.IntrinsicEventTimeSinceStartAttribute,
-				s: traceql.NewStaticDuration(time.Duration(kv.Value.Int64())),
-			})
+			if !kv.Value.IsNull() {
+				sp.eventAttrs = append(sp.eventAttrs, attrVal{
+					a: traceql.IntrinsicEventTimeSinceStartAttribute,
+					s: traceql.NewStaticDuration(time.Duration(kv.Value.Int64())),
+				})
+			}
 		// --------------------
 		// Link-level columns:
 		// --------------------
+		// These columns aren't nullable, so a null here means the span didn't have any links at all, so skip them.
 		case columnPathLinkTraceID:
-			sp.linkAttrs = append(sp.linkAttrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicLinkTraceID),
-				s: traceql.NewStaticString(util.TraceIDToHexString(kv.Value.Bytes())),
-			})
+			if !kv.Value.IsNull() {
+				sp.linkAttrs = append(sp.linkAttrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicLinkTraceID),
+					s: traceql.NewStaticString(util.TraceIDToHexString(kv.Value.Bytes())),
+				})
+			}
 		case columnPathLinkSpanID:
-			sp.linkAttrs = append(sp.linkAttrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicLinkSpanID),
-				s: traceql.NewStaticString(util.SpanIDToHexString(kv.Value.Bytes())),
-			})
+			if !kv.Value.IsNull() {
+				sp.linkAttrs = append(sp.linkAttrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicLinkSpanID),
+					s: traceql.NewStaticString(util.SpanIDToHexString(kv.Value.Bytes())),
+				})
+			}
 		// --------------------
 		// --------------------
 		default:
