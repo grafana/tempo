@@ -159,26 +159,15 @@ func (s *asyncTraceSharder) buildShardedRequests(parent pipeline.Request, traceB
 	reqs := make([]pipeline.Request, 0, len(blockBoundaries))
 
 	// Job 0: ingester job
-	req, err := cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
-		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
-			QueryMode: querier.QueryModeIngesters,
-		})
-	})
+	req, err := s.ingesterRequest(parent, userID)
 	if err != nil {
 		return nil, err
 	}
-	req.SetCost(s.estimator.LiveStore())
 	reqs = append(reqs, req)
 
 	// Job 1: external job (if enabled)
 	if s.cfg.ExternalEnabled {
-		req, err = cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
-			return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
-				QueryMode: querier.QueryModeExternal,
-				Start:     traceByIDReq.Start,
-				End:       traceByIDReq.End,
-			})
-		})
+		req, err = s.externalRequest(parent, userID, traceByIDReq)
 		if err != nil {
 			return nil, err
 		}
@@ -191,26 +180,61 @@ func (s *asyncTraceSharder) buildShardedRequests(parent pipeline.Request, traceB
 	// blockBoundaries has length equal to numBlockShards+1, and we create shards between adjacent boundaries
 	for i := 1; i < len(blockBoundaries); i++ {
 		// TODO: remove with querier blocklist polling, then skip shards with no blocks
-		shardBlocks := backend.TraceByIDBlocksFromMetas(blocksInRange(blocks, blockBoundaries[i-1], blockBoundaries[i]))
-
-		req, err = cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
-			return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
-				QueryMode:  querier.QueryModeBlocks,
-				BlockStart: hex.EncodeToString(blockBoundaries[i-1]),
-				BlockEnd:   hex.EncodeToString(blockBoundaries[i]),
-				Start:      traceByIDReq.Start,
-				End:        traceByIDReq.End,
-				Blocks:     shardBlocks,
-			})
-		})
+		req, err = s.blockRequest(parent, userID, traceByIDReq, blockBoundaries[i-1], blockBoundaries[i], blocksInRange(blocks, blockBoundaries[i-1], blockBoundaries[i]))
 		if err != nil {
 			return nil, err
 		}
-		req.SetCost(s.estimator.Block(userID, jobcost.OpTraceByID, uint64(len(shardBlocks.Blocks))))
 		reqs = append(reqs, req)
 	}
 
 	return reqs, nil
+}
+
+// ingesterRequest builds the job that searches the live-stores.
+func (s *asyncTraceSharder) ingesterRequest(parent pipeline.Request, userID string) (pipeline.Request, error) {
+	req, err := cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
+		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
+			QueryMode: querier.QueryModeIngesters,
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	req.SetCost(s.estimator.LiveStore())
+	return req, nil
+}
+
+// externalRequest builds the job that searches the external backend.
+func (s *asyncTraceSharder) externalRequest(parent pipeline.Request, userID string, traceByIDReq *tempopb.TraceByIDRequest) (pipeline.Request, error) {
+	return cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
+		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
+			QueryMode: querier.QueryModeExternal,
+			Start:     traceByIDReq.Start,
+			End:       traceByIDReq.End,
+		})
+	})
+}
+
+// blockRequest builds the job that searches the given blocks. Queriers that poll the blocklist
+// ignore the blocks and search their own blocks between blockStart and blockEnd instead.
+func (s *asyncTraceSharder) blockRequest(parent pipeline.Request, userID string, traceByIDReq *tempopb.TraceByIDRequest, blockStart, blockEnd []byte, blocks []*backend.BlockMeta) (pipeline.Request, error) {
+	shardBlocks := backend.TraceByIDBlocksFromMetas(blocks)
+
+	req, err := cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
+		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
+			QueryMode:  querier.QueryModeBlocks,
+			BlockStart: hex.EncodeToString(blockStart),
+			BlockEnd:   hex.EncodeToString(blockEnd),
+			Start:      traceByIDReq.Start,
+			End:        traceByIDReq.End,
+			Blocks:     shardBlocks,
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	req.SetCost(s.estimator.Block(userID, jobcost.OpTraceByID, uint64(len(shardBlocks.Blocks))))
+	return req, nil
 }
 
 // blocksInRange needs blocks sorted by id and matches includeBlock's inclusive bounds.
