@@ -285,6 +285,34 @@ func TestCoalesceConditions(t *testing.T) {
 				},
 			},
 		},
+		{
+			// the FetchAllElements hint survives when equal conditions are merged
+			f: &FetchSpansRequest{
+				Conditions: []Condition{
+					{Attribute: NewAttribute("foo"), Op: OpEqual, Operands: []Static{NewStaticString("a")}},
+					{Attribute: NewAttribute("foo"), Op: OpEqual, Operands: []Static{NewStaticString("a")}, FetchAllElements: true},
+				},
+			},
+			expected: &FetchSpansRequest{
+				Conditions: []Condition{
+					{Attribute: NewAttribute("foo"), Op: OpEqual, Operands: []Static{NewStaticString("a")}, FetchAllElements: true},
+				},
+			},
+		},
+		{
+			// and when conditions are merged into a new one
+			f: &FetchSpansRequest{
+				Conditions: []Condition{
+					{Attribute: NewAttribute("foo"), Op: OpEqual, Operands: []Static{NewStaticString("a")}, FetchAllElements: true},
+					{Attribute: NewAttribute("foo"), Op: OpNone},
+				},
+			},
+			expected: &FetchSpansRequest{
+				Conditions: []Condition{
+					{Attribute: NewAttribute("foo"), Op: OpNone, FetchAllElements: true},
+				},
+			},
+		},
 	}
 
 	for i, tc := range tcs {

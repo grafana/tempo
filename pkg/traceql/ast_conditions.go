@@ -95,11 +95,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 					Operands:  nil,
 				})
 			default:
-				request.appendCondition(Condition{
-					Attribute: l,
-					Op:        o.Op,
-					Operands:  []Static{r},
-				})
+				request.appendCondition(filterCondition(l, o.Op, r))
 			}
 		case Attribute:
 			// Both sides are attributes, just fetch both
@@ -141,11 +137,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 					Operands:  nil,
 				})
 			default:
-				request.appendCondition(Condition{
-					Attribute: r,
-					Op:        o.Op,
-					Operands:  []Static{l},
-				})
+				request.appendCondition(filterCondition(r, o.Op, l))
 			}
 		default:
 			o.RHS.extractConditions(request)
@@ -154,6 +146,18 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 		o.LHS.extractConditions(request)
 		o.RHS.extractConditions(request)
 		request.AllConditions = request.AllConditions && (o.Op != OpOr)
+	}
+}
+
+// filterCondition returns the condition that compares a with operand. A negated operator matches an
+// array only if no element matches, so the engine needs all elements to evaluate it.
+func filterCondition(a Attribute, op Operator, operand Static) Condition {
+	negated := op == OpNotEqual || op == OpNotRegex || op == OpNotIn || op == OpRegexMatchNone
+	return Condition{
+		Attribute:        a,
+		Op:               op,
+		Operands:         []Static{operand},
+		FetchAllElements: negated && a.Intrinsic == IntrinsicNone,
 	}
 }
 

@@ -23,6 +23,10 @@ type Condition struct {
 
 	// Hints
 	Precision time.Duration
+	// FetchAllElements requests whole array values instead of only the elements that match the
+	// condition. The engine sets it when it needs all elements after filtering, e.g. in by(), compare()
+	// or to evaluate negated operators. Storage that ignores it returns only the matching elements.
+	FetchAllElements bool
 }
 
 func SearchMetaConditions() []Condition {
@@ -127,6 +131,22 @@ type FetchSpansRequest struct {
 
 func (f *FetchSpansRequest) appendCondition(c ...Condition) {
 	f.Conditions = append(f.Conditions, c...)
+}
+
+// fetchAllElements sets the FetchAllElements hint on all conditions on an attribute with the name of a,
+// in any scope. Unscoped attributes can resolve to any scope, and a few extra hints only cost speed.
+// Intrinsics are never arrays and are skipped.
+func (f *FetchSpansRequest) fetchAllElements(a Attribute) {
+	if a.Intrinsic != IntrinsicNone {
+		return
+	}
+	for _, conditions := range [][]Condition{f.Conditions, f.SecondPassConditions} {
+		for i, c := range conditions {
+			if c.Attribute.Intrinsic == IntrinsicNone && c.Attribute.Name == a.Name {
+				conditions[i].FetchAllElements = true
+			}
+		}
+	}
 }
 
 func (FetchSpansRequest) match(cc, a Attribute) bool {
