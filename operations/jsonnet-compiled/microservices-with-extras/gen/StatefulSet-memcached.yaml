@@ -27,7 +27,7 @@ spec:
         - -I 5m
         - -c 4096
         - -v
-        image: memcached:1.6.45-alpine@sha256:bfc2ee42c4edb65f436dafc6a61cbc6938c30118e11ddea2f968e1a2c90bb12a
+        image: memcached:1.6.47-alpine@sha256:6cddaa7796e9322de7ca2778b48ed7878c51b6514acaa68773f3282a75c76f32
         imagePullPolicy: IfNotPresent
         name: memcached
         ports:
