@@ -760,6 +760,24 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 				},
 			},
 		},
+		"fetch_all_elements": {
+			q: "{span.foo = `a`} | rate() by (span.foo)",
+			expectedReq: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{
+						// by() reads the attribute after the filter
+						Attribute:        NewScopedAttribute(AttributeScopeSpan, false, "foo"),
+						Op:               OpEqual,
+						Operands:         Operands{NewStaticString("a")},
+						FetchAllElements: true,
+					},
+					{
+						Attribute: IntrinsicSpanStartTimeAttribute,
+					},
+				},
+			},
+		},
 		"structural_rate_by": {
 			q: "{name=`foo`} > {} | rate() by (name)",
 			expectedReq: FetchSpansRequest{

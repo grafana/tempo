@@ -1,12 +1,19 @@
 package traceql
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// fetchAll sets the FetchAllElements hint on c.
+func fetchAll(c Condition) Condition {
+	c.FetchAllElements = true
+	return c
+}
 
 func TestSpansetFilter_extractConditions(t *testing.T) {
 	tests := []struct {
@@ -77,7 +84,7 @@ func TestSpansetFilter_extractConditions(t *testing.T) {
 			query: `{ (.foo = "bar") = !(.fzz = "bzz") }`,
 			conditions: []Condition{
 				newCondition(NewAttribute("foo"), OpEqual, NewStaticString("bar")),
-				newCondition(NewAttribute("fzz"), OpNotEqual, NewStaticString("bzz")),
+				fetchAll(newCondition(NewAttribute("fzz"), OpNotEqual, NewStaticString("bzz"))),
 			},
 			allConditions: true,
 		},
@@ -359,6 +366,53 @@ func TestMetricsAggregate_extractConditions(t *testing.T) {
 	}
 }
 
+func TestRootExpr_extractConditionsFetchAllElements(t *testing.T) {
+	// The attributes of the conditions with the FetchAllElements hint, in both passes.
+	tests := map[string][]string{
+		`{ span.foo = "a" } | rate() by (span.foo)`:                          {"span.foo"},
+		`{ span.foo = "a" } | rate() by (span.bar)`:                          nil,
+		`{ .foo = "a" } | rate() by (span.foo)`:                              {".foo"},
+		`{ span.foo = "a" } | rate() by (.foo)`:                              {"span.foo"},
+		`{ span.foo = "a" } | rate() by (resource.foo)`:                      {"span.foo"},
+		`{ event.foo = "a" } | rate() by (event.foo)`:                        {"event.foo"},
+		`{ name = "a" } | rate() by (name)`:                                  nil,
+		`{ span.foo > 1 } | quantile_over_time(span.foo, .9)`:                {"span.foo"},
+		`{ event.foo > 1 } | sum_over_time(.foo)`:                            {"event.foo"},
+		`{ span.foo > 1 } | avg_over_time(span.foo) by (span.bar)`:           {"span.foo"},
+		`{ span.foo = "a" } | avg_over_time(duration) by (span.foo)`:         {"span.foo"},
+		`{ span.foo = "a" } | avg_over_time(duration) by (span.bar)`:         nil,
+		`{ span.foo = "a" && name = "b" } | compare({ span.bar = "c" })`:     {"span.foo"},
+		`{ span.foo = "a" || name = "b" } | rate() by (span.foo)`:            {"span.foo"},
+		`{ span.a = 1 } >> { span.foo = "a" } | rate() by (span.foo)`:        {"span.foo"},
+		`{ } | select(span.bar) | { span.foo = "a" } | rate() by (span.foo)`: {"span.foo"},
+		`{ span.foo = "a" || span.foo != "a" } | rate() by (span.foo)`:       {"span.foo"}, // coalesced
+		`{ span.foo != "a" } | rate()`:                                       {"span.foo"},
+		`{ span.foo !~ "a" } | rate()`:                                       {"span.foo"},
+		`{ !(span.foo = "a" || span.foo = "b") } | rate()`:                   {"span.foo"},
+		`{ !(span.foo =~ "a" || span.foo =~ "b") } | rate()`:                 {"span.foo"},
+		`{ name != "a" } | rate()`:                                           nil,
+	}
+	for q, want := range tests {
+		t.Run(q, func(t *testing.T) {
+			expr, err := Parse(q)
+			require.NoError(t, err)
+
+			subReq := expr.extractConditions(FetchSpansRequest{AllConditions: true})
+			require.Len(t, subReq, 1, "must have only one sub-query")
+
+			var got []string
+			for _, req := range subReq {
+				for _, c := range slices.Concat(req.Conditions, req.SecondPassConditions) {
+					if c.FetchAllElements {
+						got = append(got, c.Attribute.String())
+					}
+				}
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestBinaryOperation_extractConditions(t *testing.T) {
 	tests := []struct {
 		name string
@@ -397,7 +451,7 @@ func TestBinaryOperation_extractConditions(t *testing.T) {
 			name: "string array not regex",
 			op:   &BinaryOperation{Op: OpNotRegex, LHS: NewAttribute("attr"), RHS: NewStaticStringArray([]string{"a.*", "b.*"})},
 			want: []Condition{
-				newCondition(NewAttribute("attr"), OpNotRegex, NewStaticStringArray([]string{"a.*", "b.*"})),
+				fetchAll(newCondition(NewAttribute("attr"), OpNotRegex, NewStaticStringArray([]string{"a.*", "b.*"}))),
 			},
 		},
 		{
@@ -503,14 +557,14 @@ func TestUnaryOperation_extractConditions(t *testing.T) {
 			query: `{ !(name = "hello" || span.a = "a") }`,
 			conditions: []Condition{
 				newCondition(IntrinsicNameAttribute, OpNotEqual, NewStaticString("hello")),
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNotEqual, NewStaticString("a")),
+				fetchAll(newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNotEqual, NewStaticString("a"))),
 			},
 			allConditions: true,
 		},
 		{
 			query: `{ !(span.a = "a" || span.a = "c") }`,
 			conditions: []Condition{
-				newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNotIn, NewStaticStringArray([]string{"a", "c"})),
+				fetchAll(newCondition(NewScopedAttribute(AttributeScopeSpan, false, "a"), OpNotIn, NewStaticStringArray([]string{"a", "c"}))),
 			},
 			allConditions: true,
 		},

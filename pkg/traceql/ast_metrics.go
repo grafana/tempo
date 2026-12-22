@@ -149,15 +149,19 @@ func newMetricsAggregateQuantileOverTime(attr Attribute, qs []float64, by []Attr
 }
 
 func (a *MetricsAggregate) extractConditions(request *FetchSpansRequest) {
-	// For metrics aggregators based on a span attribute we have to include it
-	includeAttribute := a.attr != (Attribute{}) && !request.HasAttribute(a.attr)
-	if includeAttribute {
-		request.SecondPassConditions = append(request.SecondPassConditions, Condition{
-			Attribute: a.attr,
-		})
+	// For metrics aggregators based on a span attribute we have to include it. A filtered array with
+	// one element left would be read as a number, so it needs all elements.
+	if a.attr != (Attribute{}) {
+		request.fetchAllElements(a.attr)
+		if !request.HasAttribute(a.attr) {
+			request.SecondPassConditions = append(request.SecondPassConditions, Condition{
+				Attribute: a.attr,
+			})
+		}
 	}
 
 	for _, b := range a.by {
+		request.fetchAllElements(b)
 		// In the case of the AllConditions, it is enough to check that the
 		// attribute is present in any of the passes.
 		if request.AllConditions {
