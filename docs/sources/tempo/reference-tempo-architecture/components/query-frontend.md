@@ -123,6 +123,7 @@ The budget works like this:
 A rejected query gets an HTTP 429 response with a `Retry-After` header, between 1 second and 1 hour.
 gRPC clients get a `ResourceExhausted` status with a `RetryInfo` detail.
 A multi-tenant query is rejected if any of its tenants is in debt.
+A trace diff is admitted as one trace by ID query, and the jobs of both its traces are charged.
 
 Each query frontend has its own bucket, so the total budget of a tenant grows with the number of query frontends.
 
@@ -198,6 +199,7 @@ A shared factor per operation follows the last 1,000 or so queries of all tenant
 Each tenant also gets its own factor per operation once it ran 5 queries and 10 block jobs in total, or 100 block jobs.
 A tenant factor follows the last 20 or so queries of the tenant and replaces the shared factor for the jobs of the tenant.
 It is limited to between a tenth and 20 times the shared factor, and then to `min_factor` and `max_factor`, or for trace by ID to between a tenth and 10 times its initial 128 KiB per block.
+The jobs of a trace diff count as two trace by ID queries, one per trace.
 
 To compare the bytes the block jobs of each tenant read with their estimates, divide the two counters. A result above 1 means the jobs read more than estimated:
 

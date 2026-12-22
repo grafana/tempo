@@ -150,7 +150,7 @@ func (s *asyncTraceSharder) buildShardedRequests(parent pipeline.Request, traceB
 		return bytes.Compare(a.BlockID[:], b.BlockID[:])
 	})
 	if len(blocks) > 0 {
-		startJobCostQuery(parent.Context(), s.estimator, userID, jobcost.OpTraceByID)
+		s.estimator.StartQuery(userID, jobcost.OpTraceByID)
 	}
 
 	// shards are sized from the blocks the jobs carry, including recently compacted ones
