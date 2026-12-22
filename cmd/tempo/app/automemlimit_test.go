@@ -20,7 +20,7 @@ func TestInitAutoMemLimit(t *testing.T) {
 		{name: "disabled", enabled: false, ratio: 0.8},
 		{name: "enabled", enabled: true, ratio: 0.8, wantChanged: true},
 		{name: "enabled with invalid ratio", enabled: true, ratio: 0},
-		{name: "enabled with GOMEMLIMIT set", enabled: true, ratio: 0.8, gomemlimit: new("")},
+		{name: "enabled with GOMEMLIMIT set", enabled: true, ratio: 0.8, gomemlimit: new("1GiB")},
 	}
 
 	for _, tt := range tests {
