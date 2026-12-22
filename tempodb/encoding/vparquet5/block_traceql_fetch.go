@@ -28,6 +28,8 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 	))
 	defer span.End()
 
+	req.CoalesceConditions()
+
 	pf, rr, err := b.openForSearch(ctx, opts)
 	if err != nil {
 		return traceql.FetchSpansOnlyResponse{}, err
@@ -892,12 +894,20 @@ func createEventIterators(
 			if err != nil {
 				return nil, nil, err
 			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
+			}
 			optional = append(optional, makeIter(ColumnPathEventName, pred, ColumnPathEventName))
 			continue
 		case traceql.IntrinsicEventTimeSinceStart:
 			pred, err := createIntPredicate(cond.Op, cond.Operands)
 			if err != nil {
 				return nil, nil, err
+			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
 			}
 			optional = append(optional, makeIter(columnPathEventTimeSinceStart, pred, columnPathEventTimeSinceStart))
 			continue
@@ -993,6 +1003,10 @@ func createLinkIterators(makeIter, makeNilIter makeIterFn, conditions []traceql.
 			if err != nil {
 				return nil, nil, err
 			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
+			}
 			optional = append(optional, makeIter(columnPathLinkTraceID, pred, columnPathLinkTraceID))
 			continue
 
@@ -1000,6 +1014,10 @@ func createLinkIterators(makeIter, makeNilIter makeIterFn, conditions []traceql.
 			pred, err := createBytesPredicate(cond.Op, cond.Operands, true)
 			if err != nil {
 				return nil, nil, err
+			}
+			if pred == nil {
+				// This column isn't nullable, so a null here means the span didn't have any links at all, so skip them.
+				pred = parquetquery.NewSkipNilsPredicate()
 			}
 			optional = append(optional, makeIter(columnPathLinkSpanID, pred, columnPathLinkSpanID))
 			continue
@@ -1167,6 +1185,7 @@ func (c *scopedAttributeCollector) Collect(res *parquetquery.IteratorResult, _ a
 }
 
 func (c *scopedAttributeCollector) Result() *parquetquery.IteratorResult {
+	c.at.mismatch = false
 	// Assign value type based on length of the populated buffers.
 	switch {
 	// keep len == 1 cases first so we short-circuit early for non-array case
@@ -1187,8 +1206,9 @@ func (c *scopedAttributeCollector) Result() *parquetquery.IteratorResult {
 	case len(c.boolBuffer) > 1:
 		c.at.s = traceql.NewStaticBooleanArray(c.boolBuffer)
 	default:
-		// Nothing populated so it's nil.
+		// Key existed, but its value did not match the pushed-down predicate.
 		c.at.s = traceql.StaticNil
+		c.at.mismatch = true
 	}
 
 	return &c.atRes
@@ -1236,12 +1256,19 @@ func createScopedAttributeIterator(makeIter makeIterFn, conditions []traceql.Con
 
 		switch cond.Op {
 		case traceql.OpNone:
-			// This means we have to scan all values, we don't know what type
-			// to expect
-			attrStringPreds = append(attrStringPreds, nil)
-			attrIntPreds = append(attrIntPreds, nil)
-			attrFltPreds = append(attrFltPreds, nil)
-			boolPreds = append(boolPreds, nil)
+			// No filtering. Scan the value columns of the operand types if there are any, else
+			// all of them since we don't know what type to expect.
+			str, num, boolean := opNoneColumns(cond.Operands)
+			if str {
+				attrStringPreds = append(attrStringPreds, nil)
+			}
+			if num {
+				attrIntPreds = append(attrIntPreds, nil)
+				attrFltPreds = append(attrFltPreds, nil)
+			}
+			if boolean {
+				boolPreds = append(boolPreds, nil)
+			}
 			continue
 		case traceql.OpExists:
 			// Similarly scan all value types, but we can skip nils.
@@ -1352,7 +1379,7 @@ func detachScopedAttributeResult(res *parquetquery.IteratorResult, err error) (*
 	for _, e := range res.OtherEntries {
 		v := e.Value
 		if a, ok := v.(*attrVal); ok {
-			v = &attrVal{a: a.a, s: a.s.Clone()}
+			v = &attrVal{a: a.a, s: a.s.Clone(), mismatch: a.mismatch}
 		}
 		out.AppendOtherValue(e.Key, v)
 	}
@@ -1465,9 +1492,17 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 		case traceql.Static:
 			switch {
 			case res.RowNumber[DefinitionLevelResourceSpansILSSpanAttrs] >= 0:
-				sp.addSpanAttr(newSpanAttr(e.Key), v)
+				sp.spanAttrs = append(sp.spanAttrs, attrVal{
+					a:        newSpanAttr(e.Key),
+					s:        v,
+					mismatch: v.Type == traceql.TypeNil,
+				})
 			case res.RowNumber[DefinitionLevelResourceSpans] >= 0:
-				sp.resourceAttrs = append(sp.resourceAttrs, attrVal{traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, e.Key), v})
+				sp.resourceAttrs = append(sp.resourceAttrs, attrVal{
+					a:        traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, e.Key),
+					s:        v,
+					mismatch: v.Type == traceql.TypeNil,
+				})
 			default:
 				panic("unhandled static value: " + e.Key)
 			}
@@ -1515,13 +1550,13 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 		// Trace-level columns:
 		// --------------------
 		case columnPathRootSpanName:
-			sp.traceAttrs = append(sp.traceAttrs, attrVal{traceql.IntrinsicTraceRootSpanAttribute, traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
+			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceRootSpanAttribute, s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
 		case columnPathRootServiceName:
-			sp.traceAttrs = append(sp.traceAttrs, attrVal{traceql.IntrinsicTraceRootServiceAttribute, traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
+			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceRootServiceAttribute, s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
 		case columnPathTraceID:
-			sp.traceAttrs = append(sp.traceAttrs, attrVal{traceql.IntrinsicTraceIDAttribute, traceql.NewStaticString(util.TraceIDToHexString(kv.Value.ByteArray()))})
+			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceIDAttribute, s: traceql.NewStaticString(util.TraceIDToHexString(kv.Value.ByteArray()))})
 		case columnPathDurationNanos:
-			sp.traceAttrs = append(sp.traceAttrs, attrVal{traceql.IntrinsicTraceDurationAttribute, traceql.NewStaticDuration(time.Duration(kv.Value.Uint64()))})
+			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceDurationAttribute, s: traceql.NewStaticDuration(time.Duration(kv.Value.Uint64()))})
 		case columnPathStartTimeUnixNano:
 			c.spansetBuffer.StartTimeUnixNanos = kv.Value.Uint64()
 		case columnPathEndTimeUnixNano:
@@ -1592,43 +1627,53 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 		// Instrumentation-level columns:
 		// -------------------------
 		case columnPathInstrumentationName:
-			sp.instrumentationAttrs = append(sp.instrumentationAttrs, attrVal{traceql.IntrinsicInstrumentationNameAttribute, traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
+			sp.instrumentationAttrs = append(sp.instrumentationAttrs, attrVal{a: traceql.IntrinsicInstrumentationNameAttribute, s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
 		case columnPathInstrumentationVersion:
-			sp.instrumentationAttrs = append(sp.instrumentationAttrs, attrVal{traceql.IntrinsicInstrumentationVersionAttribute, traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
+			sp.instrumentationAttrs = append(sp.instrumentationAttrs, attrVal{a: traceql.IntrinsicInstrumentationVersionAttribute, s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
 		// -------------------------
 		// Resource-level columns:
 		// -------------------------
 		case ColumnPathResourceServiceName:
 			sp.resourceAttrs = append(sp.resourceAttrs, attrVal{
-				traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, "service.name"),
-				traceql.NewStaticString(unsafeToString(kv.Value.Bytes())),
+				a: traceql.NewScopedAttribute(traceql.AttributeScopeResource, false, "service.name"),
+				s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes())),
 			})
 		// --------------------
 		// Event-level columns:
 		// --------------------
+		// These columns aren't nullable, so a null here means the span didn't have any events at all, so skip them.
 		case ColumnPathEventName:
-			sp.eventAttrs = append(sp.eventAttrs, attrVal{
-				traceql.NewIntrinsic(traceql.IntrinsicEventName),
-				traceql.NewStaticString(unsafeToString(kv.Value.Bytes())),
-			})
+			if !kv.Value.IsNull() {
+				sp.eventAttrs = append(sp.eventAttrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicEventName),
+					s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes())),
+				})
+			}
 		case columnPathEventTimeSinceStart:
-			sp.eventAttrs = append(sp.eventAttrs, attrVal{
-				a: traceql.IntrinsicEventTimeSinceStartAttribute,
-				s: traceql.NewStaticDuration(time.Duration(kv.Value.Int64())),
-			})
+			if !kv.Value.IsNull() {
+				sp.eventAttrs = append(sp.eventAttrs, attrVal{
+					a: traceql.IntrinsicEventTimeSinceStartAttribute,
+					s: traceql.NewStaticDuration(time.Duration(kv.Value.Int64())),
+				})
+			}
 		// --------------------
 		// Link-level columns:
 		// --------------------
+		// These columns aren't nullable, so a null here means the span didn't have any links at all, so skip them.
 		case columnPathLinkTraceID:
-			sp.linkAttrs = append(sp.linkAttrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicLinkTraceID),
-				s: traceql.NewStaticString(util.TraceIDToHexString(kv.Value.Bytes())),
-			})
+			if !kv.Value.IsNull() {
+				sp.linkAttrs = append(sp.linkAttrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicLinkTraceID),
+					s: traceql.NewStaticString(util.TraceIDToHexString(kv.Value.Bytes())),
+				})
+			}
 		case columnPathLinkSpanID:
-			sp.linkAttrs = append(sp.linkAttrs, attrVal{
-				a: traceql.NewIntrinsic(traceql.IntrinsicLinkSpanID),
-				s: traceql.NewStaticString(util.SpanIDToHexString(kv.Value.Bytes())),
-			})
+			if !kv.Value.IsNull() {
+				sp.linkAttrs = append(sp.linkAttrs, attrVal{
+					a: traceql.NewIntrinsic(traceql.IntrinsicLinkSpanID),
+					s: traceql.NewStaticString(util.SpanIDToHexString(kv.Value.Bytes())),
+				})
+			}
 		// --------------------
 		// --------------------
 		default:
@@ -1649,9 +1694,9 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 				x.s = traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))
 			default:
 				if kv.Value.IsNull() {
-					// Enter placeholder string that indicates a nil check passed.
-					// This is used for queries with span.attr=nil and passes the min attributes check.
-					x.s = traceql.NewStaticString("nil")
+					// Record the null/missing-attribute match with StaticNil (mismatch: false)
+					// so minAttributes counts it while AttributeFor treats the attribute as absent.
+					x.s = traceql.StaticNil
 				} else {
 					panic("unhandled attribute value kind: " + kv.Value.Kind().String())
 				}

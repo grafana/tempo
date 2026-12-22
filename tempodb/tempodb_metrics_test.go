@@ -29,6 +29,40 @@ import (
 // queryRangeTestCasesTraceIDHex is the trace ID for span 30 in TestTempoDBQueryRange and the rate_with_traceid_filter case in queryRangeTestCases.
 const queryRangeTestCasesTraceIDHex = "0102030405060708090a0b0c0d0e0f10"
 
+// rateOverIntervals returns the expected rate() series for the default range, from the number of spans in each
+// interval. mult is the number of sources that were merged.
+func rateOverIntervals(mult float64, counts ...float64) []*tempopb.TimeSeries {
+	samples := make([]tempopb.Sample, 0, len(counts))
+	for i, c := range counts {
+		samples = append(samples, tempopb.Sample{TimestampMs: int64(15_000 * (i + 1)), Value: mult * c / 15.0})
+	}
+	return []*tempopb.TimeSeries{{
+		Labels:  []common_v1.KeyValue{tempopb.MakeKeyValueString("__name__", "rate")},
+		Samples: samples,
+	}}
+}
+
+// countOverFullRange returns the expected count_over_time() series for 50s intervals over 1..100s.
+func countOverFullRange(mult float64, counts ...float64) []*tempopb.TimeSeries {
+	samples := make([]tempopb.Sample, 0, len(counts))
+	for i, c := range counts {
+		samples = append(samples, tempopb.Sample{TimestampMs: int64(50_000 * (i + 1)), Value: mult * c})
+	}
+	return []*tempopb.TimeSeries{{
+		Labels:  []common_v1.KeyValue{tempopb.MakeKeyValueString("__name__", "count_over_time")},
+		Samples: samples,
+	}}
+}
+
+func requestWithFullRange(q string) *tempopb.QueryRangeRequest {
+	return &tempopb.QueryRangeRequest{
+		Start: 1,
+		End:   100 * uint64(time.Second),
+		Step:  50 * uint64(time.Second),
+		Query: q,
+	}
+}
+
 func requestWithDefaultRange(q string) *tempopb.QueryRangeRequest {
 	return &tempopb.QueryRangeRequest{
 		Start: 1,
@@ -111,6 +145,201 @@ var queryRangeTestCases = []struct {
 				},
 			},
 		},
+	},
+	// Negations return the complement of the comparison, and never the spans without the attribute.
+	// The odd spans are at 1-49 in the intervals: 8 in (0, 15], 7 in (15, 30], 8 in (30, 45], 2 in (45, 50].
+	{
+		name:       "rate_with_negation",
+		req:        requestWithDefaultRange(`{ !(.service.name="even") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_scoped_negation",
+		req:        requestWithDefaultRange(`{ !(resource.service.name="even") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_negated_duration",
+		req:        requestWithDefaultRange(`{ !(duration > 25s) } | rate()`), // spans of at most 25s: 15 in (0, 15], 10 in (15, 30]
+		expectedL1: rateOverIntervals(1, 15, 10, 0, 0),
+		expectedL2: rateOverIntervals(2, 15, 10, 0, 0),
+	},
+	{
+		name: "count_over_time_with_negated_duration",
+		req:  requestWithDefaultRange(`{ !(duration > 25s) } | count_over_time()`),
+		expectedL1: []*tempopb.TimeSeries{
+			{
+				Labels: []common_v1.KeyValue{
+					tempopb.MakeKeyValueString("__name__", "count_over_time"),
+				},
+				Samples: []tempopb.Sample{
+					{TimestampMs: 15_000, Value: 15},
+					{TimestampMs: 30_000, Value: 10},
+					{TimestampMs: 45_000, Value: 0},
+					{TimestampMs: 60_000, Value: 0},
+				},
+			},
+		},
+		expectedL2: []*tempopb.TimeSeries{
+			{
+				Labels: []common_v1.KeyValue{
+					tempopb.MakeKeyValueString("__name__", "count_over_time"),
+				},
+				Samples: []tempopb.Sample{
+					{TimestampMs: 15_000, Value: 2 * 15},
+					{TimestampMs: 30_000, Value: 2 * 10},
+					{TimestampMs: 45_000, Value: 0},
+					{TimestampMs: 60_000, Value: 0},
+				},
+			},
+		},
+	},
+	{
+		name:       "rate_with_flipped_negation",
+		req:        requestWithDefaultRange(`{ .service.name!="even" } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_negated_regex",
+		req:        requestWithDefaultRange(`{ !(.service.name=~"ev.*") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_negated_regexes",
+		req:        requestWithDefaultRange(`{ !(.service.name=~"ev.*" || .service.name=~"nomatch.*") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_negated_and_duration",
+		req:        requestWithDefaultRange(`{ .service.name="odd" && !(duration > 25s) } | rate()`), // odd spans of at most 25s: 8 in (0, 15], 5 in (15, 30]
+		expectedL1: rateOverIntervals(1, 8, 5, 0, 0),
+		expectedL2: rateOverIntervals(2, 8, 5, 0, 0),
+	},
+	{
+		name:       "rate_with_negated_nil_check", // every span has a service name
+		req:        requestWithDefaultRange(`{ !(.service.name = nil) } | rate()`),
+		expectedL1: rateOverIntervals(1, 15, 15, 15, 5),
+		expectedL2: rateOverIntervals(2, 15, 15, 15, 5),
+	},
+	{
+		name:       "rate_with_negated_missing_nil_check", // no span has the attribute
+		req:        requestWithDefaultRange(`{ !(span.missing != nil) } | rate()`),
+		expectedL1: rateOverIntervals(1, 15, 15, 15, 5),
+		expectedL2: rateOverIntervals(2, 15, 15, 15, 5),
+	},
+	{
+		name:       "rate_with_negated_all_values", // no span matches the comparison or its negation
+		req:        requestWithDefaultRange(`{ !(.service.name="even" || .service.name="odd") } | rate()`),
+		expectedL1: rateOverIntervals(1, 0, 0, 0, 0),
+		expectedL2: rateOverIntervals(2, 0, 0, 0, 0),
+	},
+	{
+		name:       "rate_with_negated_missing_dedicated_attribute", // no span has the attribute
+		req:        requestWithDefaultRange(`{ !(span.span-dedicated.01="x") } | rate()`),
+		expectedL1: rateOverIntervals(1, 0, 0, 0, 0),
+		expectedL2: rateOverIntervals(2, 0, 0, 0, 0),
+	},
+	{
+		name:       "rate_with_negation_or_nil_check", // unknown || true is true
+		req:        requestWithDefaultRange(`{ !(span.span-dedicated.01="x") || span.span-dedicated.01 = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 15, 15, 15, 5),
+		expectedL2: rateOverIntervals(2, 15, 15, 15, 5),
+	},
+	{
+		name:       "rate_with_negation_or_filter", // odd spans: true || false, even spans: false || true
+		req:        requestWithDefaultRange(`{ !(.service.name="even") || .service.name="even" } | rate()`),
+		expectedL1: rateOverIntervals(1, 15, 15, 15, 5),
+		expectedL2: rateOverIntervals(2, 15, 15, 15, 5),
+	},
+	{
+		name:       "rate_with_negated_or_filter", // not (true || unknown) is false for even spans, not (false || unknown) is unknown for odd spans
+		req:        requestWithDefaultRange(`{ !(.service.name="even" || .missing="x") } | rate()`),
+		expectedL1: rateOverIntervals(1, 0, 0, 0, 0),
+		expectedL2: rateOverIntervals(2, 0, 0, 0, 0),
+	},
+	{
+		name:       "rate_with_negated_missing_attribute", // the attribute is unknown
+		req:        requestWithDefaultRange(`{ !(.missing="x") } | rate()`),
+		expectedL1: rateOverIntervals(1, 0, 0, 0, 0),
+		expectedL2: rateOverIntervals(2, 0, 0, 0, 0),
+	},
+	{
+		name:       "rate_with_event_nil_check", // only odd spans omit event.attr_b
+		req:        requestWithDefaultRange(`{ event.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_event_and_nil_check",
+		req:        requestWithDefaultRange(`{ event:name = "event_a" && event.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_event_or_nil_check",
+		req:        requestWithDefaultRange(`{ event:name = "event_a" && (event.attr_a != "A" || event.attr_b = nil || event.attr_b = false) } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_link_nil_check", // only odd spans omit link.attr_b
+		req:        requestWithDefaultRange(`{ link.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_link_and_nil_check",
+		req:        requestWithDefaultRange(`{ link.attr_a = "A" && link.attr_b = nil } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	{
+		name:       "rate_with_link_or_nil_check",
+		req:        requestWithDefaultRange(`{ link.attr_a = "A" && (link.attr_a != "A" || link.attr_b = nil || link.attr_b = "other") } | rate()`),
+		expectedL1: rateOverIntervals(1, 8, 7, 8, 2),
+		expectedL2: rateOverIntervals(2, 8, 7, 8, 2),
+	},
+	// Spans 1..50 have a normal event/link, span 51 has an empty event/link, and spans 52..100 have none.
+	{
+		name:       "count_over_time_event_name_complementary",
+		req:        requestWithFullRange(`{ event:name > "a" || event:name <= "a" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_event_name_empty",
+		req:        requestWithFullRange(`{ event:name = "" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 0, 1),
+		expectedL2: countOverFullRange(2, 0, 1),
+	},
+	{
+		name:       "count_over_time_event_time_complementary",
+		req:        requestWithFullRange(`{ event:timeSinceStart > 1ms || event:timeSinceStart <= 1ms } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_event_time_arithmetic",
+		req:        requestWithFullRange(`{ event:timeSinceStart + 1ms > 0ms } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_link_span_id_complementary",
+		req:        requestWithFullRange(`{ link:spanID = "a" || link:spanID != "a" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
+	},
+	{
+		name:       "count_over_time_link_trace_id_complementary",
+		req:        requestWithFullRange(`{ link:traceID = "a" || link:traceID != "a" } | count_over_time()`),
+		expectedL1: countOverFullRange(1, 50, 1),
+		expectedL2: countOverFullRange(2, 50, 1),
 	},
 	{
 		name: "rate_with_rootservice_filter",
@@ -2789,12 +3018,43 @@ func TestTempoDBQueryRange(t *testing.T) {
 		// Duration is i seconds
 		sp.EndTimeUnixNano = sp.StartTimeUnixNano + uint64(i*int(time.Second))
 
-		// Service name
+		// Deterministic events and links: spans 1..50 have normal events/links (even spans set attr_b,
+		// odd spans omit it), span 51 has an empty event/link, and spans 52..100 have neither.
 		var svcName string
 		if i%2 == 0 {
 			svcName = "even"
 		} else {
 			svcName = "odd"
+		}
+		switch {
+		case i <= 50:
+			sp.Events = []*v1.Span_Event{{
+				Name:         "event_a",
+				TimeUnixNano: sp.StartTimeUnixNano,
+				Attributes: []*common_v1.KeyValue{
+					tempopb.MakeKeyValueStringPtr("attr_a", "A"),
+				},
+			}}
+			sp.Links = []*v1.Span_Link{{
+				TraceId: tid,
+				SpanId:  sp.SpanId,
+				Attributes: []*common_v1.KeyValue{
+					tempopb.MakeKeyValueStringPtr("attr_a", "A"),
+				},
+			}}
+			if i%2 == 0 {
+				sp.Events[0].Attributes = append(sp.Events[0].Attributes, boolKV("attr_b"))
+				sp.Links[0].Attributes = append(sp.Links[0].Attributes, tempopb.MakeKeyValueStringPtr("attr_b", "B"))
+			}
+		case i == 51:
+			sp.Events = []*v1.Span_Event{{
+				Name:         "",
+				TimeUnixNano: sp.StartTimeUnixNano,
+			}}
+			sp.Links = []*v1.Span_Link{{}}
+		default:
+			sp.Events = nil
+			sp.Links = nil
 		}
 
 		tr := &tempopb.Trace{
@@ -2893,6 +3153,15 @@ func TestTempoDBQueryRange(t *testing.T) {
 
 		t.Run(tc.name+"/new", func(t *testing.T) {
 			runTestWithHint(t, traceql.WithSpanOnlyFetch(true))
+		})
+
+		// The demorgan rewrite is an optimization, so the results are the same without it.
+		t.Run(tc.name+"/no demorgan", func(t *testing.T) {
+			runTestWithHint(t, traceql.WithSpanOnlyFetch(false), traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
+		})
+
+		t.Run(tc.name+"/new/no demorgan", func(t *testing.T) {
+			runTestWithHint(t, traceql.WithSpanOnlyFetch(true), traceql.WithSkipOptimization(traceql.TransformationDeMorgan))
 		})
 	}
 

@@ -410,12 +410,19 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	lhsT := lhs.Type
 	rhsT := rhs.Type
 
-	// ensure the resolved types are still valid
-	if !lhsT.isMatchingOperand(rhsT) {
-		return StaticFalse, nil
+	// Like NULL in SQL, an operation with a missing attribute or mismatched types evaluates to nil
+	// (unknown). Only true matches a span, so "attr = x" and "!(attr = x)" both exclude spans
+	// without the attribute, and "!(attr = x)" is equal to "attr != x".
+	if lhsT == TypeNil || rhsT == TypeNil {
+		if o.Op == OpAnd || o.Op == OpOr {
+			return executeTriStateLogic(o.Op, lhs, rhs), nil
+		}
+		return StaticNil, nil
 	}
-	if !o.Op.binaryTypesValid(lhsT, rhsT) {
-		return StaticFalse, nil
+
+	// ensure the resolved types are still valid
+	if !lhsT.isMatchingOperand(rhsT) || !o.Op.binaryTypesValid(lhsT, rhsT) {
+		return StaticNil, nil
 	}
 
 	switch {
@@ -843,6 +850,28 @@ func binOp(op Operator, lhs, rhs Static) (bool, error) {
 	return false, errors.New("unexpected operator " + op.String())
 }
 
+// executeTriStateLogic applies SQL three-valued logic to && and || when an operand is nil (unknown).
+//
+//	AND  | true  false  nil        OR   | true  false  nil
+//	true | true  false  nil        true | true  true   true
+//	false| false false  false      false| true  false  nil
+//	nil  | nil   false  nil        nil  | true  nil    nil
+func executeTriStateLogic(op Operator, lhs, rhs Static) Static {
+	lhsB, lhsOK := lhs.Bool()
+	rhsB, rhsOK := rhs.Bool()
+	if (!lhsOK && lhs.Type != TypeNil) || (!rhsOK && rhs.Type != TypeNil) {
+		return StaticNil
+	}
+
+	if op == OpAnd && ((lhsOK && !lhsB) || (rhsOK && !rhsB)) {
+		return StaticFalse
+	}
+	if op == OpOr && ((lhsOK && lhsB) || (rhsOK && rhsB)) {
+		return StaticTrue
+	}
+	return StaticNil
+}
+
 func (o UnaryOperation) execute(span Span) (Static, error) {
 	static, err := o.Expression.execute(span)
 	if err != nil {
@@ -850,6 +879,10 @@ func (o UnaryOperation) execute(span Span) (Static, error) {
 	}
 
 	if o.Op == OpNot {
+		if static.Type == TypeNil {
+			// not nil (unknown) is nil (unknown)
+			return StaticNil, nil
+		}
 		if static.Type != TypeBoolean {
 			return NewStaticNil(), fmt.Errorf("expression (%v) expected a boolean, but got %v", o, static.Type)
 		}
@@ -857,6 +890,9 @@ func (o UnaryOperation) execute(span Span) (Static, error) {
 		return NewStaticBool(!b), nil
 	}
 	if o.Op == OpSub {
+		if static.Type == TypeNil {
+			return StaticNil, nil
+		}
 		if !static.Type.isNumeric() {
 			return NewStaticNil(), fmt.Errorf("expression (%v) expected a numeric, but got %v", o, static.Type)
 		}
@@ -875,8 +911,7 @@ func (o UnaryOperation) execute(span Span) (Static, error) {
 		return NewStaticBool(static.Type != TypeNil), nil
 	}
 	if o.Op == OpNotExists {
-		staticNilString := NewStaticString("nil")
-		return NewStaticBool(static.Equals(&staticNilString)), nil
+		return NewStaticBool(static.Type == TypeNil), nil
 	}
 
 	return NewStaticNil(), fmt.Errorf("UnaryOperation has invalid operator %v", o.Op)
