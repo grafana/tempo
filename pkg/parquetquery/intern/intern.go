@@ -27,10 +27,12 @@ func NewWithSize(size int) *Interner {
 func (i *Interner) UnsafeClone(v *pq.Value) pq.Value {
 	switch v.Kind() {
 	case pq.ByteArray, pq.FixedLenByteArray:
-		// This is unsafe but validated by tests.
-		a := *(*pqValue)(unsafe.Pointer(v))
+		// This is unsafe but validated by tests. Copy the whole value, so it keeps its levels and
+		// column index, and replace only the data pointer.
+		out := *v
+		a := (*pqValue)(unsafe.Pointer(&out))
 		a.ptr = addressOfBytes(i.internBytes(a.byteArray()))
-		return *(*pq.Value)(unsafe.Pointer(&a))
+		return out
 	default:
 		return *v
 	}
