@@ -265,7 +265,7 @@ func TestBuildBackendRequests(t *testing.T) {
 		iterFn := backendJobsFunc(tc.metas, tc.targetBytesPerRequest, defaultMostRecentShards, math.MaxUint32)
 
 		go func() {
-			buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, 0, iterFn, nil, reqCh, cancelCause)
+			buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, false, 0, iterFn, nil, reqCh, cancelCause)
 		}()
 
 		actualURIs := []string{}
@@ -387,7 +387,7 @@ func TestBuildBackendRequestsShardNumbers(t *testing.T) {
 			iterFn := backendJobsFunc(tc.metas, tc.targetBytesPerRequest, defaultMostRecentShards, math.MaxUint32)
 
 			go func() {
-				buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, tc.firstShard, iterFn, nil, reqCh, cancelCause)
+				buildBackendRequests(ctx, "test", pipeline.NewHTTPRequest(req), searchReq, false, tc.firstShard, iterFn, nil, reqCh, cancelCause)
 			}()
 
 			actualShardNumbers := []int{}
@@ -1740,7 +1740,7 @@ func TestBuildBackendRequestsCost(t *testing.T) {
 	iterFn := backendJobsFunc(metas, 900, defaultMostRecentShards, math.MaxUint32)
 
 	go func() {
-		buildBackendRequests(t.Context(), "test", pipeline.NewHTTPRequest(req), searchReq, 0, iterFn, newTestEstimator(), reqCh, func(error) {})
+		buildBackendRequests(t.Context(), "test", pipeline.NewHTTPRequest(req), searchReq, false, 0, iterFn, newTestEstimator(), reqCh, func(error) {})
 	}()
 
 	var actual []jobcost.Cost
@@ -1755,6 +1755,35 @@ func TestBuildBackendRequestsCost(t *testing.T) {
 		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 900, Estimate: 90},
 		{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 20},
 	}, actual)
+}
+
+func TestBuildBackendRequestsArrayFetchCacheKey(t *testing.T) {
+	metas := []*backend.BlockMeta{
+		{Size_: 1000, TotalRecords: 100, StartTime: time.Unix(15, 0), EndTime: time.Unix(16, 0), BlockID: backend.MustParse("00000000-0000-0000-0000-000000000000")},
+	}
+
+	req := httptest.NewRequest("GET", "/?q={}&start=10&end=20", nil)
+	searchReq, err := api.ParseSearchRequest(req)
+	require.NoError(t, err)
+
+	cacheKeys := func(arrayFetch bool) []string {
+		reqCh := make(chan pipeline.Request)
+		iterFn := backendJobsFunc(metas, defaultTargetBytesPerRequest, defaultMostRecentShards, math.MaxUint32)
+		go buildBackendRequests(t.Context(), "test", pipeline.NewHTTPRequest(req), searchReq, arrayFetch, 0, iterFn, nil, reqCh, func(error) {})
+
+		var keys []string
+		for r := range reqCh {
+			require.NotEmpty(t, r.CacheKey())
+			keys = append(keys, r.CacheKey())
+		}
+		return keys
+	}
+
+	off, on := cacheKeys(false), cacheKeys(true)
+	require.Len(t, on, len(off))
+	for i := range off {
+		require.NotEqual(t, off[i], on[i])
+	}
 }
 
 func TestBuildIngesterRequestCost(t *testing.T) {

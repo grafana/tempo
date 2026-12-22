@@ -5206,3 +5206,40 @@ func TestMergeExemplars(t *testing.T) {
 		})
 	}
 }
+
+func TestArrayFetchResolution(t *testing.T) {
+	tests := []struct {
+		name string
+		hint string
+		opts []CompileOption
+		want bool
+	}{
+		{name: "default"},
+		{name: "option", opts: []CompileOption{WithArrayFetch(true)}, want: true},
+		{name: "hint", hint: "with(array_fetch=true)", opts: []CompileOption{WithUnsafeHints(true)}, want: true},
+		{name: "unsafe hint not allowed", hint: "with(array_fetch=true)"},
+		{name: "hint disables option", hint: "with(array_fetch=false)", opts: []CompileOption{WithArrayFetch(true), WithUnsafeHints(true)}},
+		{name: "hint enables option", hint: "with(array_fetch=true)", opts: []CompileOption{WithArrayFetch(false), WithUnsafeHints(true)}, want: true},
+		{name: "unsafe hint not allowed keeps option", hint: "with(array_fetch=false)", opts: []CompileOption{WithArrayFetch(true)}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+"/search", func(t *testing.T) {
+			fetcher := &MockSpanSetFetcher{iterator: &MockSpanSetIterator{}}
+			_, err := NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{Query: "{ span.foo = `a` } " + tt.hint}, fetcher, tt.opts...)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, fetcher.capturedRequest.ArrayFetch)
+		})
+		t.Run(tt.name+"/metrics", func(t *testing.T) {
+			eval, err := NewEngine().CompileMetricsQueryRange(&tempopb.QueryRangeRequest{
+				Query: "{ span.foo = `a` } | rate() " + tt.hint,
+				Start: 1,
+				End:   2,
+				Step:  1,
+			}, tt.opts...)
+			require.NoError(t, err)
+			me, err := singleBatchMetricsEvaluator(eval)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, me.storageReq.ArrayFetch)
+		})
+	}
+}

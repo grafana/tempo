@@ -54,6 +54,8 @@ const (
 
 	// extrapolationCacheKeySalt is mixed into the complete-block cache name when a request extrapolates.
 	extrapolationCacheKeySalt = 3147483637
+	// arrayFetchCacheKeySalt is mixed into the complete-block cache name when the array_fetch override is on.
+	arrayFetchCacheKeySalt = 2847483659
 )
 
 type block interface {
@@ -262,6 +264,9 @@ func (i *instance) Search(ctx context.Context, req *tempopb.SearchRequest) (*tem
 			searchOpts = append(searchOpts, overrides.SpanPruningAwarenessCompileOptions(i.overrides.SpanPruningAwareness(i.tenantID))...)
 			if p := i.overrides.EngineBytesTracking(i.tenantID); p != nil {
 				searchOpts = append(searchOpts, traceql.WithEngineBytesTracking(*p))
+			}
+			if p := i.overrides.ArrayFetch(i.tenantID); p != nil {
+				searchOpts = append(searchOpts, traceql.WithArrayFetch(*p))
 			}
 			resp, err = traceql.NewEngine().ExecuteSearch(ctx, req, f, searchOpts...)
 		} else {
@@ -763,6 +768,11 @@ func (i *instance) QueryRange(ctx context.Context, req *tempopb.QueryRangeReques
 	if p := i.overrides.MetricsSpanOnlyFetch(i.tenantID); p != nil {
 		compileOpts = append(compileOpts, traceql.WithSpanOnlyFetch(*p))
 	}
+	arrayFetch := false
+	if p := i.overrides.ArrayFetch(i.tenantID); p != nil {
+		arrayFetch = *p
+		compileOpts = append(compileOpts, traceql.WithArrayFetch(*p))
+	}
 
 	compileOpts = append(compileOpts, traceql.WithExtrapolation(req.Extrapolate))
 
@@ -808,7 +818,7 @@ func (i *instance) QueryRange(ctx context.Context, req *tempopb.QueryRangeReques
 		case common.WALBlock:
 			resp, err = i.queryRangeWALBlock(ctx, blk, *req, compileOpts)
 		case *LocalBlock:
-			resp, err = i.queryRangeCompleteBlock(ctx, blk, *req, compileOpts)
+			resp, err = i.queryRangeCompleteBlock(ctx, blk, *req, arrayFetch, compileOpts)
 		default:
 			return fmt.Errorf("unexpected block type: %T", b)
 		}
@@ -903,7 +913,7 @@ func (i *instance) queryRangeWALBlock(ctx context.Context, b common.WALBlock, re
 // reports InspectedBytes=0 since no parquet data was read, but still returns
 // cacheable AdditionalMetrics stored with the cached series. Returns nil when
 // the request does not overlap the block after alignment.
-func (i *instance) queryRangeCompleteBlock(ctx context.Context, b *LocalBlock, req tempopb.QueryRangeRequest, compileOpts []traceql.CompileOption) (*tempopb.QueryRangeResponse, error) {
+func (i *instance) queryRangeCompleteBlock(ctx context.Context, b *LocalBlock, req tempopb.QueryRangeRequest, arrayFetch bool, compileOpts []traceql.CompileOption) (*tempopb.QueryRangeResponse, error) {
 	m := b.BlockMeta()
 	ctx, span := tracer.Start(ctx, "instance.QueryRange.CompleteBlock", oteltrace.WithAttributes(
 		attribute.String("block", m.BlockID.String()),
@@ -921,7 +931,7 @@ func (i *instance) queryRangeCompleteBlock(ctx context.Context, b *LocalBlock, r
 		return nil, nil
 	}
 
-	name := queryRangeCacheName(req)
+	name := queryRangeCacheName(req, arrayFetch)
 
 	cached, err := i.queryRangeCacheGet(ctx, m, name)
 	if err != nil {
@@ -977,8 +987,8 @@ func (i *instance) queryRangeCompleteBlock(ctx context.Context, b *LocalBlock, r
 	return resp, nil
 }
 
-func queryRangeCacheName(req tempopb.QueryRangeRequest) string {
-	return fmt.Sprintf("cache_query_range_%v.buf", queryRangeHashForBlock(req))
+func queryRangeCacheName(req tempopb.QueryRangeRequest, arrayFetch bool) string {
+	return fmt.Sprintf("cache_query_range_%v.buf", queryRangeHashForBlock(req, arrayFetch))
 }
 
 func (i *instance) queryRangeCacheGet(ctx context.Context, m *backend.BlockMeta, name string) (*tempopb.QueryRangeResponse, error) {
@@ -1014,7 +1024,9 @@ func (i *instance) queryRangeCacheSet(ctx context.Context, m *backend.BlockMeta,
 	return i.wal.LocalBackend().WriteAtomic(ctx, name, keyPath, bytes.NewReader(data), int64(len(data)))
 }
 
-func queryRangeHashForBlock(req tempopb.QueryRangeRequest) uint64 {
+// queryRangeHashForBlock hashes the request and the array_fetch override. The query hint is part of the
+// query.
+func queryRangeHashForBlock(req tempopb.QueryRangeRequest, arrayFetch bool) uint64 {
 	h := fnv1a.HashString64(req.Query)
 	h = fnv1a.AddUint64(h, req.Start)
 	h = fnv1a.AddUint64(h, req.End)
@@ -1023,6 +1035,9 @@ func queryRangeHashForBlock(req tempopb.QueryRangeRequest) uint64 {
 	// Only mixed in when set so that cache names are unchanged for queries that don't extrapolate.
 	if req.Extrapolate {
 		h = fnv1a.AddUint64(h, extrapolationCacheKeySalt)
+	}
+	if arrayFetch {
+		h = fnv1a.AddUint64(h, arrayFetchCacheKeySalt)
 	}
 
 	// TODO - caching for WAL blocks

@@ -111,6 +111,9 @@ func (q *Querier) queryBlock(ctx context.Context, req *tempopb.QueryRangeRequest
 	if p := q.limits.MetricsSpanOnlyFetch(tenantID); p != nil {
 		compileOpts = append(compileOpts, traceql.WithSpanOnlyFetch(*p))
 	}
+	if p := q.limits.ArrayFetch(tenantID); p != nil {
+		compileOpts = append(compileOpts, traceql.WithArrayFetch(*p))
+	}
 
 	compileOpts = append(compileOpts, traceql.WithExtrapolation(req.Extrapolate))
 

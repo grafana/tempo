@@ -58,12 +58,17 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 func fetchSpans(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spanOnlyIterator, error) {
 	makeIter := makeIterFunc(ctx, rowGroups, pf)
 	makeNilIter := makeNilIterFunc(ctx, rowGroups, pf)
-	iter, span, err := create(makeIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllConditions, false, dc, req.SpanSampler)
+	firstPassIter, secondPassIter := makeIter, makeIter
+	if req.ArrayFetch {
+		firstPassIter = makeArrayIterFunc(makeIter, hintedArrayColumns(req.Conditions, dc))
+		secondPassIter = makeArrayIterFunc(makeIter, hintedArrayColumns(req.SecondPassConditions, dc))
+	}
+	iter, span, err := create(firstPassIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllConditions, false, dc, req.SpanSampler)
 	if err != nil {
 		return nil, err
 	}
 	if len(req.SecondPassConditions) > 0 || req.SecondPassSelectAll {
-		iter, span, err = create(makeIter, makeNilIter, iter, req.SecondPassConditions, nil, 0, 0, 0, 0, false, req.SecondPassSelectAll, dc, nil)
+		iter, span, err = create(secondPassIter, makeNilIter, iter, req.SecondPassConditions, nil, 0, 0, 0, 0, false, req.SecondPassSelectAll, dc, nil)
 		if err != nil {
 			return nil, err
 		}

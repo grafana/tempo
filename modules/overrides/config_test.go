@@ -493,6 +493,7 @@ func generateTestLegacyOverrides() LegacyOverrides {
 		MinSearchDuration:      model.Duration(48 * time.Hour),
 		UnsafeQueryHints:       true,
 		MetricsSpanOnlyFetch:   boolPtr(true),
+		ArrayFetch:             boolPtr(true),
 		MetricsExtrapolate:     boolPtr(true),
 		SpanPruningAwareness:   true,
 		EngineBytesTracking:    boolPtr(true),

@@ -114,8 +114,19 @@ func TestFetchDedicatedArrays(t *testing.T) {
 	cond := func(scope traceql.AttributeScope, name string, op traceql.Operator, operand traceql.Static) traceql.Condition {
 		return traceql.Condition{Attribute: attr(scope, name), Op: op, Operands: traceql.Operands{operand}}
 	}
+	// The predicates drop elements, also the first one of a list, so the elements of two events must
+	// not become one array.
+	selective := []traceql.Condition{
+		cond(traceql.AttributeScopeResource, "rdtags", traceql.OpEqual, traceql.NewStaticString("b")),
+		cond(traceql.AttributeScopeSpan, "dtags", traceql.OpEqual, traceql.NewStaticString("a")),
+		cond(traceql.AttributeScopeSpan, "dtags", traceql.OpEqual, traceql.NewStaticString("c")),
+		cond(traceql.AttributeScopeSpan, "dints", traceql.OpNotEqual, traceql.NewStaticInt(2)),
+		cond(traceql.AttributeScopeEvent, "etags", traceql.OpEqual, traceql.NewStaticString("b")),
+		cond(traceql.AttributeScopeEvent, "etags", traceql.OpEqual, traceql.NewStaticString("d")),
+	}
 	tests := map[string]struct {
 		conditions []traceql.Condition
+		arrayFetch bool
 		want       map[string]string
 	}{
 		"unfiltered": {
@@ -138,17 +149,8 @@ func TestFetchDedicatedArrays(t *testing.T) {
 			},
 			want: all,
 		},
-		// The predicates drop elements, also the first one of a list, so the elements of two events must
-		// not become one array.
 		"selective": {
-			conditions: []traceql.Condition{
-				cond(traceql.AttributeScopeResource, "rdtags", traceql.OpEqual, traceql.NewStaticString("b")),
-				cond(traceql.AttributeScopeSpan, "dtags", traceql.OpEqual, traceql.NewStaticString("a")),
-				cond(traceql.AttributeScopeSpan, "dtags", traceql.OpEqual, traceql.NewStaticString("c")),
-				cond(traceql.AttributeScopeSpan, "dints", traceql.OpNotEqual, traceql.NewStaticInt(2)),
-				cond(traceql.AttributeScopeEvent, "etags", traceql.OpEqual, traceql.NewStaticString("b")),
-				cond(traceql.AttributeScopeEvent, "etags", traceql.OpEqual, traceql.NewStaticString("d")),
-			},
+			conditions: selective,
 			want: map[string]string{
 				"A": "event.etags=b event.etags=d resource.rdtags=b span.dints=[1, 3] span.dtags=[a, c]",
 				"B": "resource.rdtags=b span.dints=5 span.dtags=a",
@@ -156,11 +158,25 @@ func TestFetchDedicatedArrays(t *testing.T) {
 				"D": "",
 			},
 		},
+		// With array fetch and the hint, a list with a matching element is returned whole.
+		"selective/array_fetch": {
+			conditions: selective,
+			arrayFetch: true,
+			want: map[string]string{
+				"A": "event.etags=[a, b] event.etags=[c, d] resource.rdtags=[a, b] span.dints=[1, 2, 3] span.dtags=[a, b, c]",
+				"B": "resource.rdtags=[a, b] span.dints=5 span.dtags=a",
+				"C": "span.dints=[7, 8] span.dtags=[b, c]",
+				"D": "",
+			},
+		},
 	}
 
 	for name, tt := range tests {
 		conds := slices.Concat(tt.conditions, []traceql.Condition{{Attribute: traceql.NewIntrinsic(traceql.IntrinsicName)}})
-		req := traceql.FetchSpansRequest{Conditions: conds}
+		for i := range conds {
+			conds[i].FetchAllElements = tt.arrayFetch && conds[i].Attribute.Intrinsic == traceql.IntrinsicNone
+		}
+		req := traceql.FetchSpansRequest{Conditions: conds, ArrayFetch: tt.arrayFetch}
 
 		t.Run("Fetch/"+name, func(t *testing.T) {
 			resp, err := block.Fetch(t.Context(), req, common.DefaultSearchOptions())

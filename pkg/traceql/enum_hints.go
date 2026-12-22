@@ -24,6 +24,7 @@ const (
 	HintSkipASTTransformations = "skip_ast_transformations" // list of AST transformation names to skip; unsafe hint
 	HintNewFetch               = "spanonly_fetch"           // metrics: new fetch layer (only in vParquet5)
 	HintExtrapolate            = "extrapolate"              // metrics: scale counts by per-span sampling probability from tracestate
+	HintArrayFetch             = "array_fetch"              // search and metrics: fetch whole array attributes
 )
 
 func isUnsafe(h string) bool {

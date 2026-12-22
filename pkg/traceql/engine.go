@@ -113,6 +113,7 @@ func (e *Engine) ExecuteSearch(ctx context.Context, searchReq *tempopb.SearchReq
 		}, nil
 	}
 
+	fetchSpansRequest.ArrayFetch = cfg.resolveArrayFetch(rootExpr.Hints)
 	fetchSpansRequest.TraceStartTimeUnixNanos = unixSecToNano(searchReq.Start)
 	fetchSpansRequest.TraceEndTimeUnixNanos = unixSecToNano(searchReq.End)
 
