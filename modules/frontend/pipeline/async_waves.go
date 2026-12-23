@@ -23,8 +23,8 @@ type WavePlanner interface {
 	// should be cheap. It is not called after Done.
 	Observe(summary any)
 
-	// Done is called once when the query ends. err is the error of a failed request or of the
-	// context, nil otherwise.
+	// Done is called once when the query ends. err is the error of a failed request, of NextWave or
+	// of the context, nil otherwise.
 	Done(err error)
 }
 
@@ -33,11 +33,6 @@ type WavePlanner interface {
 // the consumer. It stops when a request fails or ctx is done.
 func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner, next AsyncRoundTripper[combiner.PipelineResponse]) Responses[combiner.PipelineResponse] {
 	asyncResp := newAsyncResponse()
-
-	var slots chan struct{}
-	if concurrentReqs > 0 {
-		slots = make(chan struct{}, concurrentReqs)
-	}
 
 	go func() {
 		var (
@@ -75,7 +70,8 @@ func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner,
 				return
 			}
 
-			var observed sync.WaitGroup
+			// limits the requests in flight, a request leaves once it is observed
+			observed := newWaitGroup(concurrentReqs)
 			for _, req := range wave {
 				if err := req.Context().Err(); err != nil {
 					fail(err)
@@ -83,27 +79,19 @@ func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner,
 					return
 				}
 
-				if slots != nil {
-					select {
-					case slots <- struct{}{}:
-					case <-ctx.Done():
-						observed.Wait()
-						return
-					}
+				observed.Add(1) // waits for a free slot
+				if ctx.Err() != nil {
+					observed.Done()
+					observed.Wait()
+					return
 				}
 
-				observed.Add(1)
 				delivery.Add(1)
 				go func(req Request) {
 					defer delivery.Done()
 
-					// observe and free the slot before delivery, so a slow consumer doesn't delay the next wave
-					observedDone := sync.OnceFunc(func() {
-						if slots != nil {
-							<-slots
-						}
-						observed.Done()
-					})
+					// observe before delivery, so a slow consumer doesn't delay the next wave
+					observedDone := sync.OnceFunc(observed.Done)
 					defer observedDone()
 
 					resps, err := next.RoundTrip(req)

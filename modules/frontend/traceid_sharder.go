@@ -187,18 +187,10 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 	return pipeline.NewAsyncWaves(ctx, s.cfg.ConcurrentShards, planner, s.next), nil
 }
 
-// blockIDRange returns the smallest and the largest id of the blocks.
+// blockIDRange returns the smallest and the largest id of the blocks. blocks must not be empty.
 func blockIDRange(blocks []*backend.BlockMeta) (minID, maxID []byte) {
-	for _, b := range blocks {
-		id := b.BlockID[:]
-		if minID == nil || bytes.Compare(id, minID) < 0 {
-			minID = id
-		}
-		if maxID == nil || bytes.Compare(id, maxID) > 0 {
-			maxID = id
-		}
-	}
-	return minID, maxID
+	byID := func(a, b *backend.BlockMeta) int { return bytes.Compare(a.BlockID[:], b.BlockID[:]) }
+	return slices.MinFunc(blocks, byID).BlockID[:], slices.MaxFunc(blocks, byID).BlockID[:]
 }
 
 // blockBoundariesForTenant returns the block boundaries to use when building sharded requests.

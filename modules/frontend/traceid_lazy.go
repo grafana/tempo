@@ -111,11 +111,10 @@ type lazyTraceIDPlanner struct {
 	// window is the index of the next window. It is ahead of waves, because empty windows are skipped.
 	window int
 
-	hit         bool
-	hitFrom     time.Time // F
-	stopped     bool      // a job failed or the query ends
-	ruleStopped bool      // the stop rule ended the search
-	runErr      error     // the error of a failed request or of the context
+	hit     bool
+	hitFrom time.Time // F
+	stopped bool      // a job failed or the query ends
+	runErr  error     // the error of a failed request, of the planner or of the context
 	// unknown is set if a response could not be used. The search can't end early then.
 	unknown bool
 	// seen are the ids of the spans found, pending the ids of parents not found yet. Both are nil
@@ -124,10 +123,8 @@ type lazyTraceIDPlanner struct {
 	pending map[[8]byte]struct{}
 
 	// results
-	err      error
-	waves    int
-	searched int
-	jobs     int
+	waves int
+	jobs  int
 }
 
 // newLazyTraceIDPlanner returns a planner for blocks. The blocks are ordered by the planner.
@@ -149,8 +146,8 @@ func newLazyTraceIDPlanner(cfg LazySearchConfig, now time.Time, blocks []*backen
 
 // NextWave implements pipeline.WavePlanner.
 func (p *lazyTraceIDPlanner) NextWave() ([]pipeline.Request, error) {
-	if p.stopped || p.err != nil {
-		return nil, p.err
+	if p.stopped {
+		return nil, nil
 	}
 
 	var reqs []pipeline.Request
@@ -160,7 +157,6 @@ func (p *lazyTraceIDPlanner) NextWave() ([]pipeline.Request, error) {
 	if first {
 		live, err := p.buildLive()
 		if err != nil {
-			p.err = err
 			return nil, err
 		}
 		reqs = append(reqs, live...)
@@ -175,14 +171,12 @@ func (p *lazyTraceIDPlanner) NextWave() ([]pipeline.Request, error) {
 	for chunk := range slices.Chunk(blocks, perJob) {
 		req, err := p.buildBlocks(chunk)
 		if err != nil {
-			p.err = err
 			return nil, err
 		}
 		reqs = append(reqs, req)
 	}
 
 	p.jobs += len(reqs)
-	p.searched += len(blocks)
 	p.waves++
 	return reqs, nil
 }
@@ -277,31 +271,26 @@ func (p *lazyTraceIDPlanner) Done(err error) {
 	end := p.endReason()
 	p.seen, p.pending = nil, nil
 
-	if p.jobsPerQuery != nil {
-		p.jobsPerQuery.Observe(float64(p.jobs))
+	p.jobsPerQuery.Observe(float64(p.jobs))
+	p.metrics.waves.Observe(float64(p.waves))
+	p.metrics.blocks.WithLabelValues("searched").Add(float64(p.cursor))
+	p.metrics.blocks.WithLabelValues("skipped").Add(float64(skipped))
+	p.metrics.ends.WithLabelValues(end).Inc()
+	p.metrics.duration.Observe(time.Since(p.started).Seconds())
+
+	if p.runErr != nil {
+		p.span.RecordError(p.runErr)
 	}
-	if p.metrics != nil {
-		p.metrics.waves.Observe(float64(p.waves))
-		p.metrics.blocks.WithLabelValues("searched").Add(float64(p.searched))
-		p.metrics.blocks.WithLabelValues("skipped").Add(float64(skipped))
-		p.metrics.ends.WithLabelValues(end).Inc()
-		p.metrics.duration.Observe(time.Since(p.started).Seconds())
-	}
-	if p.span != nil {
-		if p.err != nil {
-			p.span.RecordError(p.err)
-		}
-		p.span.SetAttributes(
-			attribute.Bool("lazy", true),
-			attribute.Int("lazyWaves", p.waves),
-			attribute.Int("lazyJobs", p.jobs),
-			attribute.Int("blocksSearched", p.searched),
-			attribute.Int("blocksSkipped", skipped),
-			attribute.Bool("lazyFound", p.hit),
-			attribute.String("lazyEnd", end),
-		)
-		p.span.End()
-	}
+	p.span.SetAttributes(
+		attribute.Bool("lazy", true),
+		attribute.Int("lazyWaves", p.waves),
+		attribute.Int("lazyJobs", p.jobs),
+		attribute.Int("blocksSearched", p.cursor),
+		attribute.Int("blocksSkipped", skipped),
+		attribute.Bool("lazyFound", p.hit),
+		attribute.String("lazyEnd", end),
+	)
+	p.span.End()
 }
 
 // unknownHit is the summary of a response that has a trace but can't be scanned.
@@ -339,17 +328,11 @@ func (p *lazyTraceIDPlanner) hasOrphans() bool {
 func (p *lazyTraceIDPlanner) nextBlocks(skipEmpty bool) []*backend.BlockMeta {
 	for p.cursor < len(p.blocks) {
 		// lower is the exclusive lower bound of the block ends of the wave
-		size := p.windowSize(p.window)
-		lower := p.now.Add(-size)
-		if size >= lazyMaxWindow {
-			// the largest window covers all blocks, even the oldest
-			lower = time.Time{}
-		}
+		lower := p.windowStart(p.window)
 		if p.hit && !p.hasOrphans() {
 			// stop rule, see the type comment
 			boundary := p.hitFrom.Add(-p.cfg.SafetyWindow)
 			if !lazyBlockEnd(p.blocks[p.cursor], p.now).After(boundary) {
-				p.ruleStopped = true
 				return nil
 			}
 			// cut the wave at F - W
@@ -373,19 +356,19 @@ func (p *lazyTraceIDPlanner) nextBlocks(skipEmpty bool) []*backend.BlockMeta {
 	return nil
 }
 
-// windowSize is how far back from now the window with the index covers:
-// SafetyWindow * lazyInitialWindowFactor * WindowGrowthFactor^window.
-func (p *lazyTraceIDPlanner) windowSize(window int) time.Duration {
+// windowStart is where the window with the index starts, now less
+// SafetyWindow * lazyInitialWindowFactor * WindowGrowthFactor^window. The zero time covers all blocks.
+func (p *lazyTraceIDPlanner) windowStart(window int) time.Time {
 	size := float64(p.cfg.SafetyWindow) * lazyInitialWindowFactor * math.Pow(p.cfg.WindowGrowthFactor, float64(window))
 	if size >= lazyMaxWindow {
-		return lazyMaxWindow
+		return time.Time{}
 	}
-	return time.Duration(size)
+	return p.now.Add(-time.Duration(size))
 }
 
 func (p *lazyTraceIDPlanner) endReason() string {
 	switch {
-	case p.err != nil || p.stopped:
+	case p.stopped:
 		return lazyEndError
 	case p.runErr != nil && !errors.Is(p.runErr, context.Canceled) && !errors.Is(p.runErr, context.DeadlineExceeded):
 		return lazyEndError
@@ -402,11 +385,9 @@ func (p *lazyTraceIDPlanner) endReason() string {
 		default:
 			return lazyEndExhausted
 		}
-	case p.ruleStopped:
-		return lazyEndStopRule
 	default:
-		// the context ended first
-		return lazyEndCancelled
+		// nextBlocks ends early only by the stop rule
+		return lazyEndStopRule
 	}
 }
 
@@ -468,13 +449,8 @@ func newLazyMetrics(registerer prometheus.Registerer) *lazyMetrics {
 }
 
 // lazyJobFromBlocks returns the data of a job that searches blocks.
+// blocks must not be empty.
 func lazyJobFromBlocks(blocks []*backend.BlockMeta) lazyJob {
-	var oldest time.Time
-	for i, b := range blocks {
-		// a block without a start could be from any time
-		if i == 0 || b.StartTime.Before(oldest) {
-			oldest = b.StartTime
-		}
-	}
-	return lazyJob{oldestStart: oldest}
+	oldest := slices.MinFunc(blocks, func(a, b *backend.BlockMeta) int { return a.StartTime.Compare(b.StartTime) })
+	return lazyJob{oldestStart: oldest.StartTime}
 }
