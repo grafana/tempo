@@ -248,84 +248,10 @@ func findKV(kvs []*commonv1.KeyValue, name string) (traceql.Static, bool) {
 	return traceql.NewStaticNil(), false
 }
 
-// staticFromKeyValue converts a proto attribute to a traceql.Static, collapsing single-element arrays
-// to scalars the way vp5's read-side attributeCollector does.
+// staticFromKeyValue converts a proto attribute to a traceql.Static the way vp5 reads it.
 func staticFromKeyValue(kv *commonv1.KeyValue) traceql.Static {
 	if kv.Value == nil {
 		return traceql.NewStaticNil()
 	}
-	if arr, ok := kv.Value.Value.(*commonv1.AnyValue_ArrayValue); ok {
-		return staticFromArray(arr.ArrayValue)
-	}
 	return traceql.StaticFromAnyValue(kv.Value)
-}
-
-// staticFromArray builds a homogeneous array Static. A single element collapses to a scalar and a
-// mixed-type (or empty) array is surfaced as nil, matching vp5's array storage.
-func staticFromArray(arr *commonv1.ArrayValue) traceql.Static {
-	if arr == nil || len(arr.Values) == 0 {
-		return traceql.NewStaticNil()
-	}
-	// a nil element would panic the type assertions below (unreachable via proto unmarshal, guarded like staticFromKeyValue).
-	for _, e := range arr.Values {
-		if e == nil {
-			return traceql.NewStaticNil()
-		}
-	}
-	switch arr.Values[0].Value.(type) {
-	case *commonv1.AnyValue_StringValue:
-		out := make([]string, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*commonv1.AnyValue_StringValue)
-			if !ok {
-				return traceql.NewStaticNil()
-			}
-			out = append(out, ev.StringValue)
-		}
-		if len(out) == 1 {
-			return traceql.NewStaticString(out[0])
-		}
-		return traceql.NewStaticStringArray(out)
-	case *commonv1.AnyValue_IntValue:
-		out := make([]int, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*commonv1.AnyValue_IntValue)
-			if !ok {
-				return traceql.NewStaticNil()
-			}
-			out = append(out, int(ev.IntValue))
-		}
-		if len(out) == 1 {
-			return traceql.NewStaticInt(out[0])
-		}
-		return traceql.NewStaticIntArray(out)
-	case *commonv1.AnyValue_DoubleValue:
-		out := make([]float64, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*commonv1.AnyValue_DoubleValue)
-			if !ok {
-				return traceql.NewStaticNil()
-			}
-			out = append(out, ev.DoubleValue)
-		}
-		if len(out) == 1 {
-			return traceql.NewStaticFloat(out[0])
-		}
-		return traceql.NewStaticFloatArray(out)
-	case *commonv1.AnyValue_BoolValue:
-		out := make([]bool, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*commonv1.AnyValue_BoolValue)
-			if !ok {
-				return traceql.NewStaticNil()
-			}
-			out = append(out, ev.BoolValue)
-		}
-		if len(out) == 1 {
-			return traceql.NewStaticBool(out[0])
-		}
-		return traceql.NewStaticBooleanArray(out)
-	default:
-		return traceql.NewStaticNil()
-	}
 }

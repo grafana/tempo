@@ -773,3 +773,42 @@ func TestExecuteTagValues(t *testing.T) {
 		})
 	}
 }
+
+func TestStaticFromAnyValueArray(t *testing.T) {
+	str := func(s string) *v1.AnyValue {
+		return &v1.AnyValue{Value: &v1.AnyValue_StringValue{StringValue: s}}
+	}
+	i := func(n int64) *v1.AnyValue {
+		return &v1.AnyValue{Value: &v1.AnyValue_IntValue{IntValue: n}}
+	}
+	d := func(f float64) *v1.AnyValue {
+		return &v1.AnyValue{Value: &v1.AnyValue_DoubleValue{DoubleValue: f}}
+	}
+	b := func(v bool) *v1.AnyValue {
+		return &v1.AnyValue{Value: &v1.AnyValue_BoolValue{BoolValue: v}}
+	}
+
+	cases := []struct {
+		name string
+		vals []*v1.AnyValue
+		want Static
+	}{
+		{"nil array", nil, NewStaticNil()},
+		{"string array", []*v1.AnyValue{str("a"), str("b")}, NewStaticStringArray([]string{"a", "b"})},
+		{"int array", []*v1.AnyValue{i(1), i(2)}, NewStaticIntArray([]int{1, 2})},
+		{"float array", []*v1.AnyValue{d(1.5), d(2.5)}, NewStaticFloatArray([]float64{1.5, 2.5})},
+		{"bool array", []*v1.AnyValue{b(true), b(false)}, NewStaticBooleanArray([]bool{true, false})},
+		// single-element arrays collapse to a scalar.
+		{"single string collapses", []*v1.AnyValue{str("only")}, NewStaticString("only")},
+		{"single int collapses", []*v1.AnyValue{i(7)}, NewStaticInt(7)},
+		// a mixed-type array is unsupported in storage.
+		{"empty array is nil", []*v1.AnyValue{}, NewStaticNil()},
+		{"nil element is nil", []*v1.AnyValue{str("a"), nil}, NewStaticNil()},
+		{"mixed type is nil", []*v1.AnyValue{str("a"), i(1)}, NewStaticNil()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, StaticFromAnyValue(&v1.AnyValue{Value: &v1.AnyValue_ArrayValue{ArrayValue: &v1.ArrayValue{Values: tc.vals}}}))
+		})
+	}
+}
