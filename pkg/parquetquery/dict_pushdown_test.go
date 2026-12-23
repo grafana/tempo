@@ -68,9 +68,13 @@ func collectHits(t *testing.T, it Iterator, seekStep int32) []dictHit {
 		if res == nil {
 			return hits
 		}
-		v := res.Entries[0].Value
-		hits = append(hits, dictHit{rn: res.RowNumber, value: string(v.ByteArray()), null: v.IsNull()})
+		hits = append(hits, newDictHit(res))
 	}
+}
+
+func newDictHit(res *IteratorResult) dictHit {
+	v := res.Entries[0].Value
+	return dictHit{rn: res.RowNumber, value: v.String(), null: v.IsNull()}
 }
 
 // oracleHits reads the column without a filter and applies pred itself, row by row.

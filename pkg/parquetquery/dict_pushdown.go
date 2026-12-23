@@ -72,8 +72,8 @@ func (r *dictPageReader) matchDictionary(dict pq.Dictionary, cc pq.ColumnChunk, 
 		anyMatch = anyMatch || m
 	}
 
-	if maxDef, ok := fileMaxDefinitionLevel(cc); ok {
-		r.matches, r.matchNull, r.maxDef = matches, matchNull, maxDef
+	if col := fileColumn(cc); col != nil {
+		r.matches, r.matchNull, r.maxDef = matches, matchNull, byte(col.MaxDefinitionLevel())
 	}
 	return anyMatch
 }
@@ -84,19 +84,16 @@ func (r *dictPageReader) reset() {
 	r.matches = nil
 }
 
-// fileMaxDefinitionLevel returns cc's max definition level from the file's own column.
+// fileColumn returns the column of cc from the file's own schema, or nil if cc isn't read from a file.
 // The row group's schema isn't used: a file opened with another schema
 // (parquet.FileSchema) can map the column to a different leaf.
-func fileMaxDefinitionLevel(cc pq.ColumnChunk) (byte, bool) {
+func fileColumn(cc pq.ColumnChunk) *pq.Column {
 	fc, ok := cc.(*pq.FileColumnChunk)
 	if !ok {
-		return 0, false
+		return nil
 	}
-	col, ok := fc.Node().(*pq.Column)
-	if !ok {
-		return 0, false
-	}
-	return byte(col.MaxDefinitionLevel()), true
+	col, _ := fc.Node().(*pq.Column)
+	return col
 }
 
 // setPage points the reader at pg, or deactivates it when pg isn't pushed down.
@@ -133,12 +130,6 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		slots = len(r.defLevels)
 	}
 
-	if r.slot < c.expandEnd {
-		if v := c.nextDictListElement(seeking); v != nil {
-			return v, true
-		}
-	}
-
 	for r.slot < slots {
 		rep, def := 0, int(r.maxDef)
 		if r.repLevels != nil {
@@ -161,22 +152,28 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 			continue
 		}
 
-		c.stats.InspectedValues++
-		if index < 0 {
-			if !r.matchNull {
+		if c.currPageN > c.expandEnd {
+			c.stats.InspectedValues++
+			if index < 0 {
+				if !r.matchNull {
+					continue
+				}
+			} else if !r.matches[index] {
 				continue
 			}
-		} else if !r.matches[index] {
-			continue
-		}
-		c.stats.KeptValues++
+			c.stats.KeptValues++
 
-		if c.sampler != nil && !c.sampler.Sample() {
-			continue
-		}
+			if c.sampler != nil && !c.sampler.Sample() {
+				continue
+			}
 
-		if c.expandLists && index >= 0 && r.inList(r.slot-1, c.maxDefinitionLevel) {
-			return c.startDictExpansion(r.slot-1, r.index-1, seeking), true
+			if c.expandLists {
+				if n := c.expandList(); n > 0 {
+					r.slot -= n
+					r.index -= n // lists with more than one element hold no nulls
+					continue
+				}
+			}
 		}
 
 		if index < 0 {
@@ -187,73 +184,4 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 		return &r.value, true
 	}
 	return nil, false
-}
-
-// inList reports whether slot t is an element of a list with more than one element, where lvl
-// is the repetition level of the list's elements after the first.
-func (r *dictPageReader) inList(t, lvl int) bool {
-	if r.repLevels == nil {
-		return false
-	}
-	return int(r.repLevels[t]) == lvl || (t+1 < len(r.repLevels) && int(r.repLevels[t+1]) == lvl)
-}
-
-// startDictExpansion is startExpansion for a pushed-down page: the filter kept slot t, which
-// holds index position it, and the iterator rewinds to the first element of its list. All
-// elements of a list with more than one element are present, so slots and index positions
-// move together.
-func (c *SyncIterator) startDictExpansion(t, it int, seeking bool) *pq.Value {
-	r := &c.dictPageReader
-	lvl := c.maxDefinitionLevel
-	s := t
-	if !seeking || c.seekDefinitionLevel < lvl { // a seek inside the list may have skipped its first elements
-		for s > 0 && int(r.repLevels[s]) == lvl {
-			s--
-		}
-	}
-	e := t + 1
-	for e < len(r.repLevels) && int(r.repLevels[e]) == lvl {
-		e++
-	}
-
-	is := it - (t - s)
-	c.curr[lvl] -= int32(t - s)
-	c.currPageN -= t - s
-	r.slot = s + 1
-	r.index = is + 1
-	c.expandEnd = e
-	c.stats.ExpandedValues += int64(e - s - 1)
-
-	r.value = r.dict.Index(r.indexes[is]).Level(int(r.repLevels[s]), int(r.defLevels[s]), r.column)
-	return &r.value
-}
-
-// nextDictListElement is nextListElement for a pushed-down page.
-func (c *SyncIterator) nextDictListElement(seeking bool) *pq.Value {
-	r := &c.dictPageReader
-	lvl := c.maxDefinitionLevel
-	for r.slot < c.expandEnd {
-		rep, def := int(r.repLevels[r.slot]), int(r.defLevels[r.slot])
-		index := r.indexes[r.index]
-		r.slot++
-		r.index++
-		c.curr.Next(rep, def, lvl)
-		c.currPageN++
-
-		if seeking && c.beforeSeekTarget() {
-			if c.seekDefinitionLevel < lvl {
-				// The seek target is above the list, so the remaining elements are before it too.
-				rest := c.expandEnd - r.slot
-				c.curr[lvl] += int32(rest)
-				r.slot += rest
-				r.index += rest
-				c.currPageN += rest
-			}
-			continue
-		}
-
-		r.value = r.dict.Index(index).Level(rep, def, r.column)
-		return &r.value
-	}
-	return nil
 }

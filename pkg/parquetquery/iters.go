@@ -443,10 +443,9 @@ func SyncIteratorOptMaxDefinitionLevel(maxDefinitionLevel int) SyncIteratorOpt {
 // least one element passes the filter and the sampler. The elements are returned in order, one
 // result each. It applies to the innermost list of a repeated column whose max repetition
 // level equals its max definition level, which must be set with
-// SyncIteratorOptMaxDefinitionLevel. It has no effect on other columns, or without a filter that
-// can drop non-null values.
-// A seek at the definition level of the list returns the list from the first kept element at
-// or after the target.
+// SyncIteratorOptMaxDefinitionLevel. It has no effect on other columns or without a filter.
+// A seek at the definition level of the list returns its elements from the target on, if one of
+// them is kept.
 func SyncIteratorOptExpandLists() SyncIteratorOpt {
 	return func(i *SyncIterator) {
 		i.expandLists = true
@@ -501,7 +500,7 @@ type SyncIterator struct {
 	currBuf         []pq.Value
 	currBufN        int
 	currPageN       int
-	expandEnd       int            // exclusive end of the list being expanded: an index of currBuf, or a slot of a dictionary page
+	expandEnd       int            // exclusive end of the list being expanded, a position in the page like currPageN
 	at              IteratorResult // Current value pointed at by iterator. Returned by call Next and SeekTo, valid until next call.
 
 	// Seek scratch state owned by next(). Copied from its arguments so the
@@ -560,7 +559,7 @@ func NewSyncIterator(ctx context.Context, rgs []pq.RowGroup, column int, opts ..
 	if i.filter != nil {
 		i.tenant, _ = user.ExtractOrgID(ctx)
 	}
-	i.expandLists = i.expandLists && filtersValues(i.filter) && len(rgs) > 0 && expandableColumn(rgs[0], column, i.maxDefinitionLevel)
+	i.expandLists = i.expandLists && i.filter != nil && len(rgs) > 0 && expandableColumn(rgs[0].ColumnChunks()[column], i.maxDefinitionLevel)
 
 	// Default value, always clone results until we have
 	// checked the column type and determined it isn't needed.
@@ -912,12 +911,6 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 			return c.curr, v, nil
 		}
 
-		if c.currBufN < c.expandEnd {
-			if v := c.nextListElement(seeking); v != nil {
-				return c.curr, v, nil
-			}
-		}
-
 		// Read next batch of values if needed
 		if c.currBufN >= len(c.currBuf) {
 			ok, err := c.refill()
@@ -945,6 +938,10 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 				continue
 			}
 
+			if c.currPageN <= c.expandEnd {
+				return c.curr, v, nil
+			}
+
 			if c.filter != nil {
 				c.stats.InspectedValues++
 				if !c.filter.KeepValue(*v) {
@@ -957,8 +954,11 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 				continue
 			}
 
-			if c.expandLists && c.inList(c.currBufN-1) {
-				return c.curr, c.startExpansion(c.currBufN-1, seeking), nil
+			if c.expandLists {
+				if n := c.expandList(); n > 0 {
+					c.currBufN -= n
+					continue
+				}
 			}
 			return c.curr, v, nil
 		}
@@ -972,10 +972,11 @@ func (c *SyncIterator) refill() (bool, error) {
 	if c.currBuf == nil {
 		c.currBuf = syncIteratorPoolGet(c.readSize, 0)
 	}
-	c.currBuf = c.currBuf[:cap(c.currBuf)]
 	if c.expandLists {
-		n := c.listAlignedReadSize() // may replace currBuf
-		c.currBuf = c.currBuf[:n]
+		size := c.listAlignedReadSize()
+		c.currBuf = slices.Grow(c.currBuf[:0], size)[:size]
+	} else {
+		c.currBuf = c.currBuf[:cap(c.currBuf)]
 	}
 	n, err := c.currValues.ReadValues(c.currBuf)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -983,37 +984,18 @@ func (c *SyncIterator) refill() (bool, error) {
 	}
 	c.currBuf = c.currBuf[:n]
 	c.currBufN = 0
-	c.expandEnd = 0
 	return n > 0, nil
 }
 
-// listAlignedReadSize returns how many values the next read takes from the current page, so
-// that the batch ends where a list starts and every list lies inside one batch. A batch
-// holds at most readSize values, unless a single list is longer. Then currBuf grows. This
-// relies on pages holding whole rows, which parquet-go guarantees.
+// listAlignedReadSize returns how many values the next read takes from the current page: readSize, or
+// more to reach the end of the last list, so that every list lies inside one batch. This relies on
+// pages holding whole rows, which parquet-go guarantees.
 func (c *SyncIterator) listAlignedReadSize() int {
-	lvl := c.maxDefinitionLevel
-	rl := c.currPage.RepetitionLevels()
-	start := c.currPageN // the previous batch was fully consumed
-	if len(rl) == 0 {
-		return c.readSize
+	size, rl := c.readSize, c.currPage.RepetitionLevels()
+	for c.currPageN+size < len(rl) && int(rl[c.currPageN+size]) == c.maxDefinitionLevel {
+		size++
 	}
-
-	end := min(start+c.readSize, len(rl))
-	for end < len(rl) && end > start && int(rl[end]) == lvl {
-		end-- // back up to the start of the list that crosses the batch end
-	}
-	if end == start { // a single list is longer than readSize
-		end = start + c.readSize
-		for end < len(rl) && int(rl[end]) == lvl {
-			end++
-		}
-		if cap(c.currBuf) < end-start {
-			c.releaseBuf()
-			c.currBuf = make([]pq.Value, end-start)
-		}
-	}
-	return end - start
+	return size
 }
 
 // releaseBuf returns currBuf to the pool. A buffer that grew to more than twice readSize
@@ -1025,102 +1007,35 @@ func (c *SyncIterator) releaseBuf() {
 	c.currBuf = nil
 }
 
-// inList reports whether currBuf[t] is an element of a list with more than one element.
-// The next element of a list is always in the same batch, see listAlignedReadSize.
-func (c *SyncIterator) inList(t int) bool {
-	lvl := c.maxDefinitionLevel
-	return c.currBuf[t].RepetitionLevel() == lvl || (t+1 < len(c.currBuf) && c.currBuf[t+1].RepetitionLevel() == lvl)
-}
-
-// startExpansion is called when the filter keeps currBuf[t], an element of a list. It
-// rewinds the iterator to the first element of the list and returns it. nextListElement
-// returns the remaining elements. The elements before t were not returned, so no element is
-// returned twice.
-func (c *SyncIterator) startExpansion(t int, seeking bool) *pq.Value {
-	lvl := c.maxDefinitionLevel
-	s := t
-	if !seeking || c.seekDefinitionLevel < lvl { // a seek inside the list may have skipped its first elements
-		for s > 0 && c.currBuf[s].RepetitionLevel() == lvl {
-			s--
-		}
+// expandList is called after the filter kept the current value. If the value is in a list with more than one
+// element, it rewinds the iterator to before the first element and returns by how many values. The caller
+// moves its own positions back by the same number and reads the list again, this time without the filter.
+// The skipped elements were not returned before, so no element is returned twice.
+func (c *SyncIterator) expandList() int {
+	lvl, rl := c.maxDefinitionLevel, c.currPage.RepetitionLevels()
+	start, end := c.currPageN-1, c.currPageN
+	for start > 0 && int(rl[start]) == lvl {
+		start--
 	}
-	e := t + 1
-	for e < len(c.currBuf) && c.currBuf[e].RepetitionLevel() == lvl {
-		e++
+	for end < len(rl) && int(rl[end]) == lvl {
+		end++
+	}
+	if end-start == 1 {
+		return 0
 	}
 
-	// Elements s+1..t only incremented the list level, element s set it to 0.
-	c.curr[lvl] -= int32(t - s)
-	c.currBufN = s + 1
-	c.currPageN -= t - s
-	c.expandEnd = e
-	c.stats.ExpandedValues += int64(e - s - 1)
-	return &c.currBuf[s]
-}
-
-// nextListElement returns the next element of the list being expanded, without applying the
-// filter, or nil when the list is done.
-func (c *SyncIterator) nextListElement(seeking bool) *pq.Value {
-	for c.currBufN < c.expandEnd {
-		v := &c.currBuf[c.currBufN]
-		c.curr.Next(v.RepetitionLevel(), v.DefinitionLevel(), c.maxDefinitionLevel)
-		c.currBufN++
-		c.currPageN++
-
-		if seeking && c.beforeSeekTarget() {
-			if c.seekDefinitionLevel < c.maxDefinitionLevel {
-				// The seek target is above the list, so the remaining elements are before it too.
-				rest := c.expandEnd - c.currBufN
-				c.curr[c.maxDefinitionLevel] += int32(rest)
-				c.currBufN += rest
-				c.currPageN += rest
-			}
-			continue
-		}
-		return v
-	}
-	return nil
+	n := c.currPageN - start
+	c.curr[rl[start]]-- // Next increments it again and resets the levels below
+	c.currPageN, c.expandEnd = start, end
+	c.stats.ExpandedValues += int64(end - start - 1)
+	return n
 }
 
 // expandableColumn reports whether list expansion applies to the column: it is repeated and
-// its max repetition and definition levels equal maxDef. The levels are read from the file's
-// own column, like fileMaxDefinitionLevel, or else from the row group's schema.
-// filtersValues reports whether p can drop non-null values. A nil predicate, SkipNilsPredicate and an
-// OrPredicate with one of them keep every element of a list anyway.
-func filtersValues(p Predicate) bool {
-	switch p := p.(type) {
-	case nil, *SkipNilsPredicate:
-		return false
-	case *OrPredicate:
-		for _, sub := range p.preds {
-			if !filtersValues(sub) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func expandableColumn(rg pq.RowGroup, column, maxDef int) bool {
-	var rep, def int
-	if fc, ok := rg.ColumnChunks()[column].(*pq.FileColumnChunk); ok {
-		col, ok := fc.Node().(*pq.Column)
-		if !ok {
-			return false
-		}
-		rep, def = col.MaxRepetitionLevel(), col.MaxDefinitionLevel()
-	} else {
-		paths := rg.Schema().Columns()
-		if column >= len(paths) {
-			return false
-		}
-		leaf, ok := rg.Schema().Lookup(paths[column]...)
-		if !ok {
-			return false
-		}
-		rep, def = leaf.MaxRepetitionLevel, leaf.MaxDefinitionLevel
-	}
-	return rep > 0 && rep == def && def == maxDef
+// its max repetition and definition levels equal maxDef.
+func expandableColumn(cc pq.ColumnChunk, maxDef int) bool {
+	col := fileColumn(cc)
+	return col != nil && maxDef > 0 && col.MaxRepetitionLevel() == maxDef && col.MaxDefinitionLevel() == maxDef
 }
 
 // beforeSeekTarget returns true if the iterator's current position is before the seek target.

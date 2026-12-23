@@ -19,45 +19,34 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
 
-// TestAllArrayColumns checks that allArrayColumns holds exactly the value columns of the generic
-// attributes of every scope, and no key or other column.
-func TestAllArrayColumns(t *testing.T) {
+// TestArrayColumnSuffix checks that exactly the value columns of the generic attributes have the suffix.
+func TestArrayColumnSuffix(t *testing.T) {
 	valueColumn := regexp.MustCompile(`\.Attrs\.list\.element\.Value(Int|Double|Bool)?\.list\.element$`)
-	want := map[string]struct{}{}
+	count := 0
 	for _, path := range parquet.SchemaOf(new(Trace)).Columns() {
-		if p := strings.Join(path, "."); valueColumn.MatchString(p) {
-			want[p] = struct{}{}
+		p := strings.Join(path, ".")
+		isArray := strings.HasSuffix(p, arrayColumnSuffix)
+		require.Equal(t, valueColumn.MatchString(p), isArray, p)
+		if isArray {
+			count++
 		}
 	}
-	require.Len(t, want, 20)
-	require.Equal(t, want, allArrayColumns)
+	require.Equal(t, 20, count)
 }
 
 // TestFetchArrayFetch checks that Fetch returns the whole array of an attribute in every scope when one
 // element matches and array fetch is on, and only the matching elements when it is off. Each scope has
 // its own array, so values that leak between scopes show.
 func TestFetchArrayFetch(t *testing.T) {
-	arrays := []struct {
-		scope  traceql.AttributeScope
-		values []string
-	}{
-		{traceql.AttributeScopeResource, []string{"a", "b"}},
-		{traceql.AttributeScopeInstrumentation, []string{"b", "c"}},
-		{traceql.AttributeScopeSpan, []string{"a", "b", "c"}},
-		{traceql.AttributeScopeEvent, []string{"b", "d"}},
-		{traceql.AttributeScopeLink, []string{"b", "e"}},
+	arrays := map[traceql.AttributeScope]traceql.Static{
+		traceql.AttributeScopeResource:        traceql.NewStaticStringArray([]string{"a", "b"}),
+		traceql.AttributeScopeInstrumentation: traceql.NewStaticStringArray([]string{"b", "c"}),
+		traceql.AttributeScopeSpan:            traceql.NewStaticStringArray([]string{"a", "b", "c"}),
+		traceql.AttributeScopeEvent:           traceql.NewStaticStringArray([]string{"b", "d"}),
+		traceql.AttributeScopeLink:            traceql.NewStaticStringArray([]string{"b", "e"}),
 	}
 	tags := func(scope traceql.AttributeScope) []*v1_common.KeyValue {
-		arr := &v1_common.ArrayValue{}
-		for _, a := range arrays {
-			if a.scope != scope {
-				continue
-			}
-			for _, v := range a.values {
-				arr.Values = append(arr.Values, &v1_common.AnyValue{Value: &v1_common.AnyValue_StringValue{StringValue: v}})
-			}
-		}
-		return []*v1_common.KeyValue{{Key: "tags", Value: &v1_common.AnyValue{Value: &v1_common.AnyValue_ArrayValue{ArrayValue: arr}}}}
+		return []*v1_common.KeyValue{{Key: "tags", Value: arrays[scope].AsAnyValue()}}
 	}
 	id := test.ValidTraceID(nil)
 	tr := &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{
@@ -79,13 +68,13 @@ func TestFetchArrayFetch(t *testing.T) {
 	pt, _ := traceToParquet(&backend.BlockMeta{}, id, tr, nil)
 	block := makeBackendBlockWithTraces(t, []*Trace{pt})
 
-	for _, a := range arrays {
-		attr := traceql.NewScopedAttribute(a.scope, false, "tags")
+	for scope, array := range arrays {
+		attr := traceql.NewScopedAttribute(scope, false, "tags")
 		for _, arrayFetch := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/array_fetch=%t", attr, arrayFetch), func(t *testing.T) {
 				want := traceql.NewStaticString("b")
 				if arrayFetch {
-					want = traceql.NewStaticStringArray(a.values)
+					want = array
 				}
 				req := traceql.FetchSpansRequest{
 					Conditions: []traceql.Condition{{Attribute: attr, Op: traceql.OpEqual, Operands: traceql.Operands{traceql.NewStaticString("b")}}},

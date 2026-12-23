@@ -83,7 +83,7 @@ func TestSyncIteratorExpandLists(t *testing.T) {
 						dictActive = dictActive || it.dictPageReader.active
 					}
 					require.Equal(t, want, got)
-					require.LessOrEqual(t, maxBatch, max(readSize, longest), "a batch is at most readSize values or one list")
+					require.Less(t, maxBatch, readSize+longest, "a batch only grows to the end of its last list")
 					if f.dict {
 						require.True(t, dictActive, "dictionary pushdown was not used")
 					}
@@ -220,7 +220,6 @@ func TestSyncIteratorExpandListsInert(t *testing.T) {
 				opts = append(opts, SyncIteratorOptSelectAs("v"), SyncIteratorOptPredicate(tc.pred), SyncIteratorOptMaxDefinitionLevel(tc.maxDef))
 				it := NewSyncIterator(context.TODO(), tc.pf.RowGroups(), col, opts...)
 				defer it.Close()
-				require.False(t, it.expandLists)
 				var hits []expandHit
 				for {
 					res, err := it.Next()
