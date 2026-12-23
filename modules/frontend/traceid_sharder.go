@@ -120,7 +120,7 @@ func (s asyncTraceSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 // lazySearch reports whether the request is searched lazily. Requests with start or end never are,
 // even if their mode ignores the range, like mode=ingesters.
 func (s asyncTraceSharder) lazySearch(req pipeline.Request) bool {
-	if !s.cfg.LazySearch.Enabled || fullTraceByIDSearchRequested(req.Context()) {
+	if !s.cfg.LazySearch.Enabled {
 		return false
 	}
 

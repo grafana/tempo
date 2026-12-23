@@ -778,6 +778,7 @@ body that identifies both traces by their IDs. Partial traces are rejected.
 
 This endpoint uses the same `max_bytes_per_trace` limit as
 [querying a trace by ID](#query-v2).
+With the experimental lazy search, a trace without `start` and `end` can miss old spans, as described there.
 
 ```
 POST /api/v2/traces/diff

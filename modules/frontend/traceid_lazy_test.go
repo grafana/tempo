@@ -426,11 +426,6 @@ func TestLazySearchConfigValidate(t *testing.T) {
 	}
 }
 
-func TestFullTraceByIDSearchRequested(t *testing.T) {
-	require.False(t, fullTraceByIDSearchRequested(context.Background()))
-	require.True(t, fullTraceByIDSearchRequested(withFullTraceByIDSearch(context.Background())))
-}
-
 // lazyQuerier fakes the queriers. It finds the trace in the blocks it is told to.
 type lazyQuerier struct {
 	names map[backend.UUID]string // block names by id
@@ -529,7 +524,6 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 		name         string
 		cfg          func(*TraceByIDConfig)
 		query        string
-		ctx          func(context.Context) context.Context
 		hit          string
 		live         bool
 		external     bool
@@ -597,12 +591,6 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 			hit:          "5h",
 			wantSearched: all,
 		},
-		{
-			name:         "full search requested",
-			ctx:          withFullTraceByIDSearch,
-			hit:          "5h",
-			wantSearched: all,
-		},
 	}
 
 	for _, tc := range tcs {
@@ -628,9 +616,6 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 			sharder.blockBoundaries = blockboundary.CreateBlockBoundaries(1)
 
 			ctx := user.InjectOrgID(context.Background(), "tenant")
-			if tc.ctx != nil {
-				ctx = tc.ctx(ctx)
-			}
 			httpReq := httptest.NewRequest("GET", "/api/traces/00000000000000000000000000000001"+tc.query, nil).WithContext(ctx)
 
 			resps, err := sharder.RoundTrip(pipeline.NewHTTPRequest(httpReq))
