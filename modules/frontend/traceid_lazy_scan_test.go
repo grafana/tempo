@@ -35,15 +35,16 @@ func testTrace(spans ...testSpan) *tempopb.Trace {
 
 func idOf(b byte) [8]byte { return [8]byte(spanID(b)) }
 
+func traceByIDResponseBody(t *testing.T, resp *tempopb.TraceByIDResponse) []byte {
+	t.Helper()
+	b, err := proto.Marshal(resp)
+	require.NoError(t, err)
+	return b
+}
+
 func TestScanTraceByIDResponse(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
 	metrics := &tempopb.TraceByIDMetrics{InspectedBytes: 1234}
-
-	marshal := func(resp *tempopb.TraceByIDResponse) []byte {
-		b, err := proto.Marshal(resp)
-		require.NoError(t, err)
-		return b
-	}
 
 	oddIDs := &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: []*v1.Span{
 		{SpanId: []byte{1, 2, 3}, ParentSpanId: []byte{1}, StartTimeUnixNano: 50},
@@ -65,21 +66,21 @@ func TestScanTraceByIDResponse(t *testing.T) {
 		want traceScan
 	}{
 		{name: "empty body", body: nil, want: traceScan{ok: true}},
-		{name: "v2 miss, only metrics", body: marshal(&tempopb.TraceByIDResponse{Metrics: metrics}), want: traceScan{ok: true}},
-		{name: "empty trace", body: marshal(&tempopb.TraceByIDResponse{Trace: &tempopb.Trace{}, Metrics: metrics}), want: traceScan{ok: true}},
+		{name: "v2 miss, only metrics", body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Metrics: metrics}), want: traceScan{ok: true}},
+		{name: "empty trace", body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: &tempopb.Trace{}, Metrics: metrics}), want: traceScan{ok: true}},
 		{
 			name: "partial status and message without trace",
-			body: marshal(&tempopb.TraceByIDResponse{Status: tempopb.PartialStatus_PARTIAL, Message: "too large", Metrics: metrics}),
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Status: tempopb.PartialStatus_PARTIAL, Message: "too large", Metrics: metrics}),
 			want: traceScan{ok: true, partial: true},
 		},
 		{
 			name: "trace without spans",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{}}}}),
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{}}}}),
 			want: traceScan{ok: true, found: true},
 		},
 		{
 			name: "spans of many resources and scopes",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: multi, Metrics: metrics}),
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: multi, Metrics: metrics}),
 			want: traceScan{
 				ok: true, found: true, spanCount: 4, minStart: 100,
 				spanIDs:   [][8]byte{idOf(1), idOf(2), idOf(3), idOf(4)},
@@ -88,7 +89,7 @@ func TestScanTraceByIDResponse(t *testing.T) {
 		},
 		{
 			name: "partial trace",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: multi, Status: tempopb.PartialStatus_PARTIAL}),
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: multi, Status: tempopb.PartialStatus_PARTIAL}),
 			want: traceScan{
 				ok: true, found: true, partial: true, spanCount: 4, minStart: 100,
 				spanIDs:   [][8]byte{idOf(1), idOf(2), idOf(3), idOf(4)},
@@ -97,12 +98,12 @@ func TestScanTraceByIDResponse(t *testing.T) {
 		},
 		{
 			name: "ids of the wrong length and zero parents are ignored",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: oddIDs}),
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: oddIDs}),
 			want: traceScan{ok: true, found: true, spanCount: 3, minStart: 50, spanIDs: [][8]byte{idOf(7)}},
 		},
 		{
 			name: "span without start time starts in 1970",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: []*v1.Span{
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: []*v1.Span{
 				{SpanId: spanID(1), StartTimeUnixNano: uint64(start.UnixNano())},
 				{SpanId: spanID(2)},
 			}}}}}}}),
@@ -110,7 +111,7 @@ func TestScanTraceByIDResponse(t *testing.T) {
 		},
 		{
 			name: "start time beyond int64",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: []*v1.Span{
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: []*v1.Span{
 				{SpanId: spanID(1), StartTimeUnixNano: math.MaxUint64},
 			}}}}}}}),
 			want: traceScan{ok: true, found: true, spanCount: 1, minStart: math.MaxUint64, spanIDs: [][8]byte{idOf(1)}},
@@ -119,7 +120,7 @@ func TestScanTraceByIDResponse(t *testing.T) {
 		{name: "unknown wire type", body: []byte{0x0b}, want: traceScan{found: true}},
 		{
 			name: "truncated",
-			body: marshal(&tempopb.TraceByIDResponse{Trace: multi})[:20],
+			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: multi})[:20],
 			want: traceScan{found: true},
 		},
 		{
