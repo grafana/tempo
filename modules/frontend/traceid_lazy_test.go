@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -439,21 +440,6 @@ func (q *lazyQuerier) searched() []string {
 }
 
 func TestTraceIDSharderLazySearch(t *testing.T) {
-	h := time.Hour
-
-	names := map[backend.UUID]string{}
-	ends := map[string]time.Time{}
-	var metas []*backend.BlockMeta
-	for _, b := range []struct {
-		name string
-		age  time.Duration
-	}{{"1h", h}, {"5h", 5 * h}, {"30h", 30 * h}, {"40h", 40 * h}, {"100h", 100 * h}, {"700h", 700 * h}} {
-		m := planBlock(b.name, b.age, h)
-		m.BlockID = backend.NewUUID()
-		names[m.BlockID] = b.name
-		ends[b.name] = m.EndTime
-		metas = append(metas, m)
-	}
 	all := []string{"100h", "1h", "30h", "40h", "5h", "700h"}
 	slices.Sort(all)
 
@@ -532,56 +518,70 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &TraceByIDConfig{
-				QueryShards:    10,
-				BlocksPerShard: 2,
-				LazySearch:     LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4},
-			}
-			if tc.cfg != nil {
-				tc.cfg(cfg)
-			}
-
-			q := &lazyQuerier{names: names, ends: ends, now: planNow, live: tc.live, external: tc.external, hit: func(block string) bool { return block == tc.hit }}
-			sharder := asyncTraceSharder{
-				next:         q,
-				cfg:          cfg,
-				reader:       &mockReader{metas: metas},
-				jobsPerQuery: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "jobs"}, []string{"op"}),
-				lazyMetrics:  newLazyMetrics(prometheus.NewRegistry()),
-				now:          func() time.Time { return planNow },
-			}
-			sharder.blockBoundaries = blockboundary.CreateBlockBoundaries(1)
-
-			ctx := user.InjectOrgID(context.Background(), "tenant")
-			httpReq := httptest.NewRequest("GET", "/api/traces/00000000000000000000000000000001"+tc.query, nil).WithContext(ctx)
-
-			resps, err := sharder.RoundTrip(pipeline.NewHTTPRequest(httpReq))
-			require.NoError(t, err)
-
-			traces := 0
-			for {
-				resp, done, err := resps.Next(ctx)
-				require.NoError(t, err)
-				if resp != nil {
-					body, err := io.ReadAll(resp.HTTPResponse().Body)
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				names := map[backend.UUID]string{}
+				ends := map[string]time.Time{}
+				var metas []*backend.BlockMeta
+				for _, name := range all {
+					age, err := time.ParseDuration(name)
 					require.NoError(t, err)
-					decoded := &tempopb.TraceByIDResponse{}
-					require.NoError(t, decoded.Unmarshal(body))
-					require.Equal(t, uint64(1), decoded.Metrics.InspectedBytes)
-					if decoded.Trace != nil {
-						traces++
+					m := &backend.BlockMeta{BlockID: backend.NewUUID(), StartTime: now.Add(-age - time.Hour), EndTime: now.Add(-age)}
+					names[m.BlockID] = name
+					ends[name] = m.EndTime
+					metas = append(metas, m)
+				}
+
+				cfg := &TraceByIDConfig{
+					QueryShards:    10,
+					BlocksPerShard: 2,
+					LazySearch:     LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4},
+				}
+				if tc.cfg != nil {
+					tc.cfg(cfg)
+				}
+
+				q := &lazyQuerier{names: names, ends: ends, now: now, live: tc.live, external: tc.external, hit: func(block string) bool { return block == tc.hit }}
+				sharder := asyncTraceSharder{
+					next:         q,
+					cfg:          cfg,
+					reader:       &mockReader{metas: metas},
+					jobsPerQuery: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "jobs"}, []string{"op"}),
+					lazyMetrics:  newLazyMetrics(prometheus.NewRegistry()),
+				}
+				sharder.blockBoundaries = blockboundary.CreateBlockBoundaries(1)
+
+				ctx := user.InjectOrgID(context.Background(), "tenant")
+				httpReq := httptest.NewRequest("GET", "/api/traces/00000000000000000000000000000001"+tc.query, nil).WithContext(ctx)
+
+				resps, err := sharder.RoundTrip(pipeline.NewHTTPRequest(httpReq))
+				require.NoError(t, err)
+
+				traces := 0
+				for {
+					resp, done, err := resps.Next(ctx)
+					require.NoError(t, err)
+					if resp != nil {
+						body, err := io.ReadAll(resp.HTTPResponse().Body)
+						require.NoError(t, err)
+						decoded := &tempopb.TraceByIDResponse{}
+						require.NoError(t, decoded.Unmarshal(body))
+						require.Equal(t, uint64(1), decoded.Metrics.InspectedBytes)
+						if decoded.Trace != nil {
+							traces++
+						}
+					}
+					if done {
+						break
 					}
 				}
-				if done {
-					break
-				}
-			}
 
-			require.Equal(t, tc.wantSearched, q.searched())
-			if tc.hit != "" || tc.live {
-				require.GreaterOrEqual(t, traces, 1)
-			}
-			require.GreaterOrEqual(t, q.lives, 1)
+				require.Equal(t, tc.wantSearched, q.searched())
+				if tc.hit != "" || tc.live {
+					require.GreaterOrEqual(t, traces, 1)
+				}
+				require.GreaterOrEqual(t, q.lives, 1)
+			})
 		})
 	}
 }

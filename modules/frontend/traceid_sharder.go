@@ -38,7 +38,6 @@ type asyncTraceSharder struct {
 	maxDynamicBlockShards int // 0 means uncapped
 	estimator             *jobcost.Estimator
 	lazyMetrics           *lazyMetrics
-	now                   func() time.Time
 }
 
 func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, reader tempodb.Reader, jobsPerQuery *prometheus.HistogramVec, lazyMetrics *lazyMetrics, estimator *jobcost.Estimator, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
@@ -70,7 +69,6 @@ func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, r
 			maxDynamicBlockShards: maxDynamicBlockShards,
 			estimator:             estimator,
 			lazyMetrics:           lazyMetrics,
-			now:                   time.Now,
 		}
 	})
 }
@@ -138,7 +136,7 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 	// ended by the planner
 	ctx, span := tracer.Start(parent.Context(), "frontend.LazyTraceByID")
 
-	now := s.now()
+	now := time.Now()
 	blocks := s.reader.TraceByIDBlockMetas(ctx, userID, time.Time{}, time.Time{})
 	if len(blocks) > 0 {
 		s.estimator.StartQuery(userID, jobcost.OpTraceByID)
