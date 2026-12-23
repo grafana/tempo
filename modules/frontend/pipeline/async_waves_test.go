@@ -70,6 +70,20 @@ func (p *fakePlanner) Observe(summary any) {
 	p.count++
 }
 
+// waitDone waits for Done and returns the number of waves and the error of Done.
+func (p *fakePlanner) waitDone(t *testing.T) (calls int, err error) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.done == 1
+	}, 5*time.Second, time.Millisecond)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls, p.doneErr
+}
+
 func newWaveRequests(ctx context.Context, n int) []Request {
 	reqs := make([]Request, 0, n)
 	for range n {
@@ -191,12 +205,8 @@ func TestAsyncWavesSendsPlannerError(t *testing.T) {
 	_, err := drain(ctx, t, NewAsyncWaves(ctx, 0, planner, okRoundTripper("x")))
 	require.ErrorIs(t, err, wantErr)
 
-	require.Eventually(t, func() bool {
-		planner.mu.Lock()
-		defer planner.mu.Unlock()
-		return planner.done == 1
-	}, 5*time.Second, time.Millisecond)
-	require.ErrorIs(t, planner.doneErr, wantErr)
+	_, doneErr := planner.waitDone(t)
+	require.ErrorIs(t, doneErr, wantErr)
 }
 
 func TestAsyncWavesStopsOnError(t *testing.T) {
@@ -211,15 +221,9 @@ func TestAsyncWavesStopsOnError(t *testing.T) {
 	_, err := drain(ctx, t, NewAsyncWaves(ctx, 0, planner, next))
 	require.ErrorIs(t, err, wantErr)
 
-	require.Eventually(t, func() bool {
-		planner.mu.Lock()
-		defer planner.mu.Unlock()
-		return planner.calls == 1 && planner.done == 1
-	}, 5*time.Second, time.Millisecond)
-
-	planner.mu.Lock()
-	defer planner.mu.Unlock()
-	require.ErrorIs(t, planner.doneErr, wantErr)
+	calls, doneErr := planner.waitDone(t)
+	require.Equal(t, 1, calls)
+	require.ErrorIs(t, doneErr, wantErr)
 }
 
 func TestAsyncWavesStopsWhenContextIsCancelled(t *testing.T) {
@@ -241,15 +245,9 @@ func TestAsyncWavesStopsWhenContextIsCancelled(t *testing.T) {
 	_, err := drain(context.Background(), t, resps)
 	require.Error(t, err)
 
-	require.Eventually(t, func() bool {
-		planner.mu.Lock()
-		defer planner.mu.Unlock()
-		return planner.calls == 1 && planner.done == 1
-	}, 5*time.Second, time.Millisecond)
-
-	planner.mu.Lock()
-	defer planner.mu.Unlock()
-	require.Error(t, planner.doneErr)
+	calls, doneErr := planner.waitDone(t)
+	require.Equal(t, 1, calls)
+	require.Error(t, doneErr)
 }
 
 func TestAsyncWavesDoesNotWaitForDelivery(t *testing.T) {
@@ -288,10 +286,7 @@ func TestAsyncWavesStopsWhenContextIsCancelledWhileWaitingForASlot(t *testing.T)
 
 	_, err := drain(context.Background(), t, resps)
 	require.Error(t, err)
-	require.Eventually(t, func() bool {
-		planner.mu.Lock()
-		defer planner.mu.Unlock()
-		return planner.done == 1
-	}, 5*time.Second, time.Millisecond)
+	_, doneErr := planner.waitDone(t)
+	require.ErrorIs(t, doneErr, context.Canceled)
 	require.Equal(t, int32(1), calls.Load())
 }

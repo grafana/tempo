@@ -34,8 +34,7 @@ type traceScan struct {
 	// found is set if the trace is not empty, or if the data can't be read.
 	found bool
 	// ok is false if the response could not be read completely. The rest is unreliable then.
-	ok bool
-	// partial is set if the trace was cut at the size limit.
+	ok      bool
 	partial bool
 
 	spanCount int

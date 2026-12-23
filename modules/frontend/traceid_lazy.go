@@ -61,14 +61,10 @@ type lazyMetrics struct {
 
 // lazySummary is what lazyTraceIDPlanner.Inspect found in a response.
 type lazySummary struct {
-	// stop is set if the query ends with this response.
-	stop bool
-	// hit is set if the response has a trace that counts.
-	hit bool
-	// unknown is set if the response can't tell the oldest part and the orphans.
-	unknown bool
-	// from is the oldest of the block starts of the job and the span starts.
-	from time.Time
+	stop    bool      // the query ends with this response
+	hit     bool      // the response has a trace that counts
+	unknown bool      // the response can't tell the oldest part and the orphans
+	from    time.Time // see oldestStart
 
 	spanIDs   [][8]byte
 	parentIDs [][8]byte
@@ -89,9 +85,8 @@ type lazySummary struct {
 // Orphan rule: while a found span has a parent that wasn't found, the stop rule is off. The search
 // goes on until the parent is found or all blocks are searched.
 type lazyTraceIDPlanner struct {
-	cfg     LazySearchConfig
-	metrics *lazyMetrics
-	// jobsPerQuery observes the number of jobs sent
+	cfg          LazySearchConfig
+	metrics      *lazyMetrics
 	jobsPerQuery prometheus.Observer
 	span         trace.Span
 

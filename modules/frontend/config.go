@@ -91,7 +91,6 @@ type TraceByIDConfig struct {
 	SLO              SLOConfig `yaml:",inline"`
 	ExternalEnabled  bool      `yaml:"external_enabled,omitempty"`
 
-	// LazySearch searches blocks newest first and stops early.
 	// EXPERIMENTAL: config and behavior may change.
 	LazySearch LazySearchConfig `yaml:"lazy_search,omitempty"`
 
@@ -102,11 +101,8 @@ type TraceByIDConfig struct {
 	SpanPruningEnabledByDefault bool `yaml:"span_pruning_enabled_by_default,omitempty"`
 }
 
-// LazySearchConfig configures the lazy search of trace by id requests without start and end.
-//
-// Blocks are searched in waves, newest first. The search ends when the blocks that are left are
-// older than SafetyWindow before the oldest part of the trace found. Spans older than that can be
-// missing, unless they are linked to a found span by parent ids. Queriers must be upgraded first.
+// LazySearchConfig configures the lazy search of trace by id requests without start and end, see
+// lazyTraceIDPlanner.
 type LazySearchConfig struct {
 	Enabled bool `yaml:"enabled,omitempty"`
 	// SafetyWindow is how far before the oldest part of the trace found the search continues.

@@ -33,62 +33,58 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
-func traceByIDResponseBody(t *testing.T, resp *tempopb.TraceByIDResponse) []byte {
-	t.Helper()
-	b, err := proto.Marshal(resp)
-	require.NoError(t, err)
-	return b
+var (
+	planNow = time.Unix(1_700_000_000, 0)
+	planCfg = LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
+)
+
+func okResponse(body []byte) shardResponse {
+	return shardResponse{resp: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}}
 }
 
-type planResponse struct{ res *http.Response }
-
-func (r planResponse) HTTPResponse() *http.Response { return r.res }
-func (r planResponse) RequestData() any             { return nil }
-func (r planResponse) IsMetadata() bool             { return false }
-
-func okResponse(body []byte) planResponse {
-	return planResponse{&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}}
+func statusResponse(status int) shardResponse {
+	return shardResponse{resp: &http.Response{StatusCode: status, Body: http.NoBody}}
 }
 
-func hitResponse(t *testing.T, spans ...testSpan) planResponse {
+func hitResponse(t *testing.T, spans ...testSpan) shardResponse {
 	t.Helper()
 	return okResponse(traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: testTrace(spans...)}))
 }
 
-func missResponse(t *testing.T) planResponse {
+func missResponse(t *testing.T) shardResponse {
 	t.Helper()
 	return okResponse(traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 10}}))
 }
 
-// planBlock is a block that ended age ago and lasted span.
-func planBlock(now time.Time, name string, age, span time.Duration) *backend.BlockMeta {
-	return &backend.BlockMeta{
-		TenantID:  name, // the name of the block in the test
-		StartTime: now.Add(-age - span),
-		EndTime:   now.Add(-age),
-	}
+// planBlock is a block named name that ended age ago and lasted span.
+func planBlock(name string, age, span time.Duration) *backend.BlockMeta {
+	return &backend.BlockMeta{TenantID: name, StartTime: planNow.Add(-age - span), EndTime: planNow.Add(-age)}
 }
 
 // planRun runs a planner like the scheduler does.
 type planRun struct {
 	t       *testing.T
-	now     time.Time
 	planner *lazyTraceIDPlanner
 	jobs    map[pipeline.Request][]*backend.BlockMeta
 	hit     func(blocks []*backend.BlockMeta, live bool) bool
-	// spans are the spans a request finds. By default one root span at the start of the oldest block, or now for the live job.
+	// spans are the spans a request finds. By default one root span at the start of the oldest block, or planNow for the live job.
 	spans func(blocks []*backend.BlockMeta, live bool) []testSpan
 }
 
-func newPlanRun(t *testing.T, cfg LazySearchConfig, now time.Time, blocks []*backend.BlockMeta, perJob int) *planRun {
-	r := &planRun{t: t, now: now, jobs: map[pipeline.Request][]*backend.BlockMeta{}}
-	r.planner = newLazyTraceIDPlanner(cfg, now, blocks)
+type planWave struct {
+	live   int
+	blocks [][]string
+}
+
+func newPlanRun(t *testing.T, blocks []*backend.BlockMeta, perJob int) *planRun {
+	r := &planRun{t: t, jobs: map[pipeline.Request][]*backend.BlockMeta{}}
+	r.planner = newLazyTraceIDPlanner(planCfg, planNow, blocks)
 	r.planner.metrics = newLazyMetrics(prometheus.NewRegistry())
 	r.planner.jobsPerQuery = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "jobs"})
 	r.planner.span = noop.Span{}
 	r.planner.buildLive = func() ([]pipeline.Request, error) {
 		req := pipeline.NewHTTPRequest(&http.Request{})
-		req.SetResponseData(lazyJob{oldestStart: now})
+		req.SetResponseData(lazyJob{oldestStart: planNow})
 		return []pipeline.Request{req}, nil
 	}
 	r.planner.buildBlocks = func(blocks []*backend.BlockMeta) (pipeline.Request, error) {
@@ -101,107 +97,101 @@ func newPlanRun(t *testing.T, cfg LazySearchConfig, now time.Time, blocks []*bac
 	return r
 }
 
-func (r *planRun) respond(req pipeline.Request, resp planResponse) {
+func (r *planRun) respond(req pipeline.Request, resp shardResponse) {
 	r.planner.Observe(r.planner.Inspect(req, resp))
 }
 
-// next plans a wave and responds to its jobs. It returns the names of its jobs, nil if the search is over.
-func (r *planRun) next() (live int, blocks [][]string) {
+// next plans a wave and responds to its jobs. It returns the names of its jobs, an empty wave if the search is over.
+func (r *planRun) next() planWave {
 	reqs, err := r.planner.NextWave()
 	require.NoError(r.t, err)
 
+	var w planWave
 	for _, req := range reqs {
 		blks, isBlocks := r.jobs[req]
 
-		var resp planResponse
+		resp := missResponse(r.t)
 		if r.hit != nil && r.hit(blks, !isBlocks) {
 			spans := []testSpan{{id: 1, start: r.oldestStart(blks, !isBlocks)}}
 			if r.spans != nil {
 				spans = r.spans(blks, !isBlocks)
 			}
 			resp = hitResponse(r.t, spans...)
-		} else {
-			resp = missResponse(r.t)
 		}
 		r.respond(req, resp)
 
 		if !isBlocks {
-			live++
+			w.live++
 			continue
 		}
 		names := make([]string, 0, len(blks))
 		for _, b := range blks {
 			names = append(names, b.TenantID)
 		}
-		blocks = append(blocks, names)
+		w.blocks = append(w.blocks, names)
 	}
-	return live, blocks
+	return w
+}
+
+// all runs the waves until the search is over.
+func (r *planRun) all() []planWave {
+	var waves []planWave
+	for w := r.next(); w.live > 0 || len(w.blocks) > 0; w = r.next() {
+		waves = append(waves, w)
+	}
+	return waves
 }
 
 func (r *planRun) oldestStart(blocks []*backend.BlockMeta, live bool) time.Time {
 	if live {
-		return r.now
+		return planNow
 	}
 	return lazyJobFromBlocks(blocks).oldestStart
 }
 
 func hitsBlocks(names ...string) func([]*backend.BlockMeta, bool) bool {
 	return func(blocks []*backend.BlockMeta, _ bool) bool {
-		for _, b := range blocks {
-			for _, n := range names {
-				if b.TenantID == n {
-					return true
-				}
-			}
-		}
-		return false
+		return slices.ContainsFunc(blocks, func(b *backend.BlockMeta) bool { return slices.Contains(names, b.TenantID) })
 	}
 }
 
 func TestLazyTraceIDPlanner(t *testing.T) {
 	var (
-		now = time.Unix(1_700_000_000, 0)
-		cfg = LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-		h   = time.Hour
+		h = time.Hour
 		// windows: 36h, 144h (6d), 576h (24d), 2304h
 		blocks = func() []*backend.BlockMeta {
 			return []*backend.BlockMeta{
-				planBlock(now, "20h", 20*h, h),
-				planBlock(now, "1h", 1*h, h),
-				planBlock(now, "40h", 40*h, h),
-				planBlock(now, "5h", 5*h, h),
-				planBlock(now, "30h", 30*h, h),
-				planBlock(now, "100h", 100*h, h),
-				planBlock(now, "200h", 200*h, h),
-				planBlock(now, "300h", 300*h, h),
-				planBlock(now, "700h", 700*h, h),
+				planBlock("20h", 20*h, h),
+				planBlock("1h", 1*h, h),
+				planBlock("40h", 40*h, h),
+				planBlock("5h", 5*h, h),
+				planBlock("30h", 30*h, h),
+				planBlock("100h", 100*h, h),
+				planBlock("200h", 200*h, h),
+				planBlock("300h", 300*h, h),
+				planBlock("700h", 700*h, h),
 			}
 		}
 	)
-
-	type wave struct {
-		live   int
-		blocks [][]string
-	}
 
 	tcs := []struct {
 		name   string
 		blocks []*backend.BlockMeta
 		hit    func([]*backend.BlockMeta, bool) bool
 		perJob int
-		want   []wave
+		want   []planWave
 	}{
 		{
 			name:   "no blocks",
 			blocks: nil,
 			perJob: 2,
-			want:   []wave{{live: 1}},
+			want:   []planWave{{live: 1}},
 		},
 		{
 			name:   "trace not found searches everything in growing waves",
 			blocks: blocks(),
 			perJob: 2,
-			want: []wave{
+			want: []planWave{
 				{live: 1, blocks: [][]string{{"1h", "5h"}, {"20h", "30h"}}},
 				{blocks: [][]string{{"40h", "100h"}}},
 				{blocks: [][]string{{"200h", "300h"}}},
@@ -214,7 +204,7 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 			hit:    hitsBlocks("5h"),
 			perJob: 2,
 			// the block of 5h started 6h ago, so the search goes on up to 30h ago. 40h ended before that.
-			want: []wave{
+			want: []planWave{
 				{live: 1, blocks: [][]string{{"1h", "5h"}, {"20h", "30h"}}},
 			},
 		},
@@ -224,7 +214,7 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 			hit:    hitsBlocks("30h"),
 			perJob: 2,
 			// the block of 30h started 31h ago, so the search goes on up to 55h ago. 40h is in, 100h is out.
-			want: []wave{
+			want: []planWave{
 				{live: 1, blocks: [][]string{{"1h", "5h"}, {"20h", "30h"}}},
 				{blocks: [][]string{{"40h"}}},
 			},
@@ -237,7 +227,7 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 			},
 			perJob: 2,
 			// wave 0 is sent before the live job answers
-			want: []wave{
+			want: []planWave{
 				{live: 1, blocks: [][]string{{"1h", "5h"}, {"20h", "30h"}}},
 			},
 		},
@@ -247,7 +237,7 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 			hit:    hitsBlocks("100h"),
 			perJob: 2,
 			// 100h started 101h ago, so the search goes on up to 77h ago. 200h and 300h ended before that
-			want: []wave{
+			want: []planWave{
 				{live: 1, blocks: [][]string{{"1h", "5h"}, {"20h", "30h"}}},
 				{blocks: [][]string{{"40h", "100h"}}},
 			},
@@ -255,14 +245,14 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 		{
 			name: "hits closer than the safety window to each other extend the search",
 			blocks: []*backend.BlockMeta{
-				planBlock(now, "140h", 140*h, h),
-				planBlock(now, "160h", 160*h, h),
-				planBlock(now, "180h", 180*h, h),
-				planBlock(now, "300h", 300*h, h),
+				planBlock("140h", 140*h, h),
+				planBlock("160h", 160*h, h),
+				planBlock("180h", 180*h, h),
+				planBlock("300h", 300*h, h),
 			},
 			hit:    hitsBlocks("140h", "160h"),
 			perJob: 2,
-			want: []wave{
+			want: []planWave{
 				{live: 1},
 				{blocks: [][]string{{"140h"}}},
 				// 140h started 141h ago, the search goes on up to 165h ago
@@ -274,23 +264,23 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 		{
 			name: "blocks without end or from the future are searched first",
 			blocks: []*backend.BlockMeta{
-				planBlock(now, "1h", h, h),
-				{TenantID: "noend", StartTime: now.Add(-5 * h)},
-				{TenantID: "future", StartTime: now.Add(-h), EndTime: now.Add(time.Hour)},
+				planBlock("1h", h, h),
+				{TenantID: "noend", StartTime: planNow.Add(-5 * h)},
+				{TenantID: "future", StartTime: planNow.Add(-h), EndTime: planNow.Add(time.Hour)},
 			},
 			perJob: 5,
-			want:   []wave{{live: 1, blocks: [][]string{{"noend", "future", "1h"}}}},
+			want:   []planWave{{live: 1, blocks: [][]string{{"noend", "future", "1h"}}}},
 		},
 		{
 			name: "a hit in a block without start can be from any time",
 			blocks: []*backend.BlockMeta{
-				{TenantID: "nostart", EndTime: now.Add(-5 * h)},
-				planBlock(now, "100h", 100*h, h),
-				planBlock(now, "700h", 700*h, h),
+				{TenantID: "nostart", EndTime: planNow.Add(-5 * h)},
+				planBlock("100h", 100*h, h),
+				planBlock("700h", 700*h, h),
 			},
 			hit:    hitsBlocks("nostart"),
 			perJob: 5,
-			want: []wave{
+			want: []planWave{
 				{live: 1, blocks: [][]string{{"nostart"}}},
 				{blocks: [][]string{{"100h"}}},
 				{blocks: [][]string{{"700h"}}},
@@ -299,14 +289,14 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 		{
 			name: "a hit in a long block extends the search from its start",
 			blocks: []*backend.BlockMeta{
-				planBlock(now, "50h long", 50*h, 100*h),
-				planBlock(now, "170h", 170*h, h),
-				planBlock(now, "300h", 300*h, h),
+				planBlock("50h long", 50*h, 100*h),
+				planBlock("170h", 170*h, h),
+				planBlock("300h", 300*h, h),
 			},
 			hit:    hitsBlocks("50h long"),
 			perJob: 5,
 			// the long block started 150h ago, the search goes on up to 174h ago
-			want: []wave{
+			want: []planWave{
 				{live: 1},
 				{blocks: [][]string{{"50h long"}}},
 				{blocks: [][]string{{"170h"}}},
@@ -315,10 +305,10 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 		{
 			name: "windows without blocks are skipped after the first wave",
 			blocks: []*backend.BlockMeta{
-				planBlock(now, "700h", 700*h, h),
+				planBlock("700h", 700*h, h),
 			},
 			perJob: 5,
-			want: []wave{
+			want: []planWave{
 				{live: 1},
 				{blocks: [][]string{{"700h"}}},
 			},
@@ -327,68 +317,19 @@ func TestLazyTraceIDPlanner(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			run := newPlanRun(t, cfg, now, tc.blocks, tc.perJob)
+			run := newPlanRun(t, tc.blocks, tc.perJob)
 			run.hit = tc.hit
-
-			var got []wave
-			for {
-				live, blocks := run.next()
-				if live == 0 && len(blocks) == 0 {
-					break
-				}
-				got = append(got, wave{live: live, blocks: blocks})
-			}
-			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.want, run.all())
 		})
 	}
-}
-
-func TestLazyTraceIDPlannerStopsOnUnexpectedStatus(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-
-	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests, http.StatusUnprocessableEntity} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			run := newPlanRun(t, cfg, now, []*backend.BlockMeta{planBlock(now, "1h", time.Hour, time.Hour), planBlock(now, "700h", 700*time.Hour, time.Hour)}, 5)
-
-			reqs, err := run.planner.NextWave()
-			require.NoError(t, err)
-			require.NotEmpty(t, reqs)
-			for _, req := range reqs {
-				run.respond(req, planResponse{&http.Response{StatusCode: status, Body: http.NoBody}})
-			}
-
-			reqs, err = run.planner.NextWave()
-			require.NoError(t, err)
-			require.Empty(t, reqs)
-		})
-	}
-}
-
-func TestLazyTraceIDPlannerNotFoundResponse(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-	run := newPlanRun(t, cfg, now, []*backend.BlockMeta{planBlock(now, "1h", time.Hour, time.Hour), planBlock(now, "700h", 700*time.Hour, time.Hour)}, 5)
-
-	reqs, err := run.planner.NextWave()
-	require.NoError(t, err)
-	for _, req := range reqs {
-		run.respond(req, planResponse{&http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}})
-	}
-	require.False(t, run.planner.hit)
-
-	reqs, err = run.planner.NextWave()
-	require.NoError(t, err)
-	require.NotEmpty(t, reqs)
 }
 
 func TestLazyTraceIDPlannerWindowStart(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	p := &lazyTraceIDPlanner{cfg: LazySearchConfig{SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}, now: now}
+	p := &lazyTraceIDPlanner{cfg: planCfg, now: planNow}
 
-	require.Equal(t, now.Add(-36*time.Hour), p.windowStart(0))
-	require.Equal(t, now.Add(-144*time.Hour), p.windowStart(1))
-	require.Equal(t, now.Add(-576*time.Hour), p.windowStart(2))
+	require.Equal(t, planNow.Add(-36*time.Hour), p.windowStart(0))
+	require.Equal(t, planNow.Add(-144*time.Hour), p.windowStart(1))
+	require.Equal(t, planNow.Add(-576*time.Hour), p.windowStart(2))
 	require.True(t, p.windowStart(1000).IsZero())
 }
 
@@ -428,11 +369,10 @@ func TestLazySearchConfigValidate(t *testing.T) {
 
 // lazyQuerier fakes the queriers. It finds the trace in the blocks it is told to.
 type lazyQuerier struct {
-	names map[backend.UUID]string // block names by id
-	ends  map[string]time.Time    // end of the blocks by name
-	hit   func(block string) bool
-	live  bool // the live-stores have the trace
-	// external is set if the external backend has the trace
+	names    map[backend.UUID]string // block names by id
+	ends     map[string]time.Time    // end of the blocks by name
+	hit      func(block string) bool
+	live     bool
 	external bool
 	now      time.Time
 
@@ -499,10 +439,7 @@ func (q *lazyQuerier) searched() []string {
 }
 
 func TestTraceIDSharderLazySearch(t *testing.T) {
-	var (
-		now = time.Unix(1_700_000_000, 0)
-		h   = time.Hour
-	)
+	h := time.Hour
 
 	names := map[backend.UUID]string{}
 	ends := map[string]time.Time{}
@@ -511,7 +448,7 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 		name string
 		age  time.Duration
 	}{{"1h", h}, {"5h", 5 * h}, {"30h", 30 * h}, {"40h", 40 * h}, {"100h", 100 * h}, {"700h", 700 * h}} {
-		m := planBlock(now, b.name, b.age, h)
+		m := planBlock(b.name, b.age, h)
 		m.BlockID = backend.NewUUID()
 		names[m.BlockID] = b.name
 		ends[b.name] = m.EndTime
@@ -604,14 +541,14 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 				tc.cfg(cfg)
 			}
 
-			q := &lazyQuerier{names: names, ends: ends, now: now, live: tc.live, external: tc.external, hit: func(block string) bool { return block == tc.hit }}
+			q := &lazyQuerier{names: names, ends: ends, now: planNow, live: tc.live, external: tc.external, hit: func(block string) bool { return block == tc.hit }}
 			sharder := asyncTraceSharder{
 				next:         q,
 				cfg:          cfg,
 				reader:       &mockReader{metas: metas},
 				jobsPerQuery: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "jobs"}, []string{"op"}),
 				lazyMetrics:  newLazyMetrics(prometheus.NewRegistry()),
-				now:          func() time.Time { return now },
+				now:          func() time.Time { return planNow },
 			}
 			sharder.blockBoundaries = blockboundary.CreateBlockBoundaries(1)
 
@@ -650,10 +587,9 @@ func TestTraceIDSharderLazySearch(t *testing.T) {
 }
 
 func TestLazyTraceIDPlannerInspectKeepsBody(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	run := newPlanRun(t, LazySearchConfig{SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}, now, nil, 5)
+	run := newPlanRun(t, nil, 5)
 
-	body := traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: testTrace(testSpan{id: 1, start: now}), Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 7}})
+	body := traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: testTrace(testSpan{id: 1, start: planNow}), Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 7}})
 	resp := okResponse(body)
 	summary := run.planner.Inspect(pipeline.NewHTTPRequest(&http.Request{}), resp)
 	require.True(t, summary.(lazySummary).hit)
@@ -664,12 +600,11 @@ func TestLazyTraceIDPlannerInspectKeepsBody(t *testing.T) {
 }
 
 func TestLazyTraceIDPlannerInspectReadError(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	run := newPlanRun(t, LazySearchConfig{SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}, now, nil, 5)
+	run := newPlanRun(t, nil, 5)
 
 	wantErr := errors.New("boom")
 	res := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(&failingReader{err: wantErr}), ContentLength: -1}
-	resp := planResponse{res}
+	resp := shardResponse{resp: res}
 	summary := run.planner.Inspect(pipeline.NewHTTPRequest(&http.Request{}), resp)
 	require.True(t, summary.(lazySummary).stop)
 
@@ -678,51 +613,55 @@ func TestLazyTraceIDPlannerInspectReadError(t *testing.T) {
 }
 
 func TestLazyTraceIDPlannerInspectSummary(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
 	h := time.Hour
-	run := newPlanRun(t, LazySearchConfig{SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}, now, nil, 5)
+	run := newPlanRun(t, nil, 5)
 
-	blockJob := lazyJob{oldestStart: now.Add(-10 * h)}
-	live := lazyJob{oldestStart: now}
+	blockJob := lazyJob{oldestStart: planNow.Add(-10 * h)}
+	live := lazyJob{oldestStart: planNow}
 
-	partial := okResponse(traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: testTrace(testSpan{id: 1, start: now}), Status: tempopb.PartialStatus_PARTIAL}))
+	partial := okResponse(traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: testTrace(testSpan{id: 1, start: planNow}), Status: tempopb.PartialStatus_PARTIAL}))
 	garbage := okResponse([]byte{0x0b})
-	empty := planResponse{&http.Response{StatusCode: http.StatusOK, Body: http.NoBody}}
-	v1TooLarge := planResponse{&http.Response{StatusCode: http.StatusUnprocessableEntity, Body: http.NoBody}}
-	v1Miss := planResponse{&http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}}
 
 	tcs := []struct {
 		name string
 		job  lazyJob
-		resp planResponse
+		resp shardResponse
 		want lazySummary
 	}{
 		{name: "v2 miss", job: blockJob, resp: missResponse(t), want: lazySummary{}},
-		{name: "v1 miss", job: blockJob, resp: v1Miss, want: lazySummary{}},
-		{name: "v1 trace too large", job: blockJob, resp: v1TooLarge, want: lazySummary{stop: true}},
+		{name: "v1 miss", job: blockJob, resp: statusResponse(http.StatusNotFound), want: lazySummary{}},
+		{name: "v1 trace too large", job: blockJob, resp: statusResponse(http.StatusUnprocessableEntity), want: lazySummary{stop: true}},
+		{name: "server error", job: blockJob, resp: statusResponse(http.StatusInternalServerError), want: lazySummary{stop: true}},
+		{name: "too many requests", job: blockJob, resp: statusResponse(http.StatusTooManyRequests), want: lazySummary{stop: true}},
 		{
 			name: "span older than the blocks",
 			job:  blockJob,
-			resp: hitResponse(t, testSpan{id: 1, start: now.Add(-50 * h)}, testSpan{id: 2, parent: 1, start: now.Add(-40 * h)}),
-			want: lazySummary{hit: true, from: now.Add(-50 * h), spanIDs: [][8]byte{[8]byte(spanID(1)), [8]byte(spanID(2))}, parentIDs: [][8]byte{[8]byte(spanID(1))}},
+			resp: hitResponse(t, testSpan{id: 1, start: planNow.Add(-50 * h)}, testSpan{id: 2, parent: 1, start: planNow.Add(-40 * h)}),
+			want: lazySummary{hit: true, from: planNow.Add(-50 * h), spanIDs: [][8]byte{[8]byte(spanID(1)), [8]byte(spanID(2))}, parentIDs: [][8]byte{[8]byte(spanID(1))}},
 		},
 		{
 			name: "blocks older than the spans",
 			job:  blockJob,
-			resp: hitResponse(t, testSpan{id: 1, start: now.Add(-5 * h)}),
-			want: lazySummary{hit: true, from: now.Add(-10 * h), spanIDs: [][8]byte{[8]byte(spanID(1))}},
+			resp: hitResponse(t, testSpan{id: 1, start: planNow.Add(-5 * h)}),
+			want: lazySummary{hit: true, from: planNow.Add(-10 * h), spanIDs: [][8]byte{[8]byte(spanID(1))}},
 		},
 		{
 			name: "live job counts the spans only",
 			job:  live,
-			resp: hitResponse(t, testSpan{id: 1, start: now.Add(-5 * h)}),
-			want: lazySummary{hit: true, from: now.Add(-5 * h), spanIDs: [][8]byte{[8]byte(spanID(1))}},
+			resp: hitResponse(t, testSpan{id: 1, start: planNow.Add(-5 * h)}),
+			want: lazySummary{hit: true, from: planNow.Add(-5 * h), spanIDs: [][8]byte{[8]byte(spanID(1))}},
 		},
 		{
 			name: "live job without spans is as recent as it gets",
 			job:  live,
 			resp: okResponse(traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{}}}})),
-			want: lazySummary{hit: true, from: now},
+			want: lazySummary{hit: true, from: planNow},
+		},
+		{
+			name: "live job with a span from the future is as recent as it gets",
+			job:  live,
+			resp: hitResponse(t, testSpan{id: 1, start: planNow.Add(100 * 365 * 24 * h)}),
+			want: lazySummary{hit: true, from: planNow, spanIDs: [][8]byte{[8]byte(spanID(1))}},
 		},
 		{
 			name: "span without start is from 1970",
@@ -732,8 +671,8 @@ func TestLazyTraceIDPlannerInspectSummary(t *testing.T) {
 		},
 		{name: "partial trace", job: blockJob, resp: partial, want: lazySummary{hit: true, unknown: true, from: blockJob.oldestStart}},
 		{name: "unreadable", job: blockJob, resp: garbage, want: lazySummary{hit: true, unknown: true, from: blockJob.oldestStart}},
-		{name: "no body", job: live, resp: empty, want: lazySummary{}},
-		{name: "external job never counts", job: lazyJob{external: true}, resp: hitResponse(t, testSpan{id: 1, start: now}), want: lazySummary{}},
+		{name: "empty body is a miss", job: live, resp: statusResponse(http.StatusOK), want: lazySummary{}},
+		{name: "external job never counts", job: lazyJob{external: true}, resp: hitResponse(t, testSpan{id: 1, start: planNow}), want: lazySummary{}},
 	}
 
 	for _, tc := range tcs {
@@ -752,9 +691,7 @@ func TestLazyTraceIDPlannerInspectSummary(t *testing.T) {
 
 func TestLazyTraceIDPlannerSpans(t *testing.T) {
 	var (
-		now = time.Unix(1_700_000_000, 0)
-		cfg = LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-		h   = time.Hour
+		h = time.Hour
 		// windows: 36h, 144h (6d), 576h (24d), 2304h
 		ages = map[string]time.Duration{"5h": 5 * h, "40h": 40 * h, "100h": 100 * h, "200h": 200 * h, "300h": 300 * h, "700h": 700 * h}
 	)
@@ -762,12 +699,12 @@ func TestLazyTraceIDPlannerSpans(t *testing.T) {
 	blocks := func() []*backend.BlockMeta {
 		var out []*backend.BlockMeta
 		for name, age := range ages {
-			out = append(out, planBlock(now, name, age, h))
+			out = append(out, planBlock(name, age, h))
 		}
 		return out
 	}
 	// startOf is the start of a block, and so of the spans that are ingested into it
-	startOf := func(name string) time.Time { return now.Add(-ages[name] - h) }
+	startOf := func(name string) time.Time { return planNow.Add(-ages[name] - h) }
 
 	// hits maps block names to the spans that are found in the block
 	type hits map[string][]testSpan
@@ -807,7 +744,7 @@ func TestLazyTraceIDPlannerSpans(t *testing.T) {
 		},
 		{
 			name: "a long running parent: the search goes back to its start",
-			hits: hits{"5h": {{id: 1, start: now.Add(-300 * h)}}},
+			hits: hits{"5h": {{id: 1, start: planNow.Add(-300 * h)}}},
 			// the parent started 300h ago, the search goes on up to 324h ago. 700h ended before that.
 			want: []string{"5h", "100h 40h", "200h 300h"},
 		},
@@ -818,14 +755,14 @@ func TestLazyTraceIDPlannerSpans(t *testing.T) {
 		},
 		{
 			name: "a span from the future doesn't change the search",
-			hits: hits{"5h": {{id: 1, start: now.Add(1000 * h)}}},
+			hits: hits{"5h": {{id: 1, start: planNow.Add(1000 * h)}}},
 			want: []string{"5h"},
 		},
 		{
 			name: "a start time that is too late for its children is not covered",
 			// the parent claims to start 2h ago, but its child was ingested 100h ago
 			hits: hits{
-				"5h":   {{id: 1, start: now.Add(-2 * h)}},
+				"5h":   {{id: 1, start: planNow.Add(-2 * h)}},
 				"100h": {{id: 2, parent: 1, start: startOf("100h")}},
 			},
 			want: []string{"5h"},
@@ -851,7 +788,7 @@ func TestLazyTraceIDPlannerSpans(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			run := newPlanRun(t, cfg, now, blocks(), 1)
+			run := newPlanRun(t, blocks(), 1)
 			run.hit = func(blks []*backend.BlockMeta, _ bool) bool {
 				return len(blockSpans(tc.hits, blks)) > 0
 			}
@@ -860,16 +797,8 @@ func TestLazyTraceIDPlannerSpans(t *testing.T) {
 			}
 
 			var got []string
-			for {
-				live, waves := run.next()
-				if live == 0 && len(waves) == 0 {
-					break
-				}
-
-				var names []string
-				for _, w := range waves {
-					names = append(names, w...)
-				}
+			for _, w := range run.all() {
+				names := slices.Concat(w.blocks...)
 				slices.Sort(names)
 				got = append(got, strings.Join(names, " "))
 			}
@@ -886,26 +815,21 @@ func blockSpans(hits map[string][]testSpan, blocks []*backend.BlockMeta) []testS
 	return out
 }
 
-// The response order doesn't change the result.
 func TestLazyTraceIDPlannerResponseOrder(t *testing.T) {
-	var (
-		now = time.Unix(1_700_000_000, 0)
-		cfg = LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-		h   = time.Hour
-	)
+	h := time.Hour
 
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reverse=%v", reverse), func(t *testing.T) {
-			blocks := []*backend.BlockMeta{planBlock(now, "child", 5*h, h), planBlock(now, "parent", 10*h, h), planBlock(now, "old", 100*h, h)}
-			run := newPlanRun(t, cfg, now, blocks, 1)
+			blocks := []*backend.BlockMeta{planBlock("child", 5*h, h), planBlock("parent", 10*h, h), planBlock("old", 100*h, h)}
+			run := newPlanRun(t, blocks, 1)
 
 			reqs, err := run.planner.NextWave()
 			require.NoError(t, err)
 			require.Len(t, reqs, 3) // live, child, parent
 
-			resps := map[string]planResponse{
-				"child":  hitResponse(t, testSpan{id: 2, parent: 1, start: now.Add(-6 * h)}),
-				"parent": hitResponse(t, testSpan{id: 1, start: now.Add(-11 * h)}),
+			resps := map[string]shardResponse{
+				"child":  hitResponse(t, testSpan{id: 2, parent: 1, start: planNow.Add(-6 * h)}),
+				"parent": hitResponse(t, testSpan{id: 1, start: planNow.Add(-11 * h)}),
 			}
 			if reverse {
 				slices.Reverse(reqs)
@@ -929,13 +853,11 @@ func TestLazyTraceIDPlannerResponseOrder(t *testing.T) {
 }
 
 func TestLazyTraceIDPlannerCapsTrackedSpans(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-	run := newPlanRun(t, cfg, now, []*backend.BlockMeta{planBlock(now, "5h", 5*time.Hour, time.Hour), planBlock(now, "700h", 700*time.Hour, time.Hour)}, 5)
+	run := newPlanRun(t, []*backend.BlockMeta{planBlock("5h", 5*time.Hour, time.Hour), planBlock("700h", 700*time.Hour, time.Hour)}, 5)
 
-	run.planner.Observe(lazySummary{hit: true, from: now.Add(-6 * time.Hour), spanIDs: ids(0, lazyMaxTrackedSpans)})
+	run.planner.Observe(lazySummary{hit: true, from: planNow.Add(-6 * time.Hour), spanIDs: ids(0, lazyMaxTrackedSpans)})
 	require.False(t, run.planner.unknown)
-	run.planner.Observe(lazySummary{hit: true, from: now.Add(-6 * time.Hour), spanIDs: ids(lazyMaxTrackedSpans, 1)})
+	run.planner.Observe(lazySummary{hit: true, from: planNow.Add(-6 * time.Hour), spanIDs: ids(lazyMaxTrackedSpans, 1)})
 	require.True(t, run.planner.unknown)
 	require.True(t, run.planner.hasOrphans())
 	require.Nil(t, run.planner.seen)
@@ -960,12 +882,10 @@ func ids(from, n int) [][8]byte {
 }
 
 func TestLazyTraceIDPlannerBuildError(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
 	wantErr := errors.New("cannot build")
 
 	t.Run("live", func(t *testing.T) {
-		run := newPlanRun(t, cfg, now, nil, 5)
+		run := newPlanRun(t, nil, 5)
 		run.planner.buildLive = func() ([]pipeline.Request, error) { return nil, wantErr }
 
 		_, err := run.planner.NextWave()
@@ -973,7 +893,7 @@ func TestLazyTraceIDPlannerBuildError(t *testing.T) {
 	})
 
 	t.Run("blocks", func(t *testing.T) {
-		run := newPlanRun(t, cfg, now, []*backend.BlockMeta{planBlock(now, "5h", 5*time.Hour, time.Hour)}, 5)
+		run := newPlanRun(t, []*backend.BlockMeta{planBlock("5h", 5*time.Hour, time.Hour)}, 5)
 		run.planner.buildBlocks = func([]*backend.BlockMeta) (pipeline.Request, error) { return nil, wantErr }
 
 		_, err := run.planner.NextWave()
@@ -982,13 +902,9 @@ func TestLazyTraceIDPlannerBuildError(t *testing.T) {
 }
 
 func TestLazyTraceIDPlannerEndReason(t *testing.T) {
-	var (
-		now = time.Unix(1_700_000_000, 0)
-		cfg = LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-		h   = time.Hour
-	)
+	h := time.Hour
 	blocks := func() []*backend.BlockMeta {
-		return []*backend.BlockMeta{planBlock(now, "5h", 5*h, h), planBlock(now, "100h", 100*h, h), planBlock(now, "700h", 700*h, h)}
+		return []*backend.BlockMeta{planBlock("5h", 5*h, h), planBlock("100h", 100*h, h), planBlock("700h", 700*h, h)}
 	}
 
 	tcs := []struct {
@@ -1010,14 +926,14 @@ func TestLazyTraceIDPlannerEndReason(t *testing.T) {
 			name: "orphans",
 			hit:  hitsBlocks("5h"),
 			spans: func([]*backend.BlockMeta, bool) []testSpan {
-				return []testSpan{{id: 2, parent: 1, start: now.Add(-6 * h)}}
+				return []testSpan{{id: 2, parent: 1, start: planNow.Add(-6 * h)}}
 			},
 			want: lazyEndOrphansUnresolved,
 		},
 		{
 			name:  "trace as old as the retention",
 			hit:   hitsBlocks("5h"),
-			spans: func([]*backend.BlockMeta, bool) []testSpan { return []testSpan{{id: 1, start: now.Add(-700 * h)}} },
+			spans: func([]*backend.BlockMeta, bool) []testSpan { return []testSpan{{id: 1, start: planNow.Add(-700 * h)}} },
 			want:  lazyEndExhausted,
 		},
 		{name: "error", stop: true, want: lazyEndError},
@@ -1039,22 +955,19 @@ func TestLazyTraceIDPlannerEndReason(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			run := newPlanRun(t, cfg, now, blocks(), 1)
+			run := newPlanRun(t, blocks(), 1)
 			run.hit, run.spans = tc.hit, tc.spans
 
-			if tc.stop {
+			switch {
+			case tc.stop:
 				reqs, err := run.planner.NextWave()
 				require.NoError(t, err)
-				run.respond(reqs[0], planResponse{&http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}})
-			}
-			for {
-				live, waves := run.next()
-				if live == 0 && len(waves) == 0 {
-					break
-				}
-				if tc.doneErr != nil {
-					break
-				}
+				run.respond(reqs[0], statusResponse(http.StatusInternalServerError))
+				require.Empty(t, run.all())
+			case tc.doneErr != nil:
+				run.next()
+			default:
+				run.all()
 			}
 			run.planner.Done(tc.doneErr)
 
@@ -1064,45 +977,22 @@ func TestLazyTraceIDPlannerEndReason(t *testing.T) {
 	}
 }
 
-// Blocks with an end that is older than the largest window are searched as well.
 func TestLazyTraceIDPlannerBlocksOlderThanTheLargestWindow(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
 	ancient := time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	blocks := []*backend.BlockMeta{
-		planBlock(now, "700h", 700*time.Hour, time.Hour),
+		planBlock("700h", 700*time.Hour, time.Hour),
 		{TenantID: "ancient", StartTime: ancient.Add(-time.Hour), EndTime: ancient},
 	}
-	run := newPlanRun(t, cfg, now, blocks, 5)
+	run := newPlanRun(t, blocks, 5)
 
-	done := make(chan [][]string)
-	go func() {
-		var got [][]string
-		for {
-			live, waves := run.next()
-			if live == 0 && len(waves) == 0 {
-				break
-			}
-			got = append(got, waves...)
-		}
-		done <- got
-	}()
+	done := make(chan []planWave)
+	go func() { done <- run.all() }()
 
 	select {
 	case got := <-done:
-		require.Equal(t, [][]string{{"700h"}, {"ancient"}}, got)
+		require.Equal(t, []planWave{{live: 1}, {blocks: [][]string{{"700h"}}}, {blocks: [][]string{{"ancient"}}}}, got)
 	case <-time.After(10 * time.Second):
 		t.Fatal("the planner does not end")
 	}
-}
-
-func TestLazyTraceIDPlannerFutureSpanIsClamped(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
-	planner := newLazyTraceIDPlanner(cfg, now, nil)
-
-	// a live job that has a span from the future: nothing is more recent than now, or the search ends at once
-	future := uint64(now.Add(100 * 365 * 24 * time.Hour).UnixNano())
-	require.True(t, planner.oldestStart(lazyJob{oldestStart: now}, traceScan{spanCount: 1, minStart: future}).Equal(now))
 }

@@ -14,7 +14,7 @@ issues: [8689]
 
 # (Optional) Additional lines rendered under the note. Use a pipe (|) for multiline text.
 subtext: |
-  Searches the newest blocks first and stops early. Disabled by default. Spans more than `safety_window` older than the oldest span found can be missing. Upgrade the queriers before the query-frontends.
+  Spans more than `safety_window` older than the oldest span found can be missing. Upgrade the queriers before the query-frontends.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".
 user: stoewer
