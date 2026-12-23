@@ -170,20 +170,7 @@ func BenchmarkCacheKeyForJob(b *testing.B) {
 }
 
 func TestWithArrayFetchSalt(t *testing.T) {
-	tcs := []struct {
-		name       string
-		hash       uint64
-		arrayFetch bool
-		changed    bool
-	}{
-		{name: "off", hash: 42, arrayFetch: false, changed: false},
-		{name: "on", hash: 42, arrayFetch: true, changed: true},
-		{name: "uncacheable", hash: 0, arrayFetch: true, changed: false},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
-			got := withArrayFetchSalt(tc.hash, tc.arrayFetch)
-			require.Equal(t, tc.changed, got != tc.hash)
-		})
-	}
+	require.Equal(t, uint64(42), withArrayFetchSalt(42, false))
+	require.NotEqual(t, uint64(42), withArrayFetchSalt(42, true))
+	require.Zero(t, withArrayFetchSalt(0, true), "0 marks a query as not cacheable")
 }
