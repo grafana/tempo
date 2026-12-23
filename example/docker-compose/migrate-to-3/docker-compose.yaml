@@ -23,7 +23,7 @@ services:
   # =========================================================================
 
   rustfs:
-    image: rustfs/rustfs:1.0.7
+    image: rustfs/rustfs:1.1.0
     environment:
       - RUSTFS_ACCESS_KEY=tempo
       - RUSTFS_SECRET_KEY=supersecret
