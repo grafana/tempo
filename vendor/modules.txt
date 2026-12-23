@@ -1089,7 +1089,7 @@ github.com/lufia/plan9stats
 ## explicit; go 1.18
 github.com/magefile/mage/mg
 github.com/magefile/mage/sh
-# github.com/mark3labs/mcp-go v1.9.0
+# github.com/mark3labs/mcp-go v1.10.0
 ## explicit; go 1.25.5
 github.com/mark3labs/mcp-go/client
 github.com/mark3labs/mcp-go/client/transport
