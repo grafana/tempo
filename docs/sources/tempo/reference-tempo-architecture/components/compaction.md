@@ -125,6 +125,7 @@ The duration histogram measures elapsed time from job creation to completion, no
 The Tempo mixin ships a pre-built Grafana dashboard, **Tempo - Backend Work**, that covers:
 
 - Blocklist length and poll duration
+- Compactor health tables that show how long it has been since the backend-scheduler applied a successful compaction or retention job, and since each backend-worker finished a job, with a status of **Ok**, **Delayed**, **Late**, **Very late**, **Idle**, or **Unknown**. These tables use the `last_successful_job_timestamp_seconds` gauges.
 - Active, completed, failed, and retried job counts
 - Compaction throughput (objects written, bytes written, blocks compacted)
 - Outstanding blocks per tenant

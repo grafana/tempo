@@ -9,7 +9,7 @@
 
   _config+:: {
     kafka_cluster_id: 'zH1GDqcNTzGMDCXm5VZQdg',
-    kafka_image: 'confluentinc/cp-kafka:latest',
+    kafka_image: 'confluentinc/cp-kafka:8.4.1',
     kafka_broker_id: 1,
     kafka_num_partitions: 100,
   },

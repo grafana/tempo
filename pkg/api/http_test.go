@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gorilla/mux"
 	spanpruningprocessor "github.com/open-telemetry/opentelemetry-collector-contrib/processor/spanpruningprocessor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1593,4 +1594,17 @@ func TestClampDateRangeReq(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestParseTraceIDRejectsZero(t *testing.T) {
+	for _, id := range []string{"0", "00", "00000000000000000000000000000000"} {
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/api/traces/"+id, nil), map[string]string{urlParamTraceID: id})
+		_, err := ParseTraceID(r)
+		require.Error(t, err, id)
+	}
+
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/api/traces/1", nil), map[string]string{urlParamTraceID: "1"})
+	b, err := ParseTraceID(r)
+	require.NoError(t, err)
+	require.Len(t, b, 16)
 }

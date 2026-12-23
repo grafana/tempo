@@ -84,7 +84,7 @@ type Processor struct {
 	Cfg Config
 
 	registry registry.Registry
-	store    *store.Store
+	store    *store.Sharded
 
 	closeCh chan struct{}
 
@@ -191,7 +191,7 @@ func New(cfg Config, tenant string, reg registry.Registry, logger log.Logger, fi
 		p.serviceGraphConnectionInfo = reg.NewGauge(metricConnectionInfo)
 	}
 
-	p.store = store.NewStore(cfg.Wait, cfg.MaxItems, p.onComplete, p.onExpire, p.metricDroppedSpanSideCacheOverflows)
+	p.store = store.NewSharded(cfg.Wait, cfg.MaxItems, p.onComplete, p.onExpire, p.metricDroppedSpanSideCacheOverflows)
 
 	expirationTicker := time.NewTicker(2 * time.Second)
 	for i := 0; i < cfg.Workers; i++ {

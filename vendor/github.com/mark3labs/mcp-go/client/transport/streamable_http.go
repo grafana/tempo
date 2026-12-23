@@ -343,6 +343,8 @@ func (c *StreamableHTTP) isClosed() bool {
 // sending it a DELETE request. It is a no-op for an empty session ID and
 // for the modern protocol, which has no protocol-level sessions to
 // terminate. DELETE failures are logged, not returned.
+const closeAuthLookupTimeout = 2 * time.Second
+
 func (c *StreamableHTTP) deleteSession(sessionID string) {
 	// Protocol version 2026-07-28 removed protocol-level sessions, so
 	// there is nothing to terminate and DELETE is not part of the
@@ -365,10 +367,29 @@ func (c *StreamableHTTP) deleteSession(sessionID string) {
 			req.Header.Set(HeaderKeyProtocolVersion, version)
 		}
 	}
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
 
 	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
+	}
+
+	if c.oauthHandler != nil {
+		lookupCtx, cancelLookup := context.WithTimeout(ctx, closeAuthLookupTimeout)
+		authHeader, err := c.oauthHandler.GetAuthorizationHeader(lookupCtx)
+		cancelLookup()
+		if err != nil {
+			c.logger.Error("failed to get authorization header for close request", "err", err)
+		} else {
+			req.Header.Set("Authorization", authHeader)
+		}
+	}
+	if c.headerFunc != nil {
+		for k, v := range c.headerFunc(ctx) {
+			req.Header.Set(k, v)
+		}
 	}
 	res, err := c.httpClient.Do(req)
 	if err != nil {
@@ -1094,8 +1115,8 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			var rawMessage map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(data), &rawMessage); err == nil {
 				if _, hasMethod := rawMessage["method"]; hasMethod && !message.ID.IsNil() {
-					var request JSONRPCRequest
-					if err := json.Unmarshal([]byte(data), &request); err == nil {
+					request, err := unmarshalIncomingRequest([]byte(data), rawMessage["params"])
+					if err == nil {
 						// This is a request from the server
 						c.handleIncomingRequest(ctx, request)
 						return
@@ -1245,7 +1266,7 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 
 	br := bufio.NewReader(reader)
 	var event, data, id string
-	var hasID bool
+	var hasData, hasID bool
 	commitID := func() {
 		if cursor != nil && hasID {
 			cursor.lastEventID = id
@@ -1261,9 +1282,10 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 				return ctx.Err()
 			}
 			if err == io.EOF {
-				// Process any pending event before exit. Its id isn't
-				// recorded, as the event was never finished: resuming from
-				// the one before at worst repeats it.
+				// Process any non-empty pending event before exit (preserving
+				// existing EOF behavior without dispatching unterminated empty
+				// data:). Its id isn't recorded, as the event was never finished:
+				// resuming from the one before at worst repeats it.
 				if data != "" {
 					if event == "" {
 						event = "message"
@@ -1281,12 +1303,13 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		if line == "" {
 			// Empty line means end of event
 			commitID()
-			if data != "" {
+			if hasData {
 				if event == "" {
 					event = "message"
 				}
 				handler(event, data)
 				data = ""
+				hasData = false
 			}
 			// The event type resets on every dispatch, even one with no
 			// data, so it cannot leak into the next event.
@@ -1297,9 +1320,10 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		field, value, _ := strings.Cut(line, ":")
 		switch field {
 		case "event":
-			event = strings.TrimSpace(value)
+			event = strings.TrimPrefix(value, " ")
 		case "data":
-			data = appendSSEData(data, value)
+			data = appendSSEData(data, value, hasData)
+			hasData = true
 			if c.maxMessageBytes > 0 && int64(len(data)) > c.maxMessageBytes {
 				c.logger.Error("SSE stream error", "err", ErrMessageTooLarge)
 				return ErrMessageTooLarge

@@ -48,7 +48,7 @@ func TestUpdateErr(t *testing.T) {
 	var err error
 
 	out, err = runCobra(t, "update", "--help")
-	assert.Contains(t, out, updateUsage)
+	assertUsage(t, updateUsage, out)
 	assert.NoError(t, err)
 
 	badEntry, ioErr := os.CreateTemp(globalCfg.EntriesDir, "*.yaml")
@@ -58,7 +58,7 @@ func TestUpdateErr(t *testing.T) {
 	_, ioErr = badEntry.Write([]byte("bad yaml"))
 	require.NoError(t, ioErr)
 	out, err = runCobra(t, "update")
-	assert.Contains(t, out, updateUsage)
+	assertUsage(t, updateUsage, out)
 	assert.ErrorContains(t, err, "yaml: unmarshal errors")
 }
 

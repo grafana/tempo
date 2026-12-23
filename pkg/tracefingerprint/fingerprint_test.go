@@ -102,8 +102,9 @@ func TestReferenceVectors(t *testing.T) {
 			for i := range withKinds {
 				withKinds[i].kind = kinds[i%len(kinds)]
 			}
-			for _, tr := range []*tempopb.Trace{newTrace(spans...), newTrace(withKinds...)} {
-				hashes, ok := f.shingleHashes(tr)
+			for _, input := range [][]testSpan{spans, withKinds} {
+				tr := newTrace(input...)
+				hashes, ok := f.ShingleHashes(nil, tr)
 				require.True(t, ok)
 				got := make([]string, len(hashes))
 				for i, h := range hashes {
@@ -116,6 +117,7 @@ func TestReferenceVectors(t *testing.T) {
 				require.Equal(t, "v1", res.Version)
 				require.Equal(t, v.Count, res.ShingleCount)
 				require.Equal(t, want, res.Fingerprint[:])
+				require.Equal(t, res, fingerprintSpans(&f, input))
 			}
 		})
 	}
@@ -198,12 +200,15 @@ func TestRevisitedIdentity(t *testing.T) {
 
 func TestEmptyAndUnavailable(t *testing.T) {
 	root := testSpan{id: "r", service: "api", name: "GET"}
+	nilSpan := newTrace(root)
+	nilSpan.ResourceSpans[0].ScopeSpans[0].Spans[0] = nil
 	for _, tc := range []struct {
 		name string
 		tr   *tempopb.Trace
 		want Status
 	}{
 		{"nil trace", nil, StatusEmpty},
+		{"nil span", nilSpan, StatusEmpty},
 		{"no spans", &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{}}}}}, StatusEmpty},
 		{"self parent", newTrace(testSpan{id: "a", parent: "a", service: "api", name: "GET"}), StatusUnavailable},
 		{"two-span cycle", newTrace(root, testSpan{id: "a", parent: "b", name: "x"}, testSpan{id: "b", parent: "a", name: "y"}), StatusUnavailable},
@@ -213,7 +218,122 @@ func TestEmptyAndUnavailable(t *testing.T) {
 			var f Fingerprinter
 			res := f.Fingerprint(tc.tr)
 			require.Equal(t, Result{Version: Version, Status: tc.want}, res)
+			_, ok := f.ShingleHashes(nil, tc.tr)
+			require.Equal(t, tc.want != StatusUnavailable, ok)
 		})
+	}
+}
+
+func TestFingerprinterReuse(t *testing.T) {
+	cyclic := referenceSpans("chain", "SELECT")
+	cyclic[1].parent = "c" // The root produces shingles before the b-c cycle is detected.
+
+	var reused Fingerprinter
+	for _, tc := range []struct {
+		name string
+		tr   *tempopb.Trace
+	}{
+		{"large", syntheticTrace(1000, 4)},
+		{"small", newTrace(referenceSpans("chain", "SELECT")...)},
+		{"empty", newTrace()},
+		{"cycle", newTrace(cyclic...)},
+		{"valid after cycle", newTrace(referenceSpans("branch", "SELECT")...)},
+	} {
+		var fresh Fingerprinter
+		require.Equal(t, fresh.Fingerprint(tc.tr), reused.Fingerprint(tc.tr), tc.name)
+	}
+}
+
+func (s *testSpan) ID() []byte       { return []byte(s.id) }
+func (s *testSpan) ParentID() []byte { return []byte(s.parent) }
+func (s *testSpan) Name() string     { return s.name }
+func (s *testSpan) Kind() int32      { return int32(s.kind) }
+
+func fingerprintSpans(f *Fingerprinter, spans []testSpan) Result {
+	for i := range spans {
+		f.AddSpan(&spans[i], &spans[i].service)
+	}
+	return f.Result()
+}
+
+func TestAddSpanDuplicateWinner(t *testing.T) {
+	// The client and server share an ID distinct from the root only in byte nine.
+	const root, child = "12345678\x00", "12345678\x01"
+	spans := []testSpan{
+		{id: child, parent: root, service: "auth", name: "wrong", kind: v1.Span_SPAN_KIND_CLIENT},
+		{id: child, parent: child, service: "db", name: "SELECT", kind: v1.Span_SPAN_KIND_SERVER},
+		{id: root, service: "api", name: "GET /checkout"},
+		{id: child, parent: root, service: "auth", name: "verify", kind: v1.Span_SPAN_KIND_CLIENT},
+	}
+	var f, proto Fingerprinter
+	want := proto.Fingerprint(newTrace(referenceSpans("chain", "SELECT")...))
+	require.Equal(t, want, fingerprintSpans(&f, spans))
+	slices.Reverse(spans)
+	require.Equal(t, want, fingerprintSpans(&f, spans))
+	requireSpansReleased(t, &f)
+}
+
+func TestSpanInputReuse(t *testing.T) {
+	large := make([]testSpan, 1000)
+	for i := range large {
+		id := fmt.Sprint(i)
+		large[i] = testSpan{id: id, service: "api", name: id}
+	}
+	small := referenceSpans("chain", "SELECT")
+	cyclic := slices.Clone(small)
+	cyclic[1].parent = "c"
+
+	var f, proto Fingerprinter
+	first := fingerprintSpans(&f, small)
+	for _, spans := range [][]testSpan{large, small, nil, cyclic, large} {
+		want := proto.Fingerprint(newTrace(spans...))
+		require.Equal(t, want, fingerprintSpans(&f, spans))
+		requireSpansReleased(t, &f)
+	}
+	require.Equal(t, proto.Fingerprint(newTrace(small...)), first)
+}
+
+func TestSpanInputReset(t *testing.T) {
+	var f, proto Fingerprinter
+	empty := Result{Version: Version, Status: StatusEmpty}
+	require.Equal(t, empty, f.Result())
+	abandoned := testSpan{id: "x", parent: "x", name: "cycle", service: "api"}
+	f.AddSpan(&abandoned, &abandoned.service)
+	f.Reset()
+	requireSpansReleased(t, &f)
+	require.Equal(t, empty, f.Result())
+
+	span := testSpan{id: "a", name: "GET"}
+	f.AddSpan(nil, nil)
+	f.AddSpan(&span, nil)
+	want := proto.Fingerprint(newTrace(span))
+	require.Equal(t, want, f.Result())
+	require.Equal(t, empty, f.Result())
+
+	// The protobuf entry point must not include an unfinished trace.
+	f.AddSpan(&abandoned, &abandoned.service)
+	require.Equal(t, want, f.Fingerprint(newTrace(span)))
+	requireSpansReleased(t, &f)
+	require.Equal(t, empty, f.Result())
+}
+
+func requireSpansReleased(t *testing.T, f *Fingerprinter) {
+	t.Helper()
+	require.Empty(t, f.spans)
+	for _, span := range f.spans[:cap(f.spans)] {
+		require.Zero(t, span)
+	}
+}
+
+func TestReleaseCollectedSpans(t *testing.T) {
+	var f Fingerprinter
+	for _, tr := range []*tempopb.Trace{
+		newTrace(referenceSpans("branch", "SELECT")...),
+		newTrace(testSpan{id: "a", parent: "a", service: "api", name: "GET"}),
+		newTrace(),
+	} {
+		f.Fingerprint(tr)
+		requireSpansReleased(t, &f)
 	}
 }
 
@@ -380,6 +500,7 @@ func TestSpanReconciliation(t *testing.T) {
 			got := f.Fingerprint(newTrace(tc.got...))
 			require.Equal(t, StatusComputed, got.Status)
 			require.Equal(t, f.Fingerprint(newTrace(tc.equal...)), got)
+			require.Equal(t, got, fingerprintSpans(&f, tc.got))
 		})
 	}
 }

@@ -32,7 +32,7 @@ See below for a list of all examples and the features they demonstrate
 
 ### Build images (optional)
 
-This step is not necessary, but it can be nice for local testing. The examples default to the published Tempo 3.0.0 images.
+This step is not necessary, but it can be nice for local testing. The examples default to the published Tempo 3.1.2 images.
 To use your local code when running the examples, build the local images from the project root folder and start Docker Compose from the example directory with `TEMPO_IMAGE_TAG=latest`:
 
 ```console

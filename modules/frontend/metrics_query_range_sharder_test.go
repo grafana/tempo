@@ -604,9 +604,9 @@ func TestQueryRangeRequestsCost(t *testing.T) {
 			actual = append(actual, r.Cost())
 		}
 		require.Equal(t, []jobcost.Cost{
-			{Kind: jobcost.KindBlock, Base: 400, Estimate: 4},
-			{Kind: jobcost.KindBlock, Base: 400, Estimate: 4},
-			{Kind: jobcost.KindBlock, Base: 200, Estimate: 2},
+			{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 400, Estimate: 40},
+			{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 400, Estimate: 40},
+			{Kind: jobcost.KindBlock, Source: jobcost.SourceInitial, Base: 200, Estimate: 20},
 		}, actual)
 	})
 

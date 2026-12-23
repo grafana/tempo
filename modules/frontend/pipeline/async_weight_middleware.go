@@ -41,11 +41,11 @@ type QueryShape struct {
 type queryShapeCtxKey struct{}
 
 // queryShapeCell is the mutable per-query cell on the handler's outer context. The middleware writes
-// the shape into it so the handler can read it after RoundTrip returns. The shape has a single
-// writer (middleware) and a single reader (handler), serialized by the pipeline; no mutex.
+// the shape into it so the handler can read it after RoundTrip returns. A trace diff runs two trace by ID
+// queries on the same cell concurrently, so the shape is written atomically.
 // The estimated bytes of the jobs are added by the combiners and have their own atomic.
 type queryShapeCell struct {
-	qs *QueryShape
+	qs atomic.Pointer[QueryShape]
 
 	// estimatedBytes is the sum of the estimated bytes of the jobs of the query. The combiners add to it as
 	// job responses arrive, which can be concurrent.
@@ -66,14 +66,18 @@ func WithQueryShapeCell(ctx context.Context) context.Context {
 // QueryShapeFromContext returns the shape stamped on ctx, or ok=false when none.
 func QueryShapeFromContext(ctx context.Context) (QueryShape, bool) {
 	cell := queryShapeCellFromContext(ctx)
-	if cell == nil || cell.qs == nil {
+	if cell == nil {
 		return QueryShape{}, false
 	}
-	return *cell.qs, true
+	qs := cell.qs.Load()
+	if qs == nil {
+		return QueryShape{}, false
+	}
+	return *qs, true
 }
 
 // EstimatedBytesAdder returns a function that adds to the estimated bytes of the jobs of the query whose cell
-// is installed on ctx. Without a cell the function does nothing. It is meant to be called once per query.
+// is installed on ctx. Without a cell the function does nothing. It is meant to be called once per combiner.
 func EstimatedBytesAdder(ctx context.Context) func(bytes uint64) {
 	cell := queryShapeCellFromContext(ctx)
 	if cell == nil {
@@ -97,8 +101,7 @@ func setQueryShapeOnContext(ctx context.Context, qs QueryShape) {
 	if cell == nil {
 		return
 	}
-	snapshot := qs
-	cell.qs = &snapshot
+	cell.qs.Store(&qs)
 }
 
 // queryShapeCellFromContext returns the cell installed on ctx, or nil if there is none.

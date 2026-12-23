@@ -52,6 +52,8 @@ const (
 //
 // Otherwise, it will initialize tracing with the OTel auto exporter using the environment variables defined in the OTel docs.
 // If you want to explicitly disable OTel auto exporter, you can set the environment variable `OTEL_TRACES_EXPORTER` to `none`.
+//
+// In both cases, DSKIT_TRACING_PROBABILITY_SAMPLING selects the sampling mode, see WithProbabilitySampling.
 func NewOTelOrJaegerFromEnv(serviceName string, logger log.Logger, opts ...OTelOption) (io.Closer, error) {
 	if env, found := findNonEmptyEnv(envJaegerAgentHost, envJaegerEndpoint, envJaegerSamplerManagerHostPort); found {
 		level.Info(logger).Log("msg", "Configuring tracing with Jaeger exporter", "detected_env_var", env)
@@ -225,11 +227,35 @@ func parseOTelJaegerConfig() (otelJaegerConfig, error) {
 	return cfg, nil
 }
 
+// newSampler returns the sampler for the configured sampler type, before any ParentBased wrapping.
+// The "remote" sampler polls for strategies in the background until it is closed.
+func (cfg otelJaegerConfig) newSampler(serviceName string, probabilitySampling bool) (tracesdk.Sampler, error) {
+	switch cfg.samplerType {
+	case "":
+		return tracesdk.AlwaysSample(), nil
+	case "const":
+		if cfg.samplerParam == 0 {
+			return tracesdk.NeverSample(), nil
+		}
+		return tracesdk.AlwaysSample(), nil
+	case "probabilistic":
+		return ratioSampler(cfg.samplerParam, probabilitySampling), nil
+	case "remote":
+		return jaegerremote.New(serviceName,
+			jaegerremote.WithSamplingServerURL(cfg.samplingServerURL),
+			jaegerremote.WithInitialSampler(ratioSampler(cfg.samplerParam, probabilitySampling)),
+			jaegerremote.WithProbabilitySampling(probabilitySampling),
+		), nil
+	default:
+		return nil, errors.Errorf("unknown sampler type %q", cfg.samplerType)
+	}
+}
+
 // initJaegerTracerProvider initializes a new Jaeger Tracer Provider.
 func (cfg otelJaegerConfig) initJaegerTracerProvider(serviceName string, logger log.Logger, option ...OTelOption) (io.Closer, error) {
-	var otelCfg config
-	for _, opt := range option {
-		opt.apply(&otelCfg)
+	otelCfg, err := newConfig(option...)
+	if err != nil {
+		return nil, err
 	}
 
 	// Read environment variables to configure Jaeger
@@ -249,19 +275,9 @@ func (cfg otelJaegerConfig) initJaegerTracerProvider(serviceName string, logger 
 		return nil, err
 	}
 
-	// Configure sampling strategy
-	sampler := tracesdk.AlwaysSample()
-	if cfg.samplerType == "const" {
-		if cfg.samplerParam == 0 {
-			sampler = tracesdk.NeverSample()
-		}
-	} else if cfg.samplerType == "probabilistic" {
-		sampler = tracesdk.TraceIDRatioBased(cfg.samplerParam)
-	} else if cfg.samplerType == "remote" {
-		sampler = jaegerremote.New(serviceName, jaegerremote.WithSamplingServerURL(cfg.samplingServerURL),
-			jaegerremote.WithInitialSampler(tracesdk.TraceIDRatioBased(cfg.samplerParam)))
-	} else if cfg.samplerType != "" {
-		return nil, errors.Errorf("unknown sampler type %q", cfg.samplerType)
+	sampler, err := cfg.newSampler(serviceName, otelCfg.probabilitySampling)
+	if err != nil {
+		return nil, err
 	}
 	customAttrs := cfg.jaegerTags
 	customAttrs = append(customAttrs,
@@ -343,6 +359,8 @@ func (j JaegerDebuggingPropagator) Fields() []string {
 
 type JaegerDebuggingSampler struct {
 	inner tracesdk.Sampler
+	// probabilitySampling adds th:0 to debug samples without a threshold, not just replaces one.
+	probabilitySampling bool
 }
 
 func (j *JaegerDebuggingSampler) ShouldSample(parameters tracesdk.SamplingParameters) tracesdk.SamplingResult {
@@ -353,9 +371,36 @@ func (j *JaegerDebuggingSampler) ShouldSample(parameters tracesdk.SamplingParame
 	}
 
 	innerResult.Decision = tracesdk.RecordAndSample
+	// A debug sample is kept regardless of probability, so its adjusted count is 1.
+	innerResult.Tracestate = withZeroThreshold(innerResult.Tracestate, j.probabilitySampling)
 	attr := attribute.String("jaeger-debug-id", debugID)
 	innerResult.Attributes = append(innerResult.Attributes, attr)
 	return innerResult
+}
+
+// withZeroThreshold sets the sampling threshold in the "ot" tracestate entry to th:0, keeping its
+// other sub-keys. Unless add is set, a tracestate without a threshold is returned unchanged.
+func withZeroThreshold(ts trace.TraceState, add bool) trace.TraceState {
+	ot := ts.Get("ot")
+	subKeys := []string{"th:0"}
+	found := false
+	for _, subKey := range strings.Split(ot, ";") {
+		if strings.HasPrefix(subKey, "th:") {
+			found = true
+		} else if subKey != "" {
+			subKeys = append(subKeys, subKey)
+		}
+	}
+	value := strings.Join(subKeys, ";")
+	if (!found && !add) || value == ot {
+		return ts
+	}
+	updated, err := ts.Insert("ot", value)
+	if err != nil {
+		// Only an "ot" value already near the 256-character limit can't take th:0.
+		return ts
+	}
+	return updated
 }
 
 func (j *JaegerDebuggingSampler) Description() string {

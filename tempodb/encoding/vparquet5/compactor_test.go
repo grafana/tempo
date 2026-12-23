@@ -3,7 +3,9 @@ package vparquet5
 import (
 	"context"
 	crand "crypto/rand"
+	"encoding/binary"
 	"flag"
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -64,6 +66,69 @@ func benchmarkCompactor(b *testing.B, traceCount, batchCount, spanCount int) {
 
 		_, err = c.Compact(ctx, l, r, w, inputs)
 		require.NoError(b, err)
+	}
+}
+
+func BenchmarkCompactorRedaction(b *testing.B) {
+	const traceCount = 1000
+	store, err := local.NewBackend(&local.Config{Path: b.TempDir()})
+	require.NoError(b, err)
+	r, w := backend.NewReader(store), backend.NewWriter(store)
+	ctx := b.Context()
+	logger := log.NewNopLogger()
+	cfg := common.BlockConfig{
+		Version:             VersionString,
+		BloomFP:             common.DefaultBloomFP,
+		BloomShardSizeBytes: common.DefaultBloomShardSizeBytes,
+		RowGroupSizeBytes:   100_000_000,
+	}
+
+	meta := backend.NewBlockMeta(tenantID, uuid.New(), VersionString)
+	meta.TotalObjects = traceCount
+	meta.ReplicationFactor = 1
+	sb, input := newStreamingBlock(ctx, &cfg, meta, r, w, tempo_io.NewBufferedWriter)
+	ids := make([]string, traceCount)
+	for i := range ids {
+		id := make([]byte, 16)
+		binary.BigEndian.PutUint64(id[8:], uint64(i+1))
+		ids[i] = string(id)
+		tr, _ := traceToParquet(meta, id, test.MakeTraceWithSpanCount(1, 10, id), nil)
+		require.NoError(b, sb.Add(tr, 0, 0))
+	}
+	_, err = sb.Complete()
+	require.NoError(b, err)
+
+	// Spread drops across the same block, with a repeatable set of IDs at each rate.
+	order := rand.New(rand.NewSource(1)).Perm(traceCount)
+	for _, pct := range []int{0, 1, 10, 50, 100} {
+		b.Run(fmt.Sprintf("dropPct=%d", pct), func(b *testing.B) {
+			dropSet := make(map[string]struct{})
+			for _, i := range order[:traceCount*pct/100] {
+				dropSet[ids[i]] = struct{}{}
+			}
+			c := NewCompactor(common.CompactionOptions{
+				BlockConfig:  cfg,
+				OutputBlocks: 1,
+				DropObject: func(id common.ID) bool {
+					_, drop := dropSet[string(id)]
+					return drop
+				},
+			})
+
+			b.ReportAllocs()
+			for b.Loop() {
+				out, err := c.Compact(ctx, logger, r, w, []*backend.BlockMeta{input})
+				b.StopTimer()
+				require.NoError(b, err)
+				var written int64
+				for _, block := range out {
+					written += block.TotalObjects
+					require.NoError(b, store.ClearBlock(uuid.UUID(block.BlockID), block.TenantID))
+				}
+				require.EqualValues(b, traceCount-len(dropSet), written)
+				b.StartTimer()
+			}
+		})
 	}
 }
 

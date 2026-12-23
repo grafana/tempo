@@ -1,6 +1,6 @@
 services:
   tempo:
-    image: "grafana/tempo:${TEMPO_IMAGE_TAG:-3.0.0}"
+    image: "grafana/tempo:${TEMPO_IMAGE_TAG:-3.1.2}"
     command: [ "-config.file=/etc/tempo.yaml", "-target=all"]
     volumes:
       - ./tempo.yaml:/etc/tempo.yaml
@@ -10,7 +10,7 @@ services:
       - "4318:4318"  # otlpc http
   # push tenant-1 traces directly to tempo
   k6-tracing-tenant-1:
-    image: ghcr.io/grafana/xk6-client-tracing:v0.0.11
+    image: ghcr.io/grafana/xk6-client-tracing:v0.0.12
     environment:
       - ENDPOINT=tempo:4317
       - TEMPO_X_SCOPE_ORGID=tenant-1
@@ -20,7 +20,7 @@ services:
 
   # push tenant-2 into an otel collector that will attach the tenant header
   k6-tracing-2:
-    image: ghcr.io/grafana/xk6-client-tracing:v0.0.11
+    image: ghcr.io/grafana/xk6-client-tracing:v0.0.12
     environment:
       - ENDPOINT=otel-collector:4317
     restart: always
@@ -28,13 +28,13 @@ services:
       - tempo
 
   otel-collector:
-    image: otel/opentelemetry-collector:0.166.0@sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334
+    image: otel/opentelemetry-collector:0.167.0
     command: [ "--config=/etc/otel-collector.yaml" ]
     volumes:
       - ./otel-collector.yaml:/etc/otel-collector.yaml
 
   prometheus:
-    image: prom/prometheus:latest@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    image: prom/prometheus:v3.17.0
     command:
       - --config.file=/etc/prometheus.yaml
       - --web.enable-remote-write-receiver
@@ -46,7 +46,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    image: grafana/grafana:13.4.0
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml
     environment:
@@ -59,7 +59,7 @@ services:
       - "3000:3000"
   
   vulture:
-    image: "grafana/tempo-vulture:${TEMPO_IMAGE_TAG:-3.0.0}"
+    image: "grafana/tempo-vulture:${TEMPO_IMAGE_TAG:-3.1.2}"
     restart: always
     command:
       [

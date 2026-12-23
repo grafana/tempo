@@ -18,6 +18,7 @@ func clearTracingEnv(t *testing.T) {
 		"OTEL_SERVICE_NAME", "JAEGER_SERVICE_NAME",
 		"OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "OTEL_PROPAGATORS", "OTEL_RESOURCE_ATTRIBUTES",
 		"JAEGER_SAMPLER_TYPE", "JAEGER_SAMPLER_PARAM", "JAEGER_SAMPLING_ENDPOINT",
+		"DSKIT_TRACING_PROBABILITY_SAMPLING",
 	} {
 		t.Setenv(v, "")
 	}
@@ -25,10 +26,12 @@ func clearTracingEnv(t *testing.T) {
 
 func TestInstallOTelOrJaegerFromEnvHonorsSamplerEnvVars(t *testing.T) {
 	testCases := []struct {
-		name        string
-		sampler     string
-		samplerArg  string
-		wantSampled bool
+		name                string
+		sampler             string
+		samplerArg          string
+		probabilitySampling string
+		wantSampled         bool
+		wantOTelTraceState  string
 	}{
 		{
 			name:        "always_on samples",
@@ -47,16 +50,31 @@ func TestInstallOTelOrJaegerFromEnvHonorsSamplerEnvVars(t *testing.T) {
 			wantSampled: false,
 		},
 		{
+			name:               "traceidratio records a sampling threshold by default",
+			sampler:            "traceidratio",
+			samplerArg:         "1.0",
+			wantSampled:        true,
+			wantOTelTraceState: "th:0",
+		},
+		{
+			name:                "traceidratio can opt out of probability sampling",
+			sampler:             "traceidratio",
+			samplerArg:          "1.0",
+			probabilitySampling: "false",
+			wantSampled:         true,
+		},
+		{
 			name:        "parentbased_jaeger_remote honors initialSamplingRate of zero",
 			sampler:     "parentbased_jaeger_remote",
 			samplerArg:  "endpoint=http://127.0.0.1:1/sampling,pollingIntervalMs=60000,initialSamplingRate=0.0",
 			wantSampled: false,
 		},
 		{
-			name:        "jaeger_remote samples at initialSamplingRate of one",
-			sampler:     "jaeger_remote",
-			samplerArg:  "endpoint=http://127.0.0.1:1/sampling,pollingIntervalMs=60000,initialSamplingRate=1.0",
-			wantSampled: true,
+			name:               "jaeger_remote samples at initialSamplingRate of one",
+			sampler:            "jaeger_remote",
+			samplerArg:         "endpoint=http://127.0.0.1:1/sampling,pollingIntervalMs=60000,initialSamplingRate=1.0",
+			wantSampled:        true,
+			wantOTelTraceState: "th:0",
 		},
 	}
 
@@ -66,6 +84,7 @@ func TestInstallOTelOrJaegerFromEnvHonorsSamplerEnvVars(t *testing.T) {
 			// exporter env var is required to enable tracing, "none" keeps the test hermetic
 			t.Setenv("OTEL_TRACES_EXPORTER", "none")
 			t.Setenv("OTEL_TRACES_SAMPLER", tc.sampler)
+			t.Setenv("DSKIT_TRACING_PROBABILITY_SAMPLING", tc.probabilitySampling)
 			if tc.samplerArg != "" {
 				t.Setenv("OTEL_TRACES_SAMPLER_ARG", tc.samplerArg)
 			}
@@ -77,6 +96,7 @@ func TestInstallOTelOrJaegerFromEnvHonorsSamplerEnvVars(t *testing.T) {
 			_, span := otel.Tracer("test").Start(context.Background(), "op")
 			defer span.End()
 			require.Equal(t, tc.wantSampled, span.SpanContext().IsSampled())
+			require.Equal(t, tc.wantOTelTraceState, span.SpanContext().TraceState().Get("ot"))
 		})
 	}
 }

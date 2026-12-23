@@ -95,7 +95,8 @@ func New(cfg *Config, o Overrides, tenant string, reg prometheus.Registerer, _ l
 	startTimeCallback := func() (int64, error) {
 		return int64(model.Latest), nil
 	}
-	remoteStorage := remote.NewStorage(logger.With("component", "remote"), reg, startTimeCallback, walDir, cfg.RemoteWriteFlushDeadline, &noopScrapeManager{}, false)
+	// The trailing flags are enableTypeAndUnitLabels, enableMetadataWALRecords and enableSTStorage.
+	remoteStorage := remote.NewStorage(logger.With("component", "remote"), reg, startTimeCallback, walDir, cfg.RemoteWriteFlushDeadline, &noopScrapeManager{}, false, false, false)
 
 	headers := o.MetricsGeneratorRemoteWriteHeaders(tenant)
 	generateNativeHistograms := o.MetricsGeneratorGenerateNativeHistograms(tenant)

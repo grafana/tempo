@@ -951,7 +951,8 @@ func TestSpansetFilterOperatorPrecedence(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
-			actual, err := Parse(tc.in)
+			// precedence is a parsing concern, don't rewrite the expression
+			actual, err := ParseNoOptimizations(tc.in)
 
 			require.NoError(t, err)
 			require.Equal(t, newRootExpr(newPipeline(newSpansetFilter(tc.expected))), actual)
@@ -1188,6 +1189,49 @@ func TestAttributes(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, newRootExpr(newPipeline(newSpansetFilter(newBinaryOperation(OpAdd, tc.expected, tc.expected)))), actual)
+		})
+	}
+}
+
+func TestParentScopeDoesNotLeakIntoLaterAttributes(t *testing.T) {
+	parentA := newBinaryOperation(OpEqual, NewScopedAttribute(AttributeScopeNone, true, "a"), NewStaticInt(1))
+	spanX := newBinaryOperation(OpEqual, NewAttribute("span.x"), NewStaticInt(2))
+	resourceX := newBinaryOperation(OpEqual, NewAttribute("resource.x"), NewStaticInt(2))
+	tests := []struct {
+		name     string
+		in       string
+		expected *RootExpr
+	}{
+		{
+			name:     "unscoped span.x after parent attribute",
+			in:       "{ parent.a = 1 && .span.x = 2 }",
+			expected: newRootExpr(newPipeline(newSpansetFilter(newBinaryOperation(OpAnd, parentA, spanX)))),
+		},
+		{
+			name:     "unscoped resource.x after parent attribute",
+			in:       "{ parent.a = 1 && .resource.x = 2 }",
+			expected: newRootExpr(newPipeline(newSpansetFilter(newBinaryOperation(OpAnd, parentA, resourceX)))),
+		},
+		{
+			name: "unscoped span.x in a later spanset",
+			in:   "{ parent.a = 1 } && { .span.x = 2 }",
+			expected: newRootExpr(newPipeline(newSpansetOperation(OpSpansetAnd,
+				newSpansetFilter(parentA), newSpansetFilter(spanX)))),
+		},
+		{
+			name: "unscoped span.x in select after parent attribute",
+			in:   "{ parent.a = 1 } | select(.span.x)",
+			expected: newRootExpr(newPipeline(newSpansetFilter(parentA),
+				newSelectOperation([]Attribute{NewAttribute("span.x")}))),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			actual, err := Parse(tc.in)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, actual)
 		})
 	}
 }

@@ -29,15 +29,21 @@ Tempo enforces three ingestion limits. Understanding what the defaults mean for 
 
 ### Rate limit
 
-`rate_limit_bytes` (default: `15,000,000`) sets the sustained byte rate each distributor allows per tenant, measured in bytes per second.
-For a typical span size of around 500 bytes, the default accommodates roughly 30,000 spans per second per distributor.
+`rate_limit_bytes` (default: `30,000,000`) sets the sustained byte rate each distributor allows per tenant, measured in bytes per second.
+For a typical span size of around 500 bytes, the default accommodates roughly 60,000 spans per second per distributor.
 
 How this scales depends on your `rate_strategy`:
 
-- **`local`** (default): each distributor enforces the limit independently. With three distributors, the effective cluster limit is approximately 90,000 spans per second.
+- **`local`** (default): each distributor enforces the limit independently. With three distributors, the effective cluster limit is approximately 180,000 spans per second.
 - **`global`**: the configured rate is shared across all distributors. The total cluster rate equals the configured value regardless of how many distributors you run.
 
-`burst_size_bytes` (default: `20,000,000`) allows temporary spikes above the sustained rate, for example during application deployments. The burst allowance is always applied locally, regardless of rate strategy.
+`burst_size_bytes` (default: `30,000,000`) allows temporary spikes above the sustained rate, for example during application deployments.
+The burst allowance is always applied locally, regardless of rate strategy.
+
+`burst_size_bytes` also caps the size of a single push request, measured as the size of the batch in OTLP protobuf encoding.
+The distributor rejects a batch larger than `burst_size_bytes` with a non-retryable error,
+because waiting can't make the batch fit.
+Set `burst_size_bytes` to at least the largest batch your collectors send.
 
 ### Live trace limit
 
@@ -101,7 +107,7 @@ The following table lists the three error types, what each one means, and how to
 
 | Error                  | Cause                                                                                  | Fix                                                                                                                                                                                                                                                                                |
 | ---------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RATE_LIMITED`         | The tenant's byte rate exceeded `rate_limit_bytes`.                                    | Raise `rate_limit_bytes`, or add distributors if using `rate_strategy: local`. If volume is genuinely higher than intended, reduce it upstream with [sampling](https://grafana.com/docs/tempo/<TEMPO_VERSION>/set-up-for-tracing/instrument-send/set-up-collector/tail-sampling/). |
+| `RATE_LIMITED`         | The tenant's byte rate exceeded `rate_limit_bytes`, or a single batch exceeded `burst_size_bytes`. | If the error says `ingestion rate limit ... exceeded`, raise `rate_limit_bytes`, or add distributors if using `rate_strategy: local`. If volume is genuinely higher than intended, reduce it upstream with [sampling](https://grafana.com/docs/tempo/<TEMPO_VERSION>/set-up-for-tracing/instrument-send/set-up-collector/tail-sampling/). If the error says `batch size ... exceeds ingestion limit`, reduce the batch size in your collector or raise `burst_size_bytes`. |
 | `LIVE_TRACES_EXCEEDED` | The number of concurrent active traces on a live-store exceeded `max_traces_per_user`. | Raise `max_traces_per_user`, or add live-store instances to distribute the active trace count across more nodes.                                                                                                                                                                    |
 | `TRACE_TOO_LARGE`      | A single trace exceeded `max_bytes_per_trace` (default 5 MB).                          | Raise `max_bytes_per_trace` in the `global` overrides. Also investigate why the trace is so large. Common causes include retry loops and misconfigured instrumentation.                                                                                                            |
 
@@ -118,7 +124,7 @@ The following table lists the possible `reason` values:
 
 | Reason                        | Meaning                                                     | Component              |
 | ----------------------------- | ----------------------------------------------------------- | ---------------------- |
-| `rate_limited`                | Tenant byte rate exceeded `rate_limit_bytes`.               | Distributor            |
+| `rate_limited`                | Tenant byte rate exceeded `rate_limit_bytes`, or a batch exceeded `burst_size_bytes`. | Distributor |
 | `trace_too_large`             | Single trace exceeded `max_bytes_per_trace`.                | Live-store, block-builder |
 | `live_traces_exceeded`        | Active trace count exceeded `max_traces_per_user`.          | Live-store             |
 | `invalid_trace_id`            | Batch contained a trace ID that isn't 128 bits.             | Distributor            |

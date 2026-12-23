@@ -33,12 +33,16 @@ type Resolver interface {
 	// qtype is the query type. Accepted values are `dns` for A/AAAA lookup and `dnssrv` for SRV lookup.
 	// If scheme is passed through name, it is preserved on IP results.
 	Resolve(ctx context.Context, name string, qtype QType) ([]string, error)
+
+	// Stop notifies any background tasks to stop and waits for them to do so.
+	Stop()
 }
 
 type ipLookupResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 	LookupSRV(ctx context.Context, service, proto, name string) (cname string, addrs []*net.SRV, err error)
 	IsNotFound(err error) bool
+	Stop()
 }
 
 type dnsSD struct {
@@ -135,6 +139,10 @@ func (s *dnsSD) Resolve(ctx context.Context, name string, qtype QType) ([]string
 	}
 
 	return res, nil
+}
+
+func (s *dnsSD) Stop() {
+	s.resolver.Stop()
 }
 
 func appendScheme(scheme, host string) string {

@@ -265,6 +265,7 @@ distributor:
         last_produced_offset_retry_timeout: 0s
         auto_create_topic_enabled: false
         auto_create_topic_default_partitions: 0
+        producer_batch_max_bytes: 0
         producer_max_record_size_bytes: 0
         producer_max_buffered_bytes: 0
         producer_linger: 0s
@@ -410,7 +411,7 @@ query_frontend:
         calibration:
             enabled: true
             min_factor: 0.001
-            max_factor: 0.1
+            max_factor: 10
         live_store_cost: 262144
     max_grpc_streaming_packet_size: 1048576
     max_query_expression_size_bytes: 131072
@@ -587,6 +588,7 @@ ingest:
         last_produced_offset_retry_timeout: 10s
         auto_create_topic_enabled: true
         auto_create_topic_default_partitions: 1000
+        producer_batch_max_bytes: 16000000
         producer_max_record_size_bytes: 15983616
         producer_max_buffered_bytes: 1073741824
         producer_linger: 50ms

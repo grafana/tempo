@@ -137,9 +137,35 @@ type Fingerprinter struct {
 	buf         []byte
 }
 
+// Span exposes the span fields used by v1. IDs are raw bytes, and Kind is
+// the numeric OTLP span kind. The resource supplies service.name separately.
+type Span interface {
+	ID() []byte
+	ParentID() []byte
+	Name() string
+	Kind() int32
+}
+
+// protoSpan adapts an existing span by pointer, without copying it.
+type protoSpan struct{ span *v1.Span }
+
+func (s protoSpan) ID() []byte       { return s.span.SpanId }
+func (s protoSpan) ParentID() []byte { return s.span.ParentSpanId }
+func (s protoSpan) Name() string     { return s.span.Name }
+func (s protoSpan) Kind() int32      { return int32(s.span.Kind) }
+
+// spanRef borrows both fields until shingle extraction finishes.
+// A nil service is equivalent to an empty service name.
 type spanRef struct {
-	span    *v1.Span
-	service string
+	span    Span
+	service *string
+}
+
+func (s spanRef) serviceName() string {
+	if s.service == nil {
+		return ""
+	}
+	return *s.service
 }
 
 // frame is one span on the current path. next is its next child to visit, or
@@ -151,7 +177,34 @@ type frame struct {
 	window [maxWindow]int
 }
 
-// Fingerprint computes the fingerprint of tr. It does not modify tr.
+// AddSpan adds a span and its resource's service.name to the current trace.
+// A nil service means an empty name. A nil Span interface is ignored.
+// Otherwise, the span's methods must be valid, and the caller must keep the
+// span, its returned data and the service unchanged until Result, Reset or
+// Fingerprint returns. The zero value is ready for the first span.
+func (f *Fingerprinter) AddSpan(span Span, service *string) {
+	if span != nil {
+		f.spans = append(f.spans, spanRef{span: span, service: service})
+	}
+}
+
+// Reset discards the unfinished trace and releases its borrowed inputs.
+// It keeps the scratch buffers for reuse.
+func (f *Fingerprinter) Reset() {
+	clear(f.spans)
+	f.spans = f.spans[:0]
+}
+
+// Result fingerprints the spans added since the last Result, Reset or
+// Fingerprint, using the same rules as Fingerprint. With no spans it returns
+// StatusEmpty. It releases the inputs and starts a new empty trace even on a
+// parent cycle. The returned result is independent of subsequent calls.
+func (f *Fingerprinter) Result() Result {
+	return resultFromShingles(f.shinglesFromSpans())
+}
+
+// Fingerprint discards any unfinished trace and computes the fingerprint of tr.
+// It does not modify tr.
 //
 // Spans with the same span ID and kind count as one span. If their copies
 // differ, the one with the smallest service, then span name, then parent ID
@@ -173,8 +226,11 @@ type frame struct {
 // A nil or spanless trace gives StatusEmpty. A parent cycle, or more distinct
 // shingles than fit in a uint32, gives StatusUnavailable.
 func (f *Fingerprinter) Fingerprint(tr *tempopb.Trace) Result {
+	return resultFromShingles(f.shingleHashes(tr))
+}
+
+func resultFromShingles(shingles []uint64, ok bool) Result {
 	res := Result{Version: Version}
-	shingles, ok := f.shingleHashes(tr)
 	switch {
 	case !ok || uint64(len(shingles)) > math.MaxUint32:
 		return res
@@ -188,13 +244,32 @@ func (f *Fingerprinter) Fingerprint(tr *tempopb.Trace) Result {
 	return res
 }
 
+// ShingleHashes appends the sorted distinct shingle hashes of tr to dst and
+// returns the extended slice, or false if the trace has a parent cycle. The
+// exact Jaccard similarity of two traces is the overlap of their shingle
+// hashes, which is what Similarity estimates.
+func (f *Fingerprinter) ShingleHashes(dst []uint64, tr *tempopb.Trace) ([]uint64, bool) {
+	shingles, ok := f.shingleHashes(tr)
+	if !ok {
+		return dst, false
+	}
+	return append(dst, shingles...), true
+}
+
 // shingleHashes returns the sorted distinct shingle hashes of tr, or false if
 // the trace has a parent cycle. The slice belongs to f and is valid until the
 // next call.
 func (f *Fingerprinter) shingleHashes(tr *tempopb.Trace) ([]uint64, bool) {
+	f.Reset()
+	f.collectProto(tr)
+	return f.shinglesFromSpans()
+}
+
+// shinglesFromSpans consumes the collected spans, including on a parent cycle.
+func (f *Fingerprinter) shinglesFromSpans() ([]uint64, bool) {
+	defer f.Reset()
 	f.shingles = f.shingles[:0]
-	spans := f.collect(tr)
-	defer clear(f.spans) // drop references to tr
+	spans := normalizeSpans(f.spans)
 	if len(spans) == 0 {
 		return f.shingles, true
 	}
@@ -206,7 +281,7 @@ func (f *Fingerprinter) shingleHashes(tr *tempopb.Trace) ([]uint64, bool) {
 	f.firstChild = slices.Grow(f.firstChild[:0], len(spans)+1)[:len(spans)+1]
 	f.nextSibling = slices.Grow(f.nextSibling[:0], len(spans))[:len(spans)]
 	for i := range spans {
-		f.identities[i] = f.identityHash(spans[i].service, spans[i].span.Name)
+		f.identities[i] = f.identityHash(spans[i].serviceName(), spans[i].span.Name())
 		f.firstChild[i] = -1
 	}
 	f.firstChild[root] = -1
@@ -256,44 +331,45 @@ func (f *Fingerprinter) shingleHashes(tr *tempopb.Trace) ([]uint64, bool) {
 	return f.shingles, true
 }
 
-// collect returns the spans of tr sorted by span ID, then kind, with one span
-// per span ID and kind (the key Tempo's trace combiner also uses). When copies
-// differ it keeps the smallest by service, name and parent ID.
-func (f *Fingerprinter) collect(tr *tempopb.Trace) []spanRef {
-	f.spans = f.spans[:0]
+func (f *Fingerprinter) collectProto(tr *tempopb.Trace) {
 	for _, rs := range tr.GetResourceSpans() {
 		service := serviceName(rs.GetResource().GetAttributes())
 		for _, ss := range rs.GetScopeSpans() {
 			for _, span := range ss.GetSpans() {
 				if span != nil {
-					f.spans = append(f.spans, spanRef{span: span, service: service})
+					f.AddSpan(protoSpan{span}, service)
 				}
 			}
 		}
 	}
+}
 
-	slices.SortFunc(f.spans, func(a, b spanRef) int {
+// normalizeSpans sorts by span ID, then kind, with one span per ID and kind
+// (the key Tempo's trace combiner also uses). When copies differ it keeps the
+// smallest by service, name and parent ID.
+func normalizeSpans(spans []spanRef) []spanRef {
+	slices.SortFunc(spans, func(a, b spanRef) int {
 		if c := compareKey(a.span, b.span); c != 0 {
 			return c
 		}
-		if c := strings.Compare(a.service, b.service); c != 0 {
+		if c := strings.Compare(a.serviceName(), b.serviceName()); c != 0 {
 			return c
 		}
-		if c := strings.Compare(a.span.Name, b.span.Name); c != 0 {
+		if c := strings.Compare(a.span.Name(), b.span.Name()); c != 0 {
 			return c
 		}
-		return bytes.Compare(a.span.ParentSpanId, b.span.ParentSpanId)
+		return bytes.Compare(a.span.ParentID(), b.span.ParentID())
 	})
-	return slices.CompactFunc(f.spans, func(a, b spanRef) bool {
+	return slices.CompactFunc(spans, func(a, b spanRef) bool {
 		return compareKey(a.span, b.span) == 0
 	})
 }
 
-func compareKey(a, b *v1.Span) int {
-	if c := bytes.Compare(a.SpanId, b.SpanId); c != 0 {
+func compareKey(a, b Span) int {
+	if c := bytes.Compare(a.ID(), b.ID()); c != 0 {
 		return c
 	}
-	return cmp.Compare(a.Kind, b.Kind)
+	return cmp.Compare(a.Kind(), b.Kind())
 }
 
 // findParent returns the index of span's parent, or -1 if the span is a root
@@ -302,14 +378,14 @@ func compareKey(a, b *v1.Span) int {
 // or more spans share an ID, vParquet's nested set model gives up on the
 // whole trace; here only the spans parented by that ID become roots, which
 // matches how v1 treats a missing parent and keeps the rest of the trace.
-func findParent(spans []spanRef, span *v1.Span) int {
-	parentID := span.ParentSpanId
+func findParent(spans []spanRef, span Span) int {
+	parentID := span.ParentID()
 	if isRootID(parentID) {
 		return -1
 	}
 
 	lo, found := slices.BinarySearchFunc(spans, parentID, func(s spanRef, id []byte) int {
-		return bytes.Compare(s.span.SpanId, id)
+		return bytes.Compare(s.span.ID(), id)
 	})
 	if !found {
 		return -1
@@ -317,7 +393,7 @@ func findParent(spans []spanRef, span *v1.Span) int {
 	// Three candidates already make the parent ambiguous, so stop counting.
 	// Span kind can be any integer, so there could be many more.
 	n := 1
-	for n < 3 && lo+n < len(spans) && bytes.Equal(spans[lo+n].span.SpanId, parentID) {
+	for n < 3 && lo+n < len(spans) && bytes.Equal(spans[lo+n].span.ID(), parentID) {
 		n++
 	}
 
@@ -325,14 +401,14 @@ func findParent(spans []spanRef, span *v1.Span) int {
 	case 1:
 		return lo
 	case 2:
-		want := v1.Span_SPAN_KIND_SERVER
-		if span.Kind == v1.Span_SPAN_KIND_SERVER {
-			want = v1.Span_SPAN_KIND_CLIENT
+		want := int32(v1.Span_SPAN_KIND_SERVER)
+		if span.Kind() == int32(v1.Span_SPAN_KIND_SERVER) {
+			want = int32(v1.Span_SPAN_KIND_CLIENT)
 		}
-		if spans[lo].span.Kind == want {
+		if spans[lo].span.Kind() == want {
 			return lo
 		}
-		if spans[lo+1].span.Kind == want {
+		if spans[lo+1].span.Kind() == want {
 			return lo + 1
 		}
 	}
@@ -348,17 +424,16 @@ func isRootID(id []byte) bool {
 	return true
 }
 
-// serviceName returns the last string service.name attribute, the value
-// vParquet stores as the resource's service name. Non-string values are
-// ignored.
-func serviceName(attrs []*commonv1.KeyValue) string {
-	service := ""
+// serviceName borrows the last string service.name attribute, or returns nil
+// if there is none. Non-string values are ignored.
+func serviceName(attrs []*commonv1.KeyValue) *string {
+	var service *string
 	for _, kv := range attrs {
 		if kv.GetKey() != attrServiceName {
 			continue
 		}
 		if s, ok := kv.GetValue().GetValue().(*commonv1.AnyValue_StringValue); ok && s != nil {
-			service = s.StringValue
+			service = &s.StringValue
 		}
 	}
 	return service
@@ -380,8 +455,8 @@ func (f *Fingerprinter) identityHash(service, name string) uint64 {
 
 func sameIdentity(spans []spanRef, identities []uint64, a, b int) bool {
 	return identities[a] == identities[b] &&
-		spans[a].service == spans[b].service &&
-		spans[a].span.Name == spans[b].span.Name
+		spans[a].serviceName() == spans[b].serviceName() &&
+		spans[a].span.Name() == spans[b].span.Name()
 }
 
 // windowHash combines the identity hashes in window, ancestor first, into one

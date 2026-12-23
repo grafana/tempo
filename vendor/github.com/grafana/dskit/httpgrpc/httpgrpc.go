@@ -58,12 +58,11 @@ func FromHTTPRequest(r *http.Request) (*HTTPRequest, error) {
 
 // ToHTTPRequest converts httpgrpc.HTTPRequest to http.Request.
 func ToHTTPRequest(ctx context.Context, r *HTTPRequest) (*http.Request, error) {
-	req, err := http.NewRequest(r.Method, r.Url, nopCloser{Buffer: bytes.NewBuffer(r.Body)})
+	req, err := http.NewRequestWithContext(ctx, r.Method, r.Url, nopCloser{Buffer: bytes.NewBuffer(r.Body)})
 	if err != nil {
 		return nil, err
 	}
 	ToHeader(r.Headers, req.Header)
-	req = req.WithContext(ctx)
 	req.RequestURI = r.Url
 	req.ContentLength = int64(len(r.Body))
 	return req, nil

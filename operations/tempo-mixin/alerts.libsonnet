@@ -296,7 +296,7 @@
             expr: |||
               sum(increase(tempo_backend_scheduler_compaction_tenant_empty_job_total{namespace=~"%s"}[1m])) by (%s) > %s
             ||| % [$._config.namespace, $._config.group_by_cluster, $._config.alerts.backend_scheduler_compaction_tenant_empty_job_count_per_minute],
-            'for': '10m',
+            'for': '1h',
             labels: {
               severity: 'warning',
             },

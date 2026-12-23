@@ -283,18 +283,6 @@ func TestQueryBudgetChargeWareWithoutAdmission(t *testing.T) {
 	require.Zero(t, counterValue(t, reg, "tempo_query_frontend_query_budget_charged_total", map[string]string{"tenant": "a"}))
 }
 
-// the settle option settles the jobs of the query whose cell is on the context
-func TestQueryBudgetSettleOption(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	budget := querybudget.New(testBudgetLimits{"a": {querybudget.ModeEnabled, 1000, 1000}}, reg)
-
-	ctx := admittedContext(context.Background(), budget, "a")
-	mc := combiner.NewTraceByIDMetricsCombiner(queryBudgetSettleOption(ctx))
-	mc.Combine(&tempopb.TraceByIDMetrics{InspectedBytes: 300}, budgetTestResponse{cost: jobcost.Cost{Kind: jobcost.KindBlock, Base: 1, Estimate: 100}, tenant: "a"})
-
-	require.InDelta(t, 200, counterValue(t, reg, "tempo_query_frontend_query_budget_charged_total", map[string]string{"tenant": "a", "op": "search"}), 0.001)
-}
-
 type budgetTestResponse struct {
 	cost   jobcost.Cost
 	tenant string

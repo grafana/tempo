@@ -24,6 +24,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/cache"
 	"github.com/grafana/tempo/v3/pkg/model/tracediff"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/pkg/util/tracing"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
@@ -42,9 +43,9 @@ var (
 
 // newTraceDiffHandler creates an HTTP handler for trace diff requests.
 // EXPERIMENTAL: this endpoint is not yet a stable API contract.
-func newTraceDiffHandler(_ Config, apiPrefix string, tracePipeline pipeline.AsyncRoundTripper[combiner.PipelineResponse], o overrides.Interface, combinerFn func(int, api.MarshallingFormat, combiner.TraceRedactor, combiner.TraceByIDV2Options, ...combiner.Option) combiner.GRPCCombiner[*tempopb.TraceByIDResponse], _ cache.Provider, logger log.Logger, dataAccessController DataAccessController) http.RoundTripper {
+func newTraceDiffHandler(_ Config, apiPrefix string, tracePipeline pipeline.AsyncRoundTripper[combiner.PipelineResponse], o overrides.Interface, combinerFn func(int, api.MarshallingFormat, combiner.TraceRedactor, combiner.TraceByIDV2Options, ...combiner.Option) combiner.GRPCCombiner[*tempopb.TraceByIDResponse], reporter *jobReporter, _ cache.Provider, logger log.Logger, dataAccessController DataAccessController) http.RoundTripper {
 	fetchTrace := func(ctx context.Context, tenant string, traceReq api.TraceDiffTraceRequest, headers http.Header) (*tempopb.TraceByIDResponse, error) {
-		return fetchTraceForDiff(ctx, tenant, traceReq, headers, apiPrefix, tracePipeline, o, combinerFn, logger, dataAccessController)
+		return fetchTraceForDiff(ctx, tenant, traceReq, headers, apiPrefix, tracePipeline, o, combinerFn, reporter, logger, dataAccessController)
 	}
 
 	return RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -83,25 +84,50 @@ func newTraceDiffHandler(_ Config, apiPrefix string, tracePipeline pipeline.Asyn
 			"compare_range_nanos", traceRange(diffReq.Compare.StartTime, diffReq.Compare.EndTime).Nanoseconds(),
 		)
 
-		baseResp, compareResp, err := fetchTracesForDiff(req.Context(), tenant, diffReq, req.Header, fetchTrace)
-		if err != nil {
-			return traceDiffErrorResponse(err), nil
+		var (
+			baseResp, compareResp *tempopb.TraceByIDResponse
+			diffErr               error
+		)
+		start := time.Now()
+		// every diff is logged, also if it failed. the inspected bytes are those of the traces that were fetched
+		defer func() {
+			inspectedBytes := baseResp.GetMetrics().GetInspectedBytes() + compareResp.GetMetrics().GetInspectedBytes()
+			traceID, _ := tracing.ExtractTraceID(req.Context())
+			recordResult(
+				level.Info(logger), req.Context(), nil,
+				"msg", "trace diff response",
+				"tenant", tenant,
+				"traceID", traceID,
+				"path", req.URL.Path,
+				"format", diffReq.Format,
+				"base_trace_id", diffReq.Base.TraceID,
+				"compare_trace_id", diffReq.Compare.TraceID,
+				"duration_seconds", time.Since(start).Seconds(),
+				"inspected_bytes", inspectedBytes,
+				"err", diffErr,
+			)
+		}()
+
+		baseResp, compareResp, diffErr = fetchTracesForDiff(req.Context(), tenant, diffReq, req.Header, fetchTrace)
+		if diffErr != nil {
+			return traceDiffErrorResponse(diffErr), nil
 		}
 		// Trace diff intentionally uses the single-trace limit as a combined input budget.
 		// Diffing holds both traces plus normalized/indexed structures in memory, so allowing
 		// two max-sized traces would preserve the worst case this guard is meant to avoid.
-		if err := validateTraceDiffInputSize(baseResp.Trace, compareResp.Trace, o.MaxBytesPerTrace(tenant)); err != nil {
-			return traceDiffErrorResponse(err), nil
+		if diffErr = validateTraceDiffInputSize(baseResp.Trace, compareResp.Trace, o.MaxBytesPerTrace(tenant)); diffErr != nil {
+			return traceDiffErrorResponse(diffErr), nil
 		}
 
-		result, err := buildTraceDiffResponse(baseResp.Trace, compareResp.Trace, diffReq.Format)
-		if err != nil {
-			return traceDiffErrorResponse(err), nil
+		var result any
+		if result, diffErr = buildTraceDiffResponse(baseResp.Trace, compareResp.Trace, diffReq.Format); diffErr != nil {
+			return traceDiffErrorResponse(diffErr), nil
 		}
 
 		body, err := json.Marshal(result)
 		if err != nil {
-			return nil, fmt.Errorf("marshal trace diff response: %w", err)
+			diffErr = fmt.Errorf("marshal trace diff response: %w", err)
+			return nil, diffErr
 		}
 		return traceDiffJSONResponse(body), nil
 	})
@@ -180,7 +206,7 @@ func buildTraceDiffTraceByIDRequest(ctx context.Context, apiPrefix string, trace
 	return mux.SetURLVars(req, map[string]string{"traceID": traceReq.TraceID})
 }
 
-func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDiffTraceRequest, headers http.Header, apiPrefix string, tracePipeline pipeline.AsyncRoundTripper[combiner.PipelineResponse], o overrides.Interface, combinerFn func(int, api.MarshallingFormat, combiner.TraceRedactor, combiner.TraceByIDV2Options, ...combiner.Option) combiner.GRPCCombiner[*tempopb.TraceByIDResponse], logger log.Logger, dataAccessController DataAccessController) (*tempopb.TraceByIDResponse, error) {
+func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDiffTraceRequest, headers http.Header, apiPrefix string, tracePipeline pipeline.AsyncRoundTripper[combiner.PipelineResponse], o overrides.Interface, combinerFn func(int, api.MarshallingFormat, combiner.TraceRedactor, combiner.TraceByIDV2Options, ...combiner.Option) combiner.GRPCCombiner[*tempopb.TraceByIDResponse], reporter *jobReporter, logger log.Logger, dataAccessController DataAccessController) (*tempopb.TraceByIDResponse, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -195,9 +221,8 @@ func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDif
 		return nil, fmt.Errorf("fetch trace %s: %w", traceReq.TraceID, err)
 	}
 
-	// diff works on full traces, so no spanset filter. the jobs are only settled in the query budget, a diff is
-	// not reported like a trace by id query.
-	comb := combinerFn(o.MaxBytesPerTrace(tenant), api.MarshallingFormatProtobuf, traceRedactor, combiner.TraceByIDV2Options{}, queryBudgetSettleOption(ctx))
+	// diff works on full traces, so no spanset filter. the jobs are reported like the jobs of a trace by id query.
+	comb := combinerFn(o.MaxBytesPerTrace(tenant), api.MarshallingFormatProtobuf, traceRedactor, combiner.TraceByIDV2Options{}, reporter.option(ctx, tenant))
 	for {
 		resp, done, err := resps.Next(ctx)
 		if err != nil {
@@ -217,11 +242,12 @@ func fetchTraceForDiff(ctx context.Context, tenant string, traceReq api.TraceDif
 	if err != nil {
 		return nil, fmt.Errorf("finalize trace %s response: %w", traceReq.TraceID, err)
 	}
+	// the response is also returned with these errors, for the bytes its jobs inspected
 	if traceResp == nil || !traceHasSpans(traceResp.Trace) {
-		return nil, fmt.Errorf("trace %s: %w", traceReq.TraceID, errTraceDiffTraceNotFound)
+		return traceResp, fmt.Errorf("trace %s: %w", traceReq.TraceID, errTraceDiffTraceNotFound)
 	}
 	if traceResp.GetStatus() == tempopb.PartialStatus_PARTIAL {
-		return nil, fmt.Errorf("trace %s: %w", traceReq.TraceID, errTraceDiffPartialTrace)
+		return traceResp, fmt.Errorf("trace %s: %w", traceReq.TraceID, errTraceDiffPartialTrace)
 	}
 	return traceResp, nil
 }
@@ -236,26 +262,25 @@ func fetchTracesForDiff(ctx context.Context, tenant string, diffReq *api.TraceDi
 	)
 
 	g.Go(func() error {
-		resp, err := fetchTrace(ctx, tenant, diffReq.Base, baseHeaders)
+		var err error
+		baseResp, err = fetchTrace(ctx, tenant, diffReq.Base, baseHeaders)
 		if err != nil {
 			return fmt.Errorf("fetch base trace: %w", err)
 		}
-		baseResp = resp
 		return nil
 	})
 	g.Go(func() error {
-		resp, err := fetchTrace(ctx, tenant, diffReq.Compare, compareHeaders)
+		var err error
+		compareResp, err = fetchTrace(ctx, tenant, diffReq.Compare, compareHeaders)
 		if err != nil {
 			return fmt.Errorf("fetch compare trace: %w", err)
 		}
-		compareResp = resp
 		return nil
 	})
 
-	if err := g.Wait(); err != nil {
-		return nil, nil, err
-	}
-	return baseResp, compareResp, nil
+	// the responses fetched so far are also returned with an error, for the bytes their jobs inspected
+	err := g.Wait()
+	return baseResp, compareResp, err
 }
 
 func traceRedactorForDiff(req *http.Request, logger log.Logger, dataAccessController DataAccessController) (combiner.TraceRedactor, error) {

@@ -307,6 +307,30 @@ func TestWeightMiddlewareStampsQueryShape(t *testing.T) {
 		assert.Equal(t, QueryTypeTraces, qs.Type)
 		assert.Equal(t, TraceByIDWeight, qs.Weight)
 	})
+
+	// a trace diff runs two trace by ID queries on the same cell concurrently
+	t.Run("concurrent requests on the same cell", func(t *testing.T) {
+		rt := NewWeightRequestWare(TraceByID, config).Wrap(nextRequest)
+		ctx := WithQueryShapeCell(context.Background())
+
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost:8080/api/v2/traces/abc", nil)
+				require.NoError(t, err)
+				resp, err := rt.RoundTrip(NewHTTPRequest(req))
+				require.NoError(t, err)
+				_, _, err = resp.Next(context.Background())
+				require.NoError(t, err)
+			})
+		}
+		wg.Wait()
+
+		qs, ok := QueryShapeFromContext(ctx)
+		require.True(t, ok)
+		assert.Equal(t, QueryTypeTraces, qs.Type)
+		assert.Equal(t, TraceByIDWeight, qs.Weight)
+	})
 }
 
 func TestQueryShapeCellWithoutCell(t *testing.T) {

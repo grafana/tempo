@@ -110,6 +110,16 @@ func TestParseLenient(t *testing.T) {
 			expected: "{ true }",
 		},
 		{
+			name:     "unscoped span-prefixed attribute after parent attribute",
+			in:       `{ parent.a = 1 && .span.x = 2 }`,
+			expected: "{ (parent.a = 1) && (.span.x = 2) }",
+		},
+		{
+			name:     "incomplete matcher after parent and unscoped resource-prefixed attributes",
+			in:       `{ parent.a = 1 && .resource.x = 2 && .b = }`,
+			expected: "{ ((parent.a = 1) && (.resource.x = 2)) && true }",
+		},
+		{
 			name:     "event scoped attribute incomplete",
 			in:       `{ event.foo = }`,
 			expected: "{ true }",

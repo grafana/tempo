@@ -28,24 +28,16 @@ func InjectIntoGRPCRequest(ctx context.Context) (context.Context, error) {
 		return ctx, err
 	}
 
-	md, ok := metadata.FromOutgoingContext(ctx)
-	if !ok {
-		md = metadata.New(map[string]string{})
-	}
-	newCtx := ctx
-	if orgIDs, ok := md[lowerOrgIDHeaderName]; ok {
-		if len(orgIDs) == 1 {
-			if orgIDs[0] != orgID {
-				return ctx, ErrDifferentOrgIDPresent
-			}
-		} else {
-			return ctx, ErrTooManyOrgIDs
+	orgIDs := metadata.ValueFromOutgoingContext(ctx, lowerOrgIDHeaderName)
+	switch len(orgIDs) {
+	case 0:
+		return metadata.AppendToOutgoingContext(ctx, lowerOrgIDHeaderName, orgID), nil
+	case 1:
+		if orgIDs[0] != orgID {
+			return ctx, ErrDifferentOrgIDPresent
 		}
-	} else {
-		md = md.Copy()
-		md[lowerOrgIDHeaderName] = []string{orgID}
-		newCtx = metadata.NewOutgoingContext(ctx, md)
+		return ctx, nil
+	default:
+		return ctx, ErrTooManyOrgIDs
 	}
-
-	return newCtx, nil
 }

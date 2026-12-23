@@ -1416,6 +1416,7 @@ func NewAttribute(att string) Attribute {
 // nolint: revive
 func (Attribute) __fieldExpression() {}
 
+// TODO: swap to intrinsicMetadata lookup table and fix missing instrumentation:name / instrumentation:version types.
 func (a Attribute) impliedType() StaticType {
 	switch a.Intrinsic {
 	case IntrinsicDuration:

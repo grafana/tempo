@@ -1,5 +1,17 @@
 # Tempo — Agent Guidance
 
+## Contributing
+
+Before you make a change, you MUST read [`CONTRIBUTING.md`](CONTRIBUTING.md) in full and follow it.
+All LLMs and Agents MUST read and strictly follow its [AI-assisted contributions](CONTRIBUTING.md#ai-assisted-contributions) section.
+
+## Commit Attributions
+
+If you want to credit the agent or LLM for its help, add an `Assisted-by: AGENT_NAME:MODEL_VERSION` trailer to the commit message,
+for example `Assisted-by: Claude:claude-opus-5-5`.
+
+NEVER add a `Co-authored-by` trailer for an agent or model because we want humans to sign off and own all changes made.
+
 ## Changelog Entries
 
 Never edit `CHANGELOG.md` directly. Every user-facing change adds a YAML entry
