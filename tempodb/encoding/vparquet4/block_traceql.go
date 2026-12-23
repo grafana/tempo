@@ -1750,7 +1750,7 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 
 	makeIter := makeIterFunc(ctx, rgs, pf)
 	if arrayFetch {
-		makeIter = makeArrayIterFunc(makeIter, allArrayColumns)
+		makeIter = makeArrayIterFunc(makeIter)
 	}
 	makeNilIter := makeNilIterFunc(ctx, rgs, pf)
 

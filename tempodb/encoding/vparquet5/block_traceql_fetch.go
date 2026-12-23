@@ -1408,14 +1408,13 @@ type spanCollector2 struct {
 	firstPassTraceCopied    bool
 	firstPassResourceCopied bool
 
-	// The elements of a dedicated column list can arrive in separate results. listAttrs[listIdx] is the value
-	// that the last dedicated entry was added to, listRow the row number of that entry, and listStrs or
-	// listInts hold the elements of the value once it is an array.
-	listAttrs *[]attrVal
-	listIdx   int
-	listRow   parquetquery.RowNumber
-	listStrs  []string
-	listInts  []int
+	// The elements of a dedicated column list can arrive in separate results. list is the value that the last
+	// dedicated entry was added to, listRow the row number of that entry, and listStrs or listInts hold the
+	// elements of the value once it is an array.
+	list     *attrVal
+	listRow  parquetquery.RowNumber
+	listStrs []string
+	listInts []int
 
 	name string
 }
@@ -1475,7 +1474,7 @@ func (c *spanCollector2) Reset(rowNumber parquetquery.RowNumber) {
 	}
 	c.at.rowNum = rowNumber
 	c.atRes.RowNumber = rowNumber
-	c.listAttrs = nil
+	c.list = nil
 }
 
 func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
@@ -1717,39 +1716,21 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 				panic("unhandled scopedAttribute: " + scope.String())
 			}
 
-			for _, e := range res.Entries {
-				x := attrVal{
-					a: traceql.NewScopedAttribute(scope, false, e.Key),
-				}
-				if e.Value.RepetitionLevel() == listLevel && c.extendList(attrs, x.a, e.Value, res.RowNumber, listLevel) {
+			for i := 0; i < len(res.Entries); {
+				e := res.Entries[i]
+				a := traceql.NewScopedAttribute(scope, false, e.Key)
+				if e.Value.RepetitionLevel() == listLevel && c.extendList(*attrs, a, e.Value, res.RowNumber, listLevel) {
+					i++
 					continue
 				}
 
-				switch e.Value.Kind() {
-				case parquet.Boolean:
-					x.s = traceql.NewStaticBool(e.Value.Boolean())
-				case parquet.Int32, parquet.Int64:
-					x.s = traceql.NewStaticInt(int(e.Value.Int64()))
-				case parquet.Float:
-					x.s = traceql.NewStaticFloat(e.Value.Double())
-				case parquet.ByteArray:
-					x.s = traceql.NewStaticString(unsafeToString(e.Value.Bytes()))
-				default:
-					if e.Value.IsNull() {
-						// Record the null/missing-attribute match with StaticNil (mismatch: false)
-						// so minAttributes counts it while AttributeFor treats the attribute as absent.
-						x.s = traceql.StaticNil
-					} else {
-						panic("unhandled attribute value kind: " + e.Value.Kind().String())
-					}
+				var n int
+				*attrs, n = appendDedicated(*attrs, a, res, i, listLevel)
+				i += n
+				c.list, c.listRow = nil, res.RowNumber
+				if n == 1 { // a list with more elements in one result is complete
+					c.list = &(*attrs)[len(*attrs)-1]
 				}
-
-				// A dedicated column nil must not hide a value of another type read from generic attributes.
-				if e.Value.IsNull() && hasAttr(*attrs, x.a) {
-					continue
-				}
-				*attrs = append(*attrs, x)
-				c.listAttrs, c.listIdx, c.listRow = attrs, len(*attrs)-1, res.RowNumber
 			}
 		}
 	}
@@ -1759,27 +1740,26 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 // before and belongs to the same list. The first element of a list can be filtered out, so the row number
 // must show that both elements have the same parent. The second element turns the scalar into an array
 // with new storage, later elements are appended.
-func (c *spanCollector2) extendList(attrs *[]attrVal, a traceql.Attribute, v parquet.Value, rowNumber parquetquery.RowNumber, listLevel int) bool {
-	if c.listAttrs != attrs || c.listIdx != len(*attrs)-1 || (*attrs)[c.listIdx].a != a ||
+func (c *spanCollector2) extendList(attrs []attrVal, a traceql.Attribute, v parquet.Value, rowNumber parquetquery.RowNumber, listLevel int) bool {
+	if len(attrs) == 0 || c.list != &attrs[len(attrs)-1] || c.list.a != a ||
 		!parquetquery.EqualRowNumber(listLevel-1, c.listRow, rowNumber) {
 		return false
 	}
 
-	last := &(*attrs)[c.listIdx]
-	switch last.s.Type {
+	switch c.list.s.Type {
 	case traceql.TypeString:
-		c.listStrs = []string{last.s.EncodeToString(false), unsafeToString(v.Bytes())}
-		last.s = traceql.NewStaticStringArray(c.listStrs)
+		c.listStrs = []string{c.list.s.EncodeToString(false), unsafeToString(v.Bytes())}
+		c.list.s = traceql.NewStaticStringArray(c.listStrs)
 	case traceql.TypeStringArray:
 		c.listStrs = append(c.listStrs, unsafeToString(v.Bytes()))
-		last.s = traceql.NewStaticStringArray(c.listStrs)
+		c.list.s = traceql.NewStaticStringArray(c.listStrs)
 	case traceql.TypeInt:
-		first, _ := last.s.Int()
+		first, _ := c.list.s.Int()
 		c.listInts = []int{first, int(v.Int64())}
-		last.s = traceql.NewStaticIntArray(c.listInts)
+		c.list.s = traceql.NewStaticIntArray(c.listInts)
 	case traceql.TypeIntArray:
 		c.listInts = append(c.listInts, int(v.Int64()))
-		last.s = traceql.NewStaticIntArray(c.listInts)
+		c.list.s = traceql.NewStaticIntArray(c.listInts)
 	default:
 		return false
 	}

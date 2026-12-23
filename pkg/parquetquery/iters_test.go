@@ -295,47 +295,36 @@ func TestSyncIteratorSeekReslice(t *testing.T) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			type hit struct {
-				rn RowNumber
-				v  int64
-			}
-			opts := func(filter Predicate) []SyncIteratorOpt {
-				return []SyncIteratorOpt{SyncIteratorOptSelectAs("v"), SyncIteratorOptMaxDefinitionLevel(tc.maxDef), SyncIteratorOptPredicate(filter)}
+			newIter := func(filter Predicate) *SyncIterator {
+				return NewSyncIterator(context.TODO(), tc.pf.RowGroups(), 0, SyncIteratorOptSelectAs("v"), SyncIteratorOptMaxDefinitionLevel(tc.maxDef), SyncIteratorOptPredicate(filter))
 			}
 
-			var want []hit
-			all := NewSyncIterator(context.TODO(), tc.pf.RowGroups(), 0, opts(nil)...)
+			all := newIter(nil)
 			defer all.Close()
-			for i := 0; ; i++ {
-				res, err := all.Next()
-				require.NoError(t, err)
-				if res == nil {
-					break
-				}
-				if i < tc.before || CompareRowNumbers(tc.seekDef, res.RowNumber, tc.seekTo) >= 0 {
-					want = append(want, hit{res.RowNumber, res.Entries[0].Value.Int64()})
+			var want []dictHit
+			for i, h := range collectHits(t, all, 0) {
+				if i < tc.before || CompareRowNumbers(tc.seekDef, h.rn, tc.seekTo) >= 0 {
+					want = append(want, h)
 				}
 			}
 
-			iter := NewSyncIterator(context.TODO(), tc.pf.RowGroups(), 0, opts(tc.filter)...)
+			iter := newIter(tc.filter)
 			defer iter.Close()
-			var got []hit
+			var got []dictHit
 			for range tc.before {
 				res, err := iter.Next()
 				require.NoError(t, err)
 				require.NotNil(t, res)
-				got = append(got, hit{res.RowNumber, res.Entries[0].Value.Int64()})
+				got = append(got, newDictHit(res))
 			}
 			res, err := iter.SeekTo(tc.seekTo, tc.seekDef)
 			require.NoError(t, err)
+			require.NotNil(t, res)
 			// a resliced page starts right before the target, an unsliced one at the row group start
 			require.Equal(t, TruncateRowNumber(0, tc.seekTo).Preceding(), iter.currPageMin, "the seek must reslice the page")
 			require.NotEqual(t, iter.currRowGroupMin, iter.currPageMin, "the seek must reslice the page")
-			for res != nil {
-				got = append(got, hit{res.RowNumber, res.Entries[0].Value.Int64()})
-				res, err = iter.Next()
-				require.NoError(t, err)
-			}
+			got = append(got, newDictHit(res))
+			got = append(got, collectHits(t, iter, 0)...)
 			require.Equal(t, want, got)
 		})
 	}
