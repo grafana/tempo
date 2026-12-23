@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -5248,75 +5247,54 @@ func TestArrayFetchResolution(t *testing.T) {
 // TestMetricsArrayLabels checks that array labels survive the proto conversion between the query layers.
 func TestMetricsArrayLabels(t *testing.T) {
 	const start = uint64(1 * time.Second)
-	values := []Static{
+	counts := map[string]float64{} // number of spans by value
+	var spans []Span
+	for i, v := range []Static{
 		NewStaticStringArray([]string{"a", "b"}),
 		NewStaticStringArray([]string{"a", "c"}),
 		NewStaticIntArray([]int{1, 2}),
 		NewStaticFloatArray([]float64{1.5, 2.5}),
 		NewStaticBooleanArray([]bool{true, false}),
 		NewStaticString("a"),
-	}
-	var spans []Span
-	for i, v := range values {
+	} {
+		counts[v.String()] = float64(i + 1)
 		for range i + 1 {
 			span := newMockSpan(nil).WithStartTime(start + 1).WithDuration(uint64(time.Second))
 			span.attributes[NewScopedAttribute(AttributeScopeSpan, false, "x")] = v
 			spans = append(spans, span)
 		}
 	}
-
-	sum := func(s TimeSeries) (total float64) {
-		for _, v := range s.Values {
-			if !math.IsNaN(v) {
-				total += v
-			}
-		}
-		return total
-	}
-	request := func(query string) *tempopb.QueryRangeRequest {
-		return &tempopb.QueryRangeRequest{Query: query, Start: start, End: 3 * start, Step: uint64(time.Second)}
+	averages := map[string]float64{} // every span takes a second
+	for v := range counts {
+		averages[v] = 1
 	}
 
-	for _, fn := range []string{"count_over_time()", "avg_over_time(duration)", "count_over_time() by (span.x) | topk(10)"} {
-		if !strings.Contains(fn, "by") {
-			fn += " by (span.x)"
-		}
-		t.Run(fn, func(t *testing.T) {
-			res, _, err := runTraceQLMetric(request("{ } | "+fn), spans)
+	for query, want := range map[string]map[string]float64{
+		"{ } | count_over_time() by (span.x)":            counts,
+		"{ } | count_over_time() by (span.x) | topk(10)": counts,
+		"{ } | avg_over_time(duration) by (span.x)":      averages,
+		"{ } | compare({ true })":                        counts,
+	} {
+		t.Run(query, func(t *testing.T) {
+			req := &tempopb.QueryRangeRequest{Query: query, Start: start, End: 3 * start, Step: uint64(time.Second)}
+			res, _, err := runTraceQLMetric(req, spans)
 			require.NoError(t, err)
 
-			got := map[StaticMapKey]float64{}
+			got := map[string]float64{}
 			for _, s := range res {
 				for _, l := range s.Labels {
-					if l.Name == "span.x" {
-						got[l.Value.MapKey()] += sum(s)
+					if l.Name != "span.x" {
+						continue
+					}
+					for _, v := range s.Values {
+						if !math.IsNaN(v) {
+							got[l.Value.String()] += v
+						}
 					}
 				}
 			}
-			want := map[StaticMapKey]float64{}
-			for i, v := range values {
-				want[v.MapKey()] = float64(i + 1)
-				if strings.HasPrefix(fn, "avg") {
-					want[v.MapKey()] = 1
-				}
-			}
+			delete(got, NewStaticString("nil").String()) // compare() adds a total for each attribute
 			require.Equal(t, want, got)
 		})
 	}
-
-	t.Run("compare", func(t *testing.T) {
-		res, _, err := runTraceQLMetric(request("{ } | compare({ true })"), spans)
-		require.NoError(t, err)
-		got := map[StaticMapKey]float64{}
-		for _, s := range res {
-			for _, l := range s.Labels {
-				if l.Name == "span.x" {
-					got[l.Value.MapKey()] += sum(s)
-				}
-			}
-		}
-		for i, v := range values {
-			require.Equal(t, float64(i+1), got[v.MapKey()], v.String())
-		}
-	})
 }

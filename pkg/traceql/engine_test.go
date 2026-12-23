@@ -204,54 +204,6 @@ func TestEngine_Execute(t *testing.T) {
 	assert.Equal(t, uint64(100_00), response.Metrics.InspectedBytes)
 }
 
-// TestEngine_ExecuteArrayConditions runs queries that the rewriter turns into IN, NOT IN,
-// MATCH ANY and MATCH NONE against spans with array attributes.
-func TestEngine_ExecuteArrayConditions(t *testing.T) {
-	tags := NewScopedAttribute(AttributeScopeSpan, false, "tags")
-	spans := func() []Span {
-		return []Span{
-			&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"a", "b"})}},
-			&mockSpan{id: []byte{2}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"b", "c"})}},
-			&mockSpan{id: []byte{3}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"c", "d"})}},
-			&mockSpan{id: []byte{4}, attributes: map[Attribute]Static{tags: NewStaticString("a")}},
-		}
-	}
-
-	testCases := []struct {
-		query    string
-		expected []string
-	}{
-		{`{ span.tags = "a" || span.tags = "b" }`, []string{"0000000000000001", "0000000000000002", "0000000000000004"}},
-		{`{ span.tags != "a" && span.tags != "b" }`, []string{"0000000000000003"}},
-		{`{ span.tags =~ "a.*" || span.tags =~ "d.*" }`, []string{"0000000000000001", "0000000000000003", "0000000000000004"}},
-		{`{ span.tags !~ "a.*" && span.tags !~ "d.*" }`, []string{"0000000000000002"}},
-		// The rewriter doesn't run inside !( ) yet. These rows guard the rewrite once it does.
-		{`{ !(span.tags = "a" || span.tags = "b") }`, []string{"0000000000000003"}},
-		{`{ !(span.tags != "a" && span.tags != "b") }`, []string{"0000000000000001", "0000000000000002", "0000000000000004"}},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.query, func(t *testing.T) {
-			fetcher := MockSpanSetFetcher{
-				iterator: &MockSpanSetIterator{results: []*Spanset{{TraceID: []byte{1}, Spans: spans()}}},
-			}
-			req := &tempopb.SearchRequest{Query: tc.query, SpansPerSpanSet: 10}
-			response, err := NewEngine().ExecuteSearch(context.Background(), req, &fetcher)
-			require.NoError(t, err)
-
-			var actual []string
-			for _, tr := range response.Traces {
-				for _, ss := range tr.SpanSets {
-					for _, s := range ss.Spans {
-						actual = append(actual, s.SpanID)
-					}
-				}
-			}
-			sort.Strings(actual)
-			require.Equal(t, tc.expected, actual)
-		})
-	}
-}
-
 func TestEngine_asTraceSearchMetadata(t *testing.T) {
 	now := time.Now()
 
@@ -775,36 +727,24 @@ func TestExecuteTagValues(t *testing.T) {
 }
 
 func TestStaticFromAnyValueArray(t *testing.T) {
-	str := func(s string) *v1.AnyValue {
-		return &v1.AnyValue{Value: &v1.AnyValue_StringValue{StringValue: s}}
-	}
-	i := func(n int64) *v1.AnyValue {
-		return &v1.AnyValue{Value: &v1.AnyValue_IntValue{IntValue: n}}
-	}
-	d := func(f float64) *v1.AnyValue {
-		return &v1.AnyValue{Value: &v1.AnyValue_DoubleValue{DoubleValue: f}}
-	}
-	b := func(v bool) *v1.AnyValue {
-		return &v1.AnyValue{Value: &v1.AnyValue_BoolValue{BoolValue: v}}
-	}
-
+	str, num, float, boolean := NewStaticString("a").AsAnyValue(), NewStaticInt(1).AsAnyValue(), NewStaticFloat(1.5).AsAnyValue(), NewStaticBool(true).AsAnyValue()
 	cases := []struct {
 		name string
 		vals []*v1.AnyValue
 		want Static
 	}{
 		{"nil array", nil, NewStaticNil()},
-		{"string array", []*v1.AnyValue{str("a"), str("b")}, NewStaticStringArray([]string{"a", "b"})},
-		{"int array", []*v1.AnyValue{i(1), i(2)}, NewStaticIntArray([]int{1, 2})},
-		{"float array", []*v1.AnyValue{d(1.5), d(2.5)}, NewStaticFloatArray([]float64{1.5, 2.5})},
-		{"bool array", []*v1.AnyValue{b(true), b(false)}, NewStaticBooleanArray([]bool{true, false})},
-		// single-element arrays collapse to a scalar.
-		{"single string collapses", []*v1.AnyValue{str("only")}, NewStaticString("only")},
-		{"single int collapses", []*v1.AnyValue{i(7)}, NewStaticInt(7)},
-		// a mixed-type array is unsupported in storage.
-		{"empty array is nil", []*v1.AnyValue{}, NewStaticNil()},
-		{"nil element is nil", []*v1.AnyValue{str("a"), nil}, NewStaticNil()},
-		{"mixed type is nil", []*v1.AnyValue{str("a"), i(1)}, NewStaticNil()},
+		{"empty array", []*v1.AnyValue{}, NewStaticNil()},
+		{"string array", []*v1.AnyValue{str, str}, NewStaticStringArray([]string{"a", "a"})},
+		{"int array", []*v1.AnyValue{num, num}, NewStaticIntArray([]int{1, 1})},
+		{"float array", []*v1.AnyValue{float, float}, NewStaticFloatArray([]float64{1.5, 1.5})},
+		{"bool array", []*v1.AnyValue{boolean, boolean}, NewStaticBooleanArray([]bool{true, true})},
+		{"single string", []*v1.AnyValue{str}, NewStaticString("a")},
+		{"single int", []*v1.AnyValue{num}, NewStaticInt(1)},
+		{"single nil", []*v1.AnyValue{nil}, NewStaticNil()},
+		{"single array", []*v1.AnyValue{NewStaticIntArray([]int{1, 2}).AsAnyValue()}, NewStaticNil()},
+		{"nil element", []*v1.AnyValue{str, nil}, NewStaticNil()},
+		{"mixed types", []*v1.AnyValue{str, num}, NewStaticNil()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
