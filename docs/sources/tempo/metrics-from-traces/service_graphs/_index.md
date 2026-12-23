@@ -66,6 +66,12 @@ The processor detects virtual nodes in two ways:
   - The default peer attributes are `peer.service`, `db.name`, `db.system`, and `db.system.name`.
   - The processor searches the attributes in order and uses the first match as the virtual node name.
 
+For virtual nodes, the Tempo metrics-generator records the available span's duration
+in both `traces_service_graph_request_client_seconds` and `traces_service_graph_request_server_seconds`.
+For a virtual client, this is the server or consumer's processing time.
+For a virtual server, this is the duration observed by the caller, including network time.
+When both spans are present, each histogram uses its own span's duration.
+
 The processor identifies a database node when the span has at least one `db.namespace`, `db.name`, `db.system`, or `db.system.name` attribute.
 
 The processor determines the database node name using the following span attributes in order of precedence: `peer.service`, `server.address`, `network.peer.address:network.peer.port`, and finally the first attribute from `database_name_attributes` that the span carries.

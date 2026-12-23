@@ -383,7 +383,7 @@ func TestServiceGraphs_virtualNodes(t *testing.T) {
 	cfg := Config{}
 	cfg.RegisterFlagsAndApplyDefaults("", nil)
 
-	cfg.HistogramBuckets = []float64{0.04}
+	cfg.HistogramBuckets = []float64{0.0005, 0.04}
 	cfg.Wait = time.Nanosecond
 
 	p, err := New(cfg, "test", testRegistry, log.NewNopLogger(), prometheus.NewCounter(prometheus.CounterOpts{}), prometheus.NewCounter(prometheus.CounterOpts{}))
@@ -424,6 +424,23 @@ func TestServiceGraphs_virtualNodes(t *testing.T) {
 
 	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_total`, virtualProducerToConsumer))
 	assert.Equal(t, 0.0, testRegistry.Query(`traces_service_graph_request_failed_total`, virtualProducerToConsumer))
+
+	// The only observation for the virtual server comes from the client span.
+	assert.Equal(t, 0.000705792, testRegistry.Query(`traces_service_graph_request_client_seconds_sum`, clientToVirtualPeerLabels))
+	assert.Equal(t, 0.000705792, testRegistry.Query(`traces_service_graph_request_server_seconds_sum`, clientToVirtualPeerLabels))
+	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_server_seconds_count`, clientToVirtualPeerLabels))
+	assert.Equal(t, 0.0, testRegistry.Query(`traces_service_graph_request_server_seconds_bucket`, withLe(clientToVirtualPeerLabels, 0.0005)))
+	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_server_seconds_bucket`, withLe(clientToVirtualPeerLabels, 0.04)))
+
+	// A root server span supplies the duration for the virtual client.
+	assert.Equal(t, 0.045834496, testRegistry.Query(`traces_service_graph_request_server_seconds_sum`, userToServerLabels))
+	assert.Equal(t, 0.045834496, testRegistry.Query(`traces_service_graph_request_client_seconds_sum`, userToServerLabels))
+	assert.Equal(t, 1.0, testRegistry.Query(`traces_service_graph_request_client_seconds_count`, userToServerLabels))
+	assert.Equal(t, 0.0, testRegistry.Query(`traces_service_graph_request_client_seconds_bucket`, withLe(userToServerLabels, 0.04)))
+
+	// A root consumer span can also identify the virtual client by peer name.
+	assert.Equal(t, 0.000705792, testRegistry.Query(`traces_service_graph_request_server_seconds_sum`, virtualProducerToConsumer))
+	assert.Equal(t, 0.000705792, testRegistry.Query(`traces_service_graph_request_client_seconds_sum`, virtualProducerToConsumer))
 }
 
 func TestServiceGraphs_exemplarsCarryTraceID(t *testing.T) {
@@ -1920,6 +1937,13 @@ func TestServiceGraphs_emptyServiceNameServerSpanInfersVirtualNodeFromPeer(t *te
 			require.NoError(t, err)
 			defer p.Shutdown(context.Background())
 
+			// A server with an empty service name still reports its own duration.
+			for _, batch := range tt.batches {
+				span := batch.ScopeSpans[0].Spans[0]
+				if isServer(span.Kind) {
+					span.EndTimeUnixNano = span.StartTimeUnixNano + uint64(29*time.Millisecond)
+				}
+			}
 			p.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: tt.batches})
 			p.(*Processor).store.Expire()
 
@@ -1929,6 +1953,7 @@ func TestServiceGraphs_emptyServiceNameServerSpanInfersVirtualNodeFromPeer(t *te
 				"connection_type": "virtual_node",
 			})
 			assert.Equal(t, 1.0, testRegistry.Query("traces_service_graph_request_total", virtualNodeLabels))
+			assert.Equal(t, 0.029, testRegistry.Query("traces_service_graph_request_server_seconds_sum", virtualNodeLabels))
 		})
 	}
 }

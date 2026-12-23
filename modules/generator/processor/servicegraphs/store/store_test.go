@@ -591,6 +591,8 @@ func TestResetEdge(t *testing.T) {
 		ServerStartTimeUnixNano: 1234567890,
 		ClientEndTimeUnixNano:   9876543210,
 		Failed:                  true,
+		HasClientSpan:           true,
+		HasServerSpan:           true,
 		Dimensions:              dimensions,
 		PeerNode:                "peer-node",
 		expiration:              999999,
@@ -612,6 +614,8 @@ func TestResetEdge(t *testing.T) {
 	assert.Equal(t, uint64(0), e.ServerStartTimeUnixNano, "ServerStartTimeUnixNano should be reset")
 	assert.Equal(t, uint64(0), e.ClientEndTimeUnixNano, "ClientEndTimeUnixNano should be reset")
 	assert.Equal(t, false, e.Failed, "Failed should be reset")
+	assert.False(t, e.HasClientSpan)
+	assert.False(t, e.HasServerSpan)
 	assert.NotNil(t, e.Dimensions, "Dimensions should not be nil (preserved from original)")
 	assert.Equal(t, 0, len(e.Dimensions), "Dimensions should be empty (cleared)")
 	assert.Equal(t, "", e.PeerNode, "PeerNode should be reset")
