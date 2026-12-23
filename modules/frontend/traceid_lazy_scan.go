@@ -1,7 +1,7 @@
 package frontend
 
 import (
-	"encoding/binary"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 )
@@ -18,16 +18,8 @@ const (
 	spanStartTimeField      = 7 // Span.start_time_unix_nano
 )
 
-// Wire types of the protobuf encoding.
-const (
-	wireVarint  = 0
-	wireFixed64 = 1
-	wireBytes   = 2
-	wireFixed32 = 5
-)
-
 // spanPath is the path from tempopb.Trace to its spans.
-var spanPath = [...]uint64{traceResourceSpansField, resourceScopeSpansField, scopeSpansSpansField}
+var spanPath = [...]protowire.Number{traceResourceSpansField, resourceScopeSpansField, scopeSpansSpansField}
 
 // traceScan is what a lazy search wants to know about a marshalled tempopb.TraceByIDResponse.
 type traceScan struct {
@@ -45,14 +37,14 @@ type traceScan struct {
 }
 
 type wireField struct {
-	num  uint64
-	wire uint64
-	val  uint64 // of varint, fixed64 and fixed32 fields
+	num  protowire.Number
+	typ  protowire.Type
+	val  uint64 // of varint and fixed64 fields
 	data []byte // of length delimited fields
 }
 
 // walk calls span for every span at the end of path in b. It clears ok on invalid data.
-func (s *traceScan) walk(b []byte, path []uint64) {
+func (s *traceScan) walk(b []byte, path []protowire.Number) {
 	for len(b) > 0 && s.ok {
 		f, rest, ok := nextField(b)
 		if !ok {
@@ -64,7 +56,7 @@ func (s *traceScan) walk(b []byte, path []uint64) {
 		if f.num != path[0] {
 			continue
 		}
-		if f.wire != wireBytes {
+		if f.typ != protowire.BytesType {
 			s.ok = false
 			return
 		}
@@ -92,19 +84,19 @@ func (s *traceScan) span(b []byte) {
 
 		switch f.num {
 		case spanIDField:
-			if f.wire != wireBytes {
+			if f.typ != protowire.BytesType {
 				s.ok = false
 				return
 			}
 			id = f.data
 		case spanParentIDField:
-			if f.wire != wireBytes {
+			if f.typ != protowire.BytesType {
 				s.ok = false
 				return
 			}
 			parent = f.data
 		case spanStartTimeField:
-			if f.wire != wireFixed64 {
+			if f.typ != protowire.Fixed64Type {
 				s.ok = false
 				return
 			}
@@ -143,7 +135,7 @@ func scanTraceByIDResponse(b []byte) traceScan {
 
 		switch f.num {
 		case responseTraceField:
-			if f.wire != wireBytes {
+			if f.typ != protowire.BytesType {
 				sc.ok = false
 				continue
 			}
@@ -152,7 +144,7 @@ func scanTraceByIDResponse(b []byte) traceScan {
 				sc.walk(f.data, spanPath[:])
 			}
 		case responseStatusField:
-			if f.wire != wireVarint {
+			if f.typ != protowire.VarintType {
 				sc.ok = false
 				continue
 			}
@@ -169,40 +161,25 @@ func scanTraceByIDResponse(b []byte) traceScan {
 
 // nextField reads the first field of b. It reports false if the field is not valid.
 func nextField(b []byte) (f wireField, rest []byte, ok bool) {
-	tag, n := binary.Uvarint(b)
-	if n <= 0 {
+	num, typ, n := protowire.ConsumeTag(b)
+	if n < 0 {
 		return f, nil, false
 	}
 	b = b[n:]
-	f.num, f.wire = tag>>3, tag&7
+	f.num, f.typ = num, typ
 
-	switch f.wire {
-	case wireVarint:
-		f.val, n = binary.Uvarint(b)
-		if n <= 0 {
-			return f, nil, false
-		}
-		return f, b[n:], true
-	case wireFixed64:
-		if len(b) < 8 {
-			return f, nil, false
-		}
-		f.val = binary.LittleEndian.Uint64(b)
-		return f, b[8:], true
-	case wireFixed32:
-		if len(b) < 4 {
-			return f, nil, false
-		}
-		f.val = uint64(binary.LittleEndian.Uint32(b))
-		return f, b[4:], true
-	case wireBytes:
-		length, n := binary.Uvarint(b)
-		if n <= 0 || length > uint64(len(b)-n) {
-			return f, nil, false
-		}
-		f.data = b[n : n+int(length)]
-		return f, b[n+int(length):], true
-	default: // groups are not used
+	switch typ {
+	case protowire.VarintType:
+		f.val, n = protowire.ConsumeVarint(b)
+	case protowire.Fixed64Type:
+		f.val, n = protowire.ConsumeFixed64(b)
+	case protowire.BytesType:
+		f.data, n = protowire.ConsumeBytes(b)
+	default: // fixed32 and groups are not needed
+		n = protowire.ConsumeFieldValue(num, typ, b)
+	}
+	if n < 0 {
 		return f, nil, false
 	}
+	return f, b[n:], true
 }

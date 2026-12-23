@@ -8,6 +8,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
@@ -117,7 +118,14 @@ func TestScanTraceByIDResponse(t *testing.T) {
 			want: traceScan{ok: true, found: true, spanCount: 1, minStart: math.MaxUint64, spanIDs: [][8]byte{idOf(1)}},
 		},
 		{name: "not protobuf", body: []byte(`{"trace":{}}`), want: traceScan{found: true}},
-		{name: "unknown wire type", body: []byte{0x0b}, want: traceScan{found: true}},
+		{name: "unknown wire type", body: []byte{0x0e}, want: traceScan{found: true}},
+		{name: "field number 0", body: []byte{0x00, 0x00}, want: traceScan{found: true}},
+		{name: "unterminated group", body: []byte{0x0b}, want: traceScan{found: true}},
+		{
+			name: "group in an unknown field is skipped",
+			body: append([]byte{0x7b, 0x08, 0x01, 0x7c}, traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Status: tempopb.PartialStatus_PARTIAL})...),
+			want: traceScan{ok: true, partial: true},
+		},
 		{
 			name: "truncated",
 			body: traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: multi})[:20],
@@ -153,19 +161,8 @@ func TestScanTraceByIDResponseWrongWireTypes(t *testing.T) {
 	}
 }
 
-func wrapField(num byte, b []byte) []byte {
-	out := []byte{num<<3 | wireBytes}
-	out = append(out, protoVarint(uint64(len(b)))...)
-	return append(out, b...)
-}
-
-func protoVarint(v uint64) []byte {
-	var out []byte
-	for v >= 0x80 {
-		out = append(out, byte(v)|0x80)
-		v >>= 7
-	}
-	return append(out, byte(v))
+func wrapField(num protowire.Number, b []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), b)
 }
 
 func TestScanTraceByIDResponseLastFieldWins(t *testing.T) {
@@ -173,8 +170,8 @@ func TestScanTraceByIDResponseLastFieldWins(t *testing.T) {
 	span := []byte{}
 	span = append(span, wrapField(2, spanID(1))...)
 	span = append(span, wrapField(2, spanID(2))...)
-	span = append(span, 0x39, 5, 0, 0, 0, 0, 0, 0, 0) // field 7, fixed64
-	span = append(span, 0x39, 9, 0, 0, 0, 0, 0, 0, 0)
+	span = protowire.AppendFixed64(protowire.AppendTag(span, spanStartTimeField, protowire.Fixed64Type), 5)
+	span = protowire.AppendFixed64(protowire.AppendTag(span, spanStartTimeField, protowire.Fixed64Type), 9)
 	b := wrapField(1, wrapField(1, wrapField(2, wrapField(2, span))))
 
 	got := scanTraceByIDResponse(b)
@@ -202,6 +199,7 @@ func FuzzScanTraceByIDResponse(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte{0x0b})
+	f.Add([]byte{0x7b, 0x08, 0x01, 0x7c})
 	f.Add([]byte(`{"trace":{}}`))
 
 	f.Fuzz(func(t *testing.T, b []byte) {
