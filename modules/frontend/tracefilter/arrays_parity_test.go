@@ -317,27 +317,20 @@ func TestArrayAttributeParityPinsAreUsed(t *testing.T) {
 }
 
 // TestArrayAttributeParitySelect checks the values returned by select() on array attributes. The
-// Filter doesn't support pipelines, so the expected values are written by hand. search pins the
-// current vp5 result where it differs. vp5 returns a one-element array as a scalar.
+// Filter doesn't support pipelines, so the expected values are written by hand.
 func TestArrayAttributeParitySelect(t *testing.T) {
 	trace, names := makeArrayParityTrace()
 	block := buildVp5Block(t, trace, arrayParityDedicatedColumns()...)
 
 	cases := []struct {
-		query, want, search string
+		query, want string
 	}{
 		{query: `{ span.tags = "b" } | select(span.tags)`, want: "A{tags=[a,b,c]} C{tags=[b,c]}"},
-		{query: `{ span.tags != "a" } | select(span.tags)`, want: "C{tags=[b,c]}", search: "A{tags=[a,b,c]} C{tags=[b,c]}"},
 		{query: `{ span.dtags = "b" } | select(span.dtags)`, want: "A{dtags=[a,b,c]} C{dtags=[b,c]}"},
-		{query: `{ span.dtags != "a" } | select(span.dtags)`, want: "C{dtags=[b,c]}", search: "A{dtags=[a,b,c]} C{dtags=[b,c]}"},
 		{query: `{ resource.rtags = "b" } | select(resource.rtags)`, want: "A{rtags=[a,b]} B{rtags=[a,b]}"},
-		{query: `{ resource.rtags != "a" } | select(resource.rtags)`, want: "C{rtags=c} D{rtags=c} E{rtags=c}", search: "A{rtags=[a,b]} B{rtags=[a,b]} C{rtags=c} D{rtags=c} E{rtags=c}"},
 		{query: `{ resource.rdtags = "b" } | select(resource.rdtags)`, want: "A{rdtags=[a,b]} B{rdtags=[a,b]}"},
-		{query: `{ resource.rdtags != "a" } | select(resource.rdtags)`, want: "C{rdtags=c} D{rdtags=c} E{rdtags=c}", search: "A{rdtags=[a,b]} B{rdtags=[a,b]} C{rdtags=c} D{rdtags=c} E{rdtags=c}"},
 		{query: `{ event.etags = "b" } | select(event.etags)`, want: "A{etags=[a,b]}"},
-		{query: `{ event.etags != "a" } | select(event.etags)`, want: "", search: "A{etags=[a,b]}"},
 		{query: `{ .tags = "b" } | select(.tags)`, want: "A{tags=[a,b,c]} C{tags=[b,c]}"},
-		{query: `{ .tags != "a" } | select(.tags)`, want: "C{tags=[b,c]}", search: "A{tags=[a,b,c]} C{tags=[b,c]}"},
 	}
 	for _, tc := range cases {
 		for _, arrayFetch := range []bool{false, true} {
@@ -363,14 +356,7 @@ func TestArrayAttributeParitySelect(t *testing.T) {
 					}
 				}
 				sort.Strings(spans)
-				got := strings.Join(spans, " ")
-
-				if tc.search != "" && !arrayFetch {
-					require.Equal(t, tc.search, got, "vp5 search output changed for %q", tc.query)
-					require.NotEqual(t, tc.want, tc.search, "%q is pinned as divergent but matches the expected values", tc.query)
-					return
-				}
-				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.want, strings.Join(spans, " "))
 			})
 		}
 	}

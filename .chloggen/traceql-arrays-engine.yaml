@@ -1,6 +1,0 @@
-change_type: bug_fix
-component: traceql
-note: Fix errors in queries on array attributes, such as `{ span.tags =~ "a.*" }` or comparisons of two arrays. Arithmetic on arrays now matches no spans instead of failing.
-issues: []
-subtext:
-user: stoewer

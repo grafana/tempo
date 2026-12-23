@@ -161,14 +161,12 @@ and `!=` and `!~` can match arrays that contain the value.
 With `array_fetch`, Tempo reads the whole array of each attribute in a condition,
 so the rules above apply to the whole array.
 Enable it for a tenant with the `array_fetch` override,
-or for a single query with the `array_fetch` hint:
+or for a single query with the `array_fetch` hint,
+which takes precedence and requires the `unsafe_query_hints` override:
 
 ```
 { span.foo != "bar" } with(array_fetch=true)
 ```
-
-The hint is an unsafe query hint and requires the `unsafe_query_hints` override.
-It takes precedence over the `array_fetch` override.
 
 Fetching whole arrays processes more values,
 which can make queries on long arrays slower.
