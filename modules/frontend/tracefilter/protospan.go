@@ -67,15 +67,15 @@ func (s *protoSpan) DurationNanos() uint64 {
 	return s.span.EndTimeUnixNano - s.span.StartTimeUnixNano
 }
 
+// AllAttributesFunc does nothing. The engine calls it to try the other events and links of a span, but a
+// protoSpan is bound to one of each.
+func (s *protoSpan) AllAttributesFunc(func(traceql.Attribute, traceql.Static)) {}
+
 // The stubs below satisfy traceql.Span but panic: CompileSpansetFilter rejects the metrics and
 // structural queries that call them, so reaching one means that compile gate has drifted.
 
 func (s *protoSpan) AllAttributes() map[traceql.Attribute]traceql.Static {
 	panic("unreachable: protoSpan.AllAttributes, CompileSpansetFilter rejects metrics queries")
-}
-
-func (s *protoSpan) AllAttributesFunc(func(traceql.Attribute, traceql.Static)) {
-	panic("unreachable: protoSpan.AllAttributesFunc, CompileSpansetFilter rejects metrics queries")
 }
 
 func (s *protoSpan) DescendantOf(_, _ []traceql.Span, _, _, _ bool, _ []traceql.Span) []traceql.Span {
@@ -242,16 +242,8 @@ func countSpans(trace *tempopb.Trace) int {
 func findKV(kvs []*commonv1.KeyValue, name string) (traceql.Static, bool) {
 	for _, kv := range kvs {
 		if kv.Key == name {
-			return staticFromKeyValue(kv), true
+			return traceql.StaticFromAnyValue(kv.Value), true
 		}
 	}
 	return traceql.NewStaticNil(), false
-}
-
-// staticFromKeyValue converts a proto attribute to a traceql.Static the way vp5 reads it.
-func staticFromKeyValue(kv *commonv1.KeyValue) traceql.Static {
-	if kv.Value == nil {
-		return traceql.NewStaticNil()
-	}
-	return traceql.StaticFromAnyValue(kv.Value)
 }

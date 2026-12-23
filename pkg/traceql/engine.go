@@ -528,7 +528,7 @@ func (s Static) AsAnyValue() *common_v1.AnyValue {
 // StaticFromAnyValue converts a proto value to a Static. Like in storage, an array with a single element
 // becomes a scalar, and an empty or mixed-type array becomes nil.
 func StaticFromAnyValue(a *common_v1.AnyValue) Static {
-	switch v := a.Value.(type) {
+	switch v := a.GetValue().(type) {
 	case *common_v1.AnyValue_StringValue:
 		return NewStaticString(v.StringValue)
 	case *common_v1.AnyValue_IntValue:
@@ -545,68 +545,41 @@ func StaticFromAnyValue(a *common_v1.AnyValue) Static {
 }
 
 func staticFromArrayValue(arr *common_v1.ArrayValue) Static {
-	if arr == nil || len(arr.Values) == 0 {
-		return NewStaticNil()
+	var (
+		strs   []string
+		ints   []int
+		floats []float64
+		bools  []bool
+	)
+	for _, e := range arr.GetValues() {
+		switch v := e.GetValue().(type) {
+		case *common_v1.AnyValue_StringValue:
+			strs = append(strs, v.StringValue)
+		case *common_v1.AnyValue_IntValue:
+			ints = append(ints, int(v.IntValue))
+		case *common_v1.AnyValue_DoubleValue:
+			floats = append(floats, v.DoubleValue)
+		case *common_v1.AnyValue_BoolValue:
+			bools = append(bools, v.BoolValue)
+		}
 	}
-	// a nil element would panic the type assertions below.
-	for _, e := range arr.Values {
-		if e == nil {
+
+	switch n := len(arr.GetValues()); n {
+	case 0:
+		return NewStaticNil()
+	case 1:
+		if _, nested := arr.Values[0].GetValue().(*common_v1.AnyValue_ArrayValue); nested {
 			return NewStaticNil()
 		}
-	}
-	switch arr.Values[0].Value.(type) {
-	case *common_v1.AnyValue_StringValue:
-		out := make([]string, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*common_v1.AnyValue_StringValue)
-			if !ok {
-				return NewStaticNil()
-			}
-			out = append(out, ev.StringValue)
-		}
-		if len(out) == 1 {
-			return NewStaticString(out[0])
-		}
-		return NewStaticStringArray(out)
-	case *common_v1.AnyValue_IntValue:
-		out := make([]int, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*common_v1.AnyValue_IntValue)
-			if !ok {
-				return NewStaticNil()
-			}
-			out = append(out, int(ev.IntValue))
-		}
-		if len(out) == 1 {
-			return NewStaticInt(out[0])
-		}
-		return NewStaticIntArray(out)
-	case *common_v1.AnyValue_DoubleValue:
-		out := make([]float64, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*common_v1.AnyValue_DoubleValue)
-			if !ok {
-				return NewStaticNil()
-			}
-			out = append(out, ev.DoubleValue)
-		}
-		if len(out) == 1 {
-			return NewStaticFloat(out[0])
-		}
-		return NewStaticFloatArray(out)
-	case *common_v1.AnyValue_BoolValue:
-		out := make([]bool, 0, len(arr.Values))
-		for _, e := range arr.Values {
-			ev, ok := e.Value.(*common_v1.AnyValue_BoolValue)
-			if !ok {
-				return NewStaticNil()
-			}
-			out = append(out, ev.BoolValue)
-		}
-		if len(out) == 1 {
-			return NewStaticBool(out[0])
-		}
-		return NewStaticBooleanArray(out)
+		return StaticFromAnyValue(arr.Values[0])
+	case len(strs):
+		return NewStaticStringArray(strs)
+	case len(ints):
+		return NewStaticIntArray(ints)
+	case len(floats):
+		return NewStaticFloatArray(floats)
+	case len(bools):
+		return NewStaticBooleanArray(bools)
 	default:
 		return NewStaticNil()
 	}

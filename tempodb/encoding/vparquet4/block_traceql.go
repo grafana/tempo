@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"math"
 	"reflect"
 	"slices"
@@ -319,21 +318,6 @@ func (s *span) AttributeFor(a traceql.Attribute) (traceql.Static, bool) {
 	}
 
 	return traceql.StaticNil, false
-}
-
-// AttributeValues implements [traceql.MultiValueSpan].
-func (s *span) AttributeValues(a traceql.Attribute) iter.Seq[traceql.Static] {
-	attrs := s.eventAttrs
-	if a.Scope == traceql.AttributeScopeLink {
-		attrs = s.linkAttrs
-	}
-	return func(yield func(traceql.Static) bool) {
-		for i := range attrs {
-			if attrs[i].a == a && attrs[i].s.Type != traceql.TypeNil && !yield(attrs[i].s) {
-				return
-			}
-		}
-	}
 }
 
 func (s *span) ID() []byte {

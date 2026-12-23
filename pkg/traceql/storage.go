@@ -2,7 +2,6 @@ package traceql
 
 import (
 	"context"
-	"iter"
 	"time"
 
 	"github.com/grafana/tempo/v3/pkg/cache"
@@ -156,6 +155,15 @@ func (f *FetchSpansRequest) fetchAllElements(a Attribute) {
 	}
 }
 
+// fetchForAggregate fetches all elements of an attribute that a metrics aggregate reads, in the second pass
+// unless it's fetched already. A filtered array with one element left would be read as a scalar.
+func (f *FetchSpansRequest) fetchForAggregate(a Attribute) {
+	f.fetchAllElements(a)
+	if !f.HasAttribute(a) {
+		f.SecondPassConditions = append(f.SecondPassConditions, Condition{Attribute: a})
+	}
+}
+
 func (FetchSpansRequest) match(cc, a Attribute) bool {
 	if cc == a {
 		return true
@@ -240,13 +248,6 @@ type Span interface {
 	// the relationship. If invert is true then this will behave like "ParentOf". buffer is an optional
 	// buffer to use to avoid allocations.
 	ChildOf(lhs []Span, rhs []Span, falseForAll bool, invert bool, union bool, buffer []Span) []Span
-}
-
-// MultiValueSpan is implemented by spans that can hold several values of an event or link attribute, one for
-// each event or link.
-type MultiValueSpan interface {
-	// AttributeValues iterates over all values of the event or link attribute. AttributeFor returns the first.
-	AttributeValues(Attribute) iter.Seq[Static]
 }
 
 // should we just make matched a field on the spanset instead of a special attribute?
