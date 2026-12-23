@@ -228,6 +228,75 @@ func TestArrayAttributeMetricsArrayFetch(t *testing.T) {
 	}
 }
 
+// TestArrayAttributeParityMultipleEvents checks that with array_fetch a condition matches if any event or link
+// of the span passes it, no matter in which order they are.
+func TestArrayAttributeParityMultipleEvents(t *testing.T) {
+	trace, names := makeMultiEventArrayTrace()
+	dedicated := []backend.DedicatedColumn{{
+		Scope: backend.DedicatedColumnScopeEvent, Name: "dtags", Type: backend.DedicatedColumnTypeString,
+		Options: backend.DedicatedColumnOptions{backend.DedicatedColumnOptionArray},
+	}}
+	blocks := map[string]common.BackendBlock{
+		"block":     buildVp5Block(t, trace, dedicated...),
+		"wal":       buildVp5WALBlock(t, trace, dedicated...),
+		"vp4-block": buildBlock(t, vparquet4.VersionString, trace),
+		"vp4-wal":   buildWALBlock(t, vparquet4.VersionString, trace),
+	}
+
+	var queries []string
+	for _, attr := range []string{"event.tags", "event.dtags", "link.tags"} {
+		for _, tpl := range []string{
+			`{ %s = "b" }`,
+			`{ %s != "a" }`,
+			`{ "a" != %s }`,
+			`{ %s !~ "a.*" }`,
+			`{ %s > "c" }`,
+			`{ %[1]s != "a" && %[1]s != "c" }`,
+			`{ %[1]s !~ "a" && %[1]s !~ "c" }`,
+			`{ %[1]s = "a" || %[1]s = "d" }`,
+			`{ %[1]s = "e" || %[1]s != "a" }`,
+			`{ %[1]s = 1 || %[1]s != "a" }`,
+			`{ %[1]s != "a" && name != "nope" }`,
+			`{ %[1]s != "a" || name = "nope" }`,
+		} {
+			queries = append(queries, fmt.Sprintf(tpl, attr))
+		}
+	}
+
+	for _, query := range queries {
+		want := arrayParityFilter(t, trace, names, query)
+		require.NotContains(t, want, "error")
+		for kind, block := range blocks {
+			for _, hint := range []string{"", ` with(skip_ast_transformations="all")`} {
+				// without the rewrite to NOT IN, each condition can match on a different event
+				if hint != "" && (strings.Contains(query, "&& event") || strings.Contains(query, "&& link")) {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/%s%s", kind, query, hint), func(t *testing.T) {
+					require.Equal(t, want, arrayParitySearch(t, block, names, query+hint, true))
+				})
+			}
+		}
+
+		for _, spanOnly := range []bool{true, false} {
+			t.Run(fmt.Sprintf("metrics/spanonly=%t/%s", spanOnly, query), func(t *testing.T) {
+				start, end := uint64(999*time.Second), uint64(1001*time.Second)
+				req := &tempopb.QueryRangeRequest{Query: query + " | count_over_time() by (name)", Step: uint64(2 * time.Second), Start: start, End: end, MaxSeries: 100}
+				eval, err := traceql.NewEngine().CompileMetricsQueryRange(req, traceql.WithArrayFetch(true), traceql.WithSpanOnlyFetch(spanOnly))
+				require.NoError(t, err)
+				require.NoError(t, eval.Do(t.Context(), arrayParityFetcher(blocks["block"]), start, end, int(req.MaxSeries)))
+
+				var got []string
+				for _, s := range eval.Results() {
+					got = append(got, s.Labels[0].Value.EncodeToString(false))
+				}
+				sort.Strings(got)
+				require.Equal(t, want, strings.Join(got, ","))
+			})
+		}
+	}
+}
+
 // TestArrayAttributeParityPinsAreUsed fails if a pinned divergence or an unsupported query is no
 // longer part of the queries, or if an array_fetch divergence isn't pinned.
 func TestArrayAttributeParityPinsAreUsed(t *testing.T) {
@@ -406,6 +475,40 @@ func makeArrayParityTrace() (*tempopb.Trace, map[string]string) {
 	}}, names
 }
 
+// makeMultiEventArrayTrace returns a trace whose spans have the same attributes on several events and links.
+func makeMultiEventArrayTrace() (*tempopb.Trace, map[string]string) {
+	traceID := make([]byte, 16)
+	binary.BigEndian.PutUint64(traceID[8:], 0xAC)
+	base := uint64(1000 * time.Second)
+	names := map[string]string{}
+
+	var spans []*tracev1.Span
+	for i, values := range [][][]string{
+		{{"a", "b"}, {"c", "d"}},
+		{{"c", "d"}, {"a", "b"}},
+		{{"a", "b"}},
+		{{"a", "b"}, {"a", "c"}},
+		{{"a", "b"}, {"c"}},
+		{{"a"}, {"a", "b"}},
+		{{"a", "b"}, {}, {"a", "d"}, {"b", "d"}},
+		{},
+	} {
+		id := spanID(uint64(i + 1))
+		name := string(rune('A' + i))
+		names[util.SpanIDToHexString(id)] = name
+		span := &tracev1.Span{TraceId: traceID, SpanId: id, Name: name, StartTimeUnixNano: base, EndTimeUnixNano: base + 1000}
+		for _, v := range values {
+			span.Events = append(span.Events, &tracev1.Span_Event{Name: "ev", TimeUnixNano: base + 1, Attributes: []*commonv1.KeyValue{strArrayAttr("tags", v...), strArrayAttr("dtags", v...)}})
+			span.Links = append(span.Links, &tracev1.Span_Link{TraceId: traceID, SpanId: id, Attributes: []*commonv1.KeyValue{strArrayAttr("tags", v...)}})
+		}
+		spans = append(spans, span)
+	}
+	return &tempopb.Trace{ResourceSpans: []*tracev1.ResourceSpans{{
+		Resource:   &resourcev1.Resource{Attributes: []*commonv1.KeyValue{strAttr("service.name", "s1")}},
+		ScopeSpans: []*tracev1.ScopeSpans{{Scope: &commonv1.InstrumentationScope{Name: "x"}, Spans: spans}},
+	}}}, names
+}
+
 func arrayParityDedicatedColumns() []backend.DedicatedColumn {
 	array := backend.DedicatedColumnOptions{backend.DedicatedColumnOptionArray}
 	return []backend.DedicatedColumn{
@@ -422,7 +525,7 @@ func arrayParitySearch(t *testing.T, block common.BackendBlock, names map[string
 		Query:           query,
 		Limit:           blockFilterMaxResults,
 		SpansPerSpanSet: blockFilterMaxResults,
-	}, arrayParityFetcher(block), traceql.WithArrayFetch(arrayFetch))
+	}, arrayParityFetcher(block), traceql.WithArrayFetch(arrayFetch), traceql.WithUnsafeHints(true))
 	if err != nil {
 		return "error: " + err.Error()
 	}

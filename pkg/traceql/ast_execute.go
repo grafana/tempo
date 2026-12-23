@@ -420,6 +420,17 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 		return StaticNil, nil
 	}
 
+	// The attribute has the value of the first fetched event or link, others can still match.
+	if lhsT.isArray() || rhsT.isArray() {
+		match, err := o.matchesAnyEventOrLink(span, lhs, rhs)
+		if err != nil {
+			return NewStaticNil(), err
+		}
+		if match {
+			return StaticTrue, nil
+		}
+	}
+
 	// ensure the resolved types are still valid
 	if !lhsT.isMatchingOperand(rhsT) || !o.Op.binaryTypesValid(lhsT, rhsT) {
 		return StaticNil, nil
@@ -698,6 +709,52 @@ func (o *BinaryOperation) executeOnArrays(lhs, rhs Static) (Static, error) {
 	}
 
 	return NewStaticBool(matchAll), nil
+}
+
+// matchesAnyEventOrLink returns whether an array attribute of an event or link matches a literal on any event
+// or link of the span. Storage returns whole arrays, so the first one can fail a condition that a later one
+// passes. Each condition is checked on its own, different conditions can match on different events.
+// It isn't called if the first value is a scalar, storage usually drops scalars that fail the condition.
+func (o *BinaryOperation) matchesAnyEventOrLink(span Span, lhs, rhs Static) (bool, error) {
+	if !o.Op.isBoolean() {
+		return false, nil
+	}
+
+	attr, attrOnLeft := o.LHS.(Attribute)
+	value, literal := lhs, o.RHS
+	if !attrOnLeft {
+		var ok bool
+		if attr, ok = o.RHS.(Attribute); !ok {
+			return false, nil
+		}
+		value, literal = rhs, o.LHS
+	}
+	if attr.Scope != AttributeScopeEvent && attr.Scope != AttributeScopeLink {
+		return false, nil
+	}
+	if _, ok := literal.(Static); !ok || !value.Type.isArray() {
+		return false, nil
+	}
+	multi, ok := span.(MultiValueSpan)
+	if !ok {
+		return false, nil
+	}
+
+	for v := range multi.AttributeValues(attr) {
+		if attrOnLeft {
+			lhs = v
+		} else {
+			rhs = v
+		}
+		res, err := o.executeOnArrays(lhs, rhs)
+		if err != nil {
+			return false, err
+		}
+		if match, ok := res.Bool(); ok && match {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // cachedRegexp returns the compiled regexp at position i of the regex operand, if there is one.

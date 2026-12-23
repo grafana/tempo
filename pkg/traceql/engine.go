@@ -525,6 +525,8 @@ func (s Static) AsAnyValue() *common_v1.AnyValue {
 	}
 }
 
+// StaticFromAnyValue converts a proto value to a Static. Like in storage, an array with a single element
+// becomes a scalar, and an empty or mixed-type array becomes nil.
 func StaticFromAnyValue(a *common_v1.AnyValue) Static {
 	switch v := a.Value.(type) {
 	case *common_v1.AnyValue_StringValue:
@@ -535,6 +537,76 @@ func StaticFromAnyValue(a *common_v1.AnyValue) Static {
 		return NewStaticBool(v.BoolValue)
 	case *common_v1.AnyValue_DoubleValue:
 		return NewStaticFloat(v.DoubleValue)
+	case *common_v1.AnyValue_ArrayValue:
+		return staticFromArrayValue(v.ArrayValue)
+	default:
+		return NewStaticNil()
+	}
+}
+
+func staticFromArrayValue(arr *common_v1.ArrayValue) Static {
+	if arr == nil || len(arr.Values) == 0 {
+		return NewStaticNil()
+	}
+	// a nil element would panic the type assertions below.
+	for _, e := range arr.Values {
+		if e == nil {
+			return NewStaticNil()
+		}
+	}
+	switch arr.Values[0].Value.(type) {
+	case *common_v1.AnyValue_StringValue:
+		out := make([]string, 0, len(arr.Values))
+		for _, e := range arr.Values {
+			ev, ok := e.Value.(*common_v1.AnyValue_StringValue)
+			if !ok {
+				return NewStaticNil()
+			}
+			out = append(out, ev.StringValue)
+		}
+		if len(out) == 1 {
+			return NewStaticString(out[0])
+		}
+		return NewStaticStringArray(out)
+	case *common_v1.AnyValue_IntValue:
+		out := make([]int, 0, len(arr.Values))
+		for _, e := range arr.Values {
+			ev, ok := e.Value.(*common_v1.AnyValue_IntValue)
+			if !ok {
+				return NewStaticNil()
+			}
+			out = append(out, int(ev.IntValue))
+		}
+		if len(out) == 1 {
+			return NewStaticInt(out[0])
+		}
+		return NewStaticIntArray(out)
+	case *common_v1.AnyValue_DoubleValue:
+		out := make([]float64, 0, len(arr.Values))
+		for _, e := range arr.Values {
+			ev, ok := e.Value.(*common_v1.AnyValue_DoubleValue)
+			if !ok {
+				return NewStaticNil()
+			}
+			out = append(out, ev.DoubleValue)
+		}
+		if len(out) == 1 {
+			return NewStaticFloat(out[0])
+		}
+		return NewStaticFloatArray(out)
+	case *common_v1.AnyValue_BoolValue:
+		out := make([]bool, 0, len(arr.Values))
+		for _, e := range arr.Values {
+			ev, ok := e.Value.(*common_v1.AnyValue_BoolValue)
+			if !ok {
+				return NewStaticNil()
+			}
+			out = append(out, ev.BoolValue)
+		}
+		if len(out) == 1 {
+			return NewStaticBool(out[0])
+		}
+		return NewStaticBooleanArray(out)
 	default:
 		return NewStaticNil()
 	}
