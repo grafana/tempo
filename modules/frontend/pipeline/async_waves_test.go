@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,4 +267,31 @@ func TestAsyncWavesDoesNotWaitForDelivery(t *testing.T) {
 	got, err := drain(ctx, t, resps)
 	require.NoError(t, err)
 	require.Len(t, got, 4)
+}
+
+func TestAsyncWavesStopsWhenContextIsCancelledWhileWaitingForASlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var calls atomic.Int32
+	started := make(chan struct{}, 5)
+	next := AsyncRoundTripperFunc[combiner.PipelineResponse](func(Request) (Responses[combiner.PipelineResponse], error) {
+		calls.Add(1)
+		started <- struct{}{}
+		return newAsyncResponse(), nil // Next waits for ctx
+	})
+
+	planner := &fakePlanner{waves: [][]Request{newWaveRequests(context.Background(), 5)}}
+	resps := NewAsyncWaves(ctx, 1, planner, next)
+
+	<-started
+	cancel()
+
+	_, err := drain(context.Background(), t, resps)
+	require.Error(t, err)
+	require.Eventually(t, func() bool {
+		planner.mu.Lock()
+		defer planner.mu.Unlock()
+		return planner.done == 1
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(1), calls.Load())
 }

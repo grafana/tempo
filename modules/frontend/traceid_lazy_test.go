@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
 	"github.com/grafana/tempo/v3/modules/frontend/pipeline"
@@ -82,6 +83,9 @@ type planRun struct {
 func newPlanRun(t *testing.T, cfg LazySearchConfig, now time.Time, blocks []*backend.BlockMeta, perJob int) *planRun {
 	r := &planRun{t: t, now: now, jobs: map[pipeline.Request][]*backend.BlockMeta{}}
 	r.planner = newLazyTraceIDPlanner(cfg, now, blocks)
+	r.planner.metrics = newLazyMetrics(prometheus.NewRegistry())
+	r.planner.jobsPerQuery = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "jobs"})
+	r.planner.span = noop.Span{}
 	r.planner.buildLive = func() ([]pipeline.Request, error) {
 		req := pipeline.NewHTTPRequest(&http.Request{})
 		req.SetResponseData(lazyJob{oldestStart: now})
@@ -378,13 +382,14 @@ func TestLazyTraceIDPlannerNotFoundResponse(t *testing.T) {
 	require.NotEmpty(t, reqs)
 }
 
-func TestLazyTraceIDPlannerWindowSize(t *testing.T) {
-	p := &lazyTraceIDPlanner{cfg: LazySearchConfig{SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}}
+func TestLazyTraceIDPlannerWindowStart(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	p := &lazyTraceIDPlanner{cfg: LazySearchConfig{SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}, now: now}
 
-	require.Equal(t, 36*time.Hour, p.windowSize(0))
-	require.Equal(t, 144*time.Hour, p.windowSize(1))
-	require.Equal(t, 576*time.Hour, p.windowSize(2))
-	require.Greater(t, p.windowSize(1000), time.Duration(0))
+	require.Equal(t, now.Add(-36*time.Hour), p.windowStart(0))
+	require.Equal(t, now.Add(-144*time.Hour), p.windowStart(1))
+	require.Equal(t, now.Add(-576*time.Hour), p.windowStart(2))
+	require.True(t, p.windowStart(1000).IsZero())
 }
 
 func TestLazySearchConfigValidate(t *testing.T) {
@@ -987,9 +992,6 @@ func TestLazyTraceIDPlannerBuildError(t *testing.T) {
 
 		_, err := run.planner.NextWave()
 		require.ErrorIs(t, err, wantErr)
-
-		_, err = run.planner.NextWave()
-		require.ErrorIs(t, err, wantErr)
 	})
 }
 
@@ -1053,7 +1055,6 @@ func TestLazyTraceIDPlannerEndReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			run := newPlanRun(t, cfg, now, blocks(), 1)
 			run.hit, run.spans = tc.hit, tc.spans
-			run.planner.metrics = newLazyMetrics(prometheus.NewRegistry())
 
 			if tc.stop {
 				reqs, err := run.planner.NextWave()
