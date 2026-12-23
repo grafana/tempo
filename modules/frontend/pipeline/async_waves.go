@@ -9,7 +9,8 @@ import (
 )
 
 // WavePlanner plans the waves of requests of NewAsyncWaves. Every request returns a single response.
-type WavePlanner interface {
+// S is the summary that Inspect passes to Observe.
+type WavePlanner[S any] interface {
 	// NextWave returns the requests of the next wave. An empty result ends the query. An error ends
 	// it and is sent to the consumer. Calls are serialized with Observe and Done.
 	NextWave() ([]Request, error)
@@ -17,11 +18,11 @@ type WavePlanner interface {
 	// Inspect is called for every response, before Observe and before delivery. It runs concurrently,
 	// so it may only read state that doesn't change. It may replace the body of the response. The
 	// returned summary is passed to Observe.
-	Inspect(req Request, resp combiner.PipelineResponse) any
+	Inspect(req Request, resp combiner.PipelineResponse) S
 
 	// Observe is called with the summary of Inspect. Calls are serialized with NextWave and Done and
 	// should be cheap. It is not called after Done.
-	Observe(summary any)
+	Observe(summary S)
 
 	// Done is called once when the query ends. err is the error of a failed request, of NextWave or
 	// of the context, nil otherwise.
@@ -31,7 +32,7 @@ type WavePlanner interface {
 // NewAsyncWaves sends the requests of each wave to next, up to concurrentReqs at a time (0 means
 // all at once). The next wave is planned once the previous one is observed, without waiting for
 // the consumer. It stops when a request fails or ctx is done.
-func NewAsyncWaves(ctx context.Context, concurrentReqs int, planner WavePlanner, next AsyncRoundTripper[combiner.PipelineResponse]) Responses[combiner.PipelineResponse] {
+func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WavePlanner[S], next AsyncRoundTripper[combiner.PipelineResponse]) Responses[combiner.PipelineResponse] {
 	asyncResp := newAsyncResponse()
 
 	go func() {

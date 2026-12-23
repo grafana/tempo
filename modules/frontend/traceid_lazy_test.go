@@ -592,7 +592,7 @@ func TestLazyTraceIDPlannerInspectKeepsBody(t *testing.T) {
 	body := traceByIDResponseBody(t, &tempopb.TraceByIDResponse{Trace: testTrace(testSpan{id: 1, start: planNow}), Metrics: &tempopb.TraceByIDMetrics{InspectedBytes: 7}})
 	resp := okResponse(body)
 	summary := run.planner.Inspect(pipeline.NewHTTPRequest(&http.Request{}), resp)
-	require.True(t, summary.(lazySummary).hit)
+	require.True(t, summary.hit)
 
 	got, err := io.ReadAll(resp.HTTPResponse().Body)
 	require.NoError(t, err)
@@ -606,7 +606,7 @@ func TestLazyTraceIDPlannerInspectReadError(t *testing.T) {
 	res := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(&failingReader{err: wantErr}), ContentLength: -1}
 	resp := shardResponse{resp: res}
 	summary := run.planner.Inspect(pipeline.NewHTTPRequest(&http.Request{}), resp)
-	require.True(t, summary.(lazySummary).stop)
+	require.True(t, summary.stop)
 
 	_, err := io.ReadAll(resp.HTTPResponse().Body)
 	require.ErrorIs(t, err, wantErr)
@@ -680,8 +680,7 @@ func TestLazyTraceIDPlannerInspectSummary(t *testing.T) {
 			req := pipeline.NewHTTPRequest(&http.Request{})
 			req.SetResponseData(tc.job)
 
-			got := run.planner.Inspect(req, tc.resp)
-			summary := got.(lazySummary)
+			summary := run.planner.Inspect(req, tc.resp)
 			require.True(t, tc.want.from.Equal(summary.from), "from: want %v got %v", tc.want.from, summary.from)
 			tc.want.from, summary.from = time.Time{}, time.Time{}
 			require.Equal(t, tc.want, summary)

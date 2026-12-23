@@ -42,7 +42,7 @@ const (
 	lazyEndCancelled         = "cancelled"          // the context ended first
 )
 
-var _ pipeline.WavePlanner = (*lazyTraceIDPlanner)(nil)
+var _ pipeline.WavePlanner[lazySummary] = (*lazyTraceIDPlanner)(nil)
 
 // lazyJob is the response data of a job.
 type lazyJob struct {
@@ -172,7 +172,7 @@ func (p *lazyTraceIDPlanner) NextWave() ([]pipeline.Request, error) {
 }
 
 // Inspect implements pipeline.WavePlanner. It only reads state that doesn't change.
-func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.PipelineResponse) any {
+func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.PipelineResponse) lazySummary {
 	job, _ := req.ResponseData().(lazyJob)
 	res := resp.HTTPResponse()
 
@@ -210,9 +210,7 @@ func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.Pipelin
 }
 
 // Observe implements pipeline.WavePlanner.
-func (p *lazyTraceIDPlanner) Observe(summary any) {
-	s, _ := summary.(lazySummary)
-
+func (p *lazyTraceIDPlanner) Observe(s lazySummary) {
 	if s.stop {
 		p.stopped = true
 		return

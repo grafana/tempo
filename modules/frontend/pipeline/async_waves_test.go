@@ -50,14 +50,14 @@ func (p *fakePlanner) Done(err error) {
 	p.doneErr = err
 }
 
-func (p *fakePlanner) Inspect(req Request, resp combiner.PipelineResponse) any {
+func (p *fakePlanner) Inspect(req Request, resp combiner.PipelineResponse) string {
 	if p.inspect != nil {
 		p.inspect(req, resp)
 	}
 	return "summary"
 }
 
-func (p *fakePlanner) Observe(summary any) {
+func (p *fakePlanner) Observe(summary string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
