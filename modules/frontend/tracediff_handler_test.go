@@ -47,8 +47,6 @@ func TestBuildTraceDiffTraceByIDRequest(t *testing.T) {
 	require.Equal(t, "100", req.URL.Query().Get("start"))
 	require.Equal(t, "200", req.URL.Query().Get("end"))
 	require.Equal(t, api.HeaderAcceptProtobuf, req.Header.Get(api.HeaderAccept))
-	// a diff can't use a trace that is missing its oldest spans
-	require.True(t, fullTraceByIDSearchRequested(req.Context()))
 
 	_, err := api.ParseTraceID(req)
 	require.NoError(t, err)

@@ -44,8 +44,6 @@ const (
 
 var _ pipeline.WavePlanner = (*lazyTraceIDPlanner)(nil)
 
-type fullTraceByIDSearchKey struct{}
-
 // lazyJob is the response data of a job.
 type lazyJob struct {
 	// external is set for the external backend job, which never counts as a hit.
@@ -56,10 +54,9 @@ type lazyJob struct {
 }
 
 type lazyMetrics struct {
-	waves    prometheus.Histogram
-	blocks   *prometheus.CounterVec
-	ends     *prometheus.CounterVec
-	duration prometheus.Histogram
+	waves  prometheus.Histogram
+	blocks *prometheus.CounterVec
+	ends   *prometheus.CounterVec
 }
 
 // lazySummary is what lazyTraceIDPlanner.Inspect found in a response.
@@ -104,10 +101,9 @@ type lazyTraceIDPlanner struct {
 	// blocksPerJob returns the blocks per job for a wave of n blocks.
 	blocksPerJob func(n int) int
 
-	started time.Time
-	now     time.Time
-	blocks  []*backend.BlockMeta // ordered newest first
-	cursor  int
+	now    time.Time
+	blocks []*backend.BlockMeta // ordered newest first
+	cursor int
 	// window is the index of the next window. It is ahead of waves, because empty windows are skipped.
 	window int
 
@@ -136,7 +132,6 @@ func newLazyTraceIDPlanner(cfg LazySearchConfig, now time.Time, blocks []*backen
 
 	return &lazyTraceIDPlanner{
 		cfg:     cfg,
-		started: time.Now(),
 		now:     now,
 		blocks:  blocks,
 		seen:    map[[8]byte]struct{}{},
@@ -268,13 +263,11 @@ func (p *lazyTraceIDPlanner) Done(err error) {
 	p.metrics.blocks.WithLabelValues("searched").Add(float64(p.cursor))
 	p.metrics.blocks.WithLabelValues("skipped").Add(float64(skipped))
 	p.metrics.ends.WithLabelValues(end).Inc()
-	p.metrics.duration.Observe(time.Since(p.started).Seconds())
 
 	if p.runErr != nil {
 		p.span.RecordError(p.runErr)
 	}
 	p.span.SetAttributes(
-		attribute.Bool("lazy", true),
 		attribute.Int("lazyWaves", p.waves),
 		attribute.Int("lazyJobs", p.jobs),
 		attribute.Int("blocksSearched", p.cursor),
@@ -392,16 +385,6 @@ type failingReader struct{ err error }
 
 func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }
 
-// withFullTraceByIDSearch makes trace by id requests search all blocks, even if lazy search is enabled.
-func withFullTraceByIDSearch(ctx context.Context) context.Context {
-	return context.WithValue(ctx, fullTraceByIDSearchKey{}, true)
-}
-
-func fullTraceByIDSearchRequested(ctx context.Context) bool {
-	full, _ := ctx.Value(fullTraceByIDSearchKey{}).(bool)
-	return full
-}
-
 func newLazyMetrics(registerer prometheus.Registerer) *lazyMetrics {
 	return &lazyMetrics{
 		waves: promauto.With(registerer).NewHistogram(prometheus.HistogramOpts{
@@ -423,15 +406,6 @@ func newLazyMetrics(registerer prometheus.Registerer) *lazyMetrics {
 			Name:      "query_frontend_trace_by_id_lazy_total",
 			Help:      "Lazy trace by id queries, by how the search ended.",
 		}, []string{"end"}),
-		duration: promauto.With(registerer).NewHistogram(prometheus.HistogramOpts{
-			Namespace:                       metricNamespace,
-			Name:                            "query_frontend_trace_by_id_lazy_duration_seconds",
-			Help:                            "Time the jobs of a lazy trace by id query took, from the first wave to the end of the search.",
-			Buckets:                         prometheus.ExponentialBuckets(0.05, 2, 10),
-			NativeHistogramBucketFactor:     1.1,
-			NativeHistogramMaxBucketNumber:  100,
-			NativeHistogramMinResetDuration: 1 * time.Hour,
-		}),
 	}
 }
 
