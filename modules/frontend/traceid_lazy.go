@@ -199,11 +199,6 @@ func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.Pipelin
 		return lazySummary{}
 	}
 
-	if res.Body == nil || res.Body == http.NoBody {
-		// nothing to read
-		return p.unknownHit(job)
-	}
-
 	buff, err := tempo_io.ReadAllWithEstimate(res.Body, res.ContentLength)
 	_ = res.Body.Close()
 	if err != nil {
@@ -213,12 +208,12 @@ func (p *lazyTraceIDPlanner) Inspect(req pipeline.Request, resp combiner.Pipelin
 	}
 	res.Body = io.NopCloser(bytes.NewReader(buff))
 
-	scan := scanTraceByIDResponse(buff, lazyMaxTrackedSpans)
+	scan := scanTraceByIDResponse(buff)
 	if !scan.found {
 		return lazySummary{}
 	}
-	if !scan.ok || scan.partial || scan.truncated {
-		return p.unknownHit(job)
+	if !scan.ok || scan.partial {
+		return lazySummary{hit: true, unknown: true, from: p.oldestStart(job, traceScan{})}
 	}
 
 	return lazySummary{hit: true, from: p.oldestStart(job, scan), spanIDs: scan.spanIDs, parentIDs: scan.parentIDs}
@@ -241,7 +236,7 @@ func (p *lazyTraceIDPlanner) Observe(summary any) {
 	}
 	p.hit = true
 
-	if s.unknown {
+	if s.unknown || len(p.seen)+len(p.pending)+len(s.spanIDs) > lazyMaxTrackedSpans {
 		p.setUnknown()
 	}
 	if p.unknown {
@@ -257,9 +252,6 @@ func (p *lazyTraceIDPlanner) Observe(summary any) {
 		if _, ok := p.seen[id]; !ok {
 			p.pending[id] = struct{}{}
 		}
-	}
-	if len(p.seen)+len(p.pending) > lazyMaxTrackedSpans {
-		p.setUnknown()
 	}
 }
 
@@ -291,11 +283,6 @@ func (p *lazyTraceIDPlanner) Done(err error) {
 		attribute.String("lazyEnd", end),
 	)
 	p.span.End()
-}
-
-// unknownHit is the summary of a response that has a trace but can't be scanned.
-func (p *lazyTraceIDPlanner) unknownHit(job lazyJob) lazySummary {
-	return lazySummary{hit: true, unknown: true, from: p.oldestStart(job, traceScan{})}
 }
 
 // oldestStart returns the oldest of the block starts of the job and the span starts.

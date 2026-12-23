@@ -37,8 +37,6 @@ type traceScan struct {
 	ok bool
 	// partial is set if the trace was cut at the size limit.
 	partial bool
-	// truncated is set if the trace has more spans than were collected.
-	truncated bool
 
 	spanCount int
 	minStart  uint64 // the oldest start of the spans, only if spanCount > 0
@@ -54,14 +52,9 @@ type wireField struct {
 	data []byte // of length delimited fields
 }
 
-type scanner struct {
-	traceScan
-	maxSpans int
-}
-
 // walk calls span for every span at the end of path in b. It clears ok on invalid data.
-func (s *scanner) walk(b []byte, path []uint64) {
-	for len(b) > 0 && s.ok && !s.truncated {
+func (s *traceScan) walk(b []byte, path []uint64) {
+	for len(b) > 0 && s.ok {
 		f, rest, ok := nextField(b)
 		if !ok {
 			s.ok = false
@@ -84,7 +77,7 @@ func (s *scanner) walk(b []byte, path []uint64) {
 	}
 }
 
-func (s *scanner) span(b []byte) {
+func (s *traceScan) span(b []byte) {
 	var (
 		id, parent []byte
 		start      uint64 // no start time means 1970, which only extends a search
@@ -120,11 +113,6 @@ func (s *scanner) span(b []byte) {
 		}
 	}
 
-	if s.spanCount >= s.maxSpans {
-		s.truncated = true
-		return
-	}
-
 	if s.spanCount == 0 || start < s.minStart {
 		s.minStart = start
 	}
@@ -141,12 +129,12 @@ func (s *scanner) span(b []byte) {
 }
 
 // scanTraceByIDResponse scans a marshalled tempopb.TraceByIDResponse for the ids and start times of
-// its spans, up to maxSpans. It is cheaper than unmarshalling. Data it can't read is reported as a
-// trace with ok false, so a search never ends early because of it.
-func scanTraceByIDResponse(b []byte, maxSpans int) traceScan {
-	sc := scanner{traceScan: traceScan{ok: true}, maxSpans: maxSpans}
+// its spans. It is cheaper than unmarshalling. Data it can't read is reported as a trace with ok
+// false, so a search never ends early because of it.
+func scanTraceByIDResponse(b []byte) traceScan {
+	sc := traceScan{ok: true}
 
-	for len(b) > 0 && sc.ok && !sc.truncated {
+	for len(b) > 0 && sc.ok {
 		f, rest, ok := nextField(b)
 		if !ok {
 			sc.ok = false
@@ -177,7 +165,7 @@ func scanTraceByIDResponse(b []byte, maxSpans int) traceScan {
 		// can't tell, so a search has to assume that the response has a trace
 		sc.found = true
 	}
-	return sc.traceScan
+	return sc
 }
 
 // nextField reads the first field of b. It reports false if the field is not valid.
