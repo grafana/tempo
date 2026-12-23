@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -583,4 +584,23 @@ func TestBlockIDRange(t *testing.T) {
 	minID, maxID := blockIDRange([]*backend.BlockMeta{block(5), block(2), block(9), block(4)})
 	require.Equal(t, block(2).BlockID[:], minID)
 	require.Equal(t, block(9).BlockID[:], maxID)
+}
+
+func TestLazyBlocksPerJob(t *testing.T) {
+	tcs := []struct {
+		blocks, maxShards, want int
+	}{
+		{blocks: 0, want: 0},
+		{blocks: 30, want: 30},
+		{blocks: 31, want: 16},
+		{blocks: 61, want: 21},
+		{blocks: 100, maxShards: 2, want: 50},
+	}
+
+	for _, tc := range tcs {
+		t.Run(fmt.Sprintf("blocks=%d max=%d", tc.blocks, tc.maxShards), func(t *testing.T) {
+			s := asyncTraceSharder{cfg: &TraceByIDConfig{BlocksPerShard: 30}, maxDynamicBlockShards: tc.maxShards}
+			require.Equal(t, tc.want, s.lazyBlocksPerJob(tc.blocks))
+		})
+	}
 }

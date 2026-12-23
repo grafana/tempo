@@ -175,14 +175,7 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 		req.SetResponseData(lazyJobFromBlocks(blocks))
 		return req, nil
 	}
-	planner.blocksPerJob = func(n int) int {
-		perJob := int(s.cfg.BlocksPerShard)
-		// don't exceed the max queue depth
-		if s.maxDynamicBlockShards > 0 && (n+perJob-1)/perJob > s.maxDynamicBlockShards {
-			perJob = (n + s.maxDynamicBlockShards - 1) / s.maxDynamicBlockShards
-		}
-		return perJob
-	}
+	planner.blocksPerJob = s.lazyBlocksPerJob
 
 	return pipeline.NewAsyncWaves(ctx, s.cfg.ConcurrentShards, planner, s.next), nil
 }
@@ -191,6 +184,12 @@ func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *
 func blockIDRange(blocks []*backend.BlockMeta) (minID, maxID []byte) {
 	byID := func(a, b *backend.BlockMeta) int { return bytes.Compare(a.BlockID[:], b.BlockID[:]) }
 	return slices.MinFunc(blocks, byID).BlockID[:], slices.MaxFunc(blocks, byID).BlockID[:]
+}
+
+// lazyBlocksPerJob returns the blocks per job for a wave of n blocks, so the jobs are balanced.
+func (s *asyncTraceSharder) lazyBlocksPerJob(n int) int {
+	shards := s.numBlockShards(n)
+	return (n + shards - 1) / shards
 }
 
 // blockBoundariesForTenant returns the block boundaries to use when building sharded requests.
@@ -202,11 +201,16 @@ func (s *asyncTraceSharder) blockBoundariesForTenant(numBlocks int) [][]byte {
 	if s.cfg.BlocksPerShard == 0 {
 		return s.blockBoundaries
 	}
+	return blockboundary.CreateBlockBoundaries(s.numBlockShards(numBlocks))
+}
 
+// numBlockShards returns the number of block jobs for numBlocks blocks. It needs BlocksPerShard > 0.
+func (s *asyncTraceSharder) numBlockShards(numBlocks int) int {
 	numBlockShards := int(math.Ceil(float64(numBlocks) / float64(s.cfg.BlocksPerShard)))
 
 	// Always ensure at least one job is created.
-	// Older queriers ignore the blocks and search their own blocklist, so they still need a block job.
+	// Older queriers ignore the blocks and search their own blocklist, so the full search still needs a
+	// block job. The lazy search sends no block job for zero blocks.
 	// TODO: remove with querier blocklist polling, then zero blocks can mean zero block jobs
 	if numBlockShards < 1 {
 		numBlockShards = 1
@@ -218,7 +222,7 @@ func (s *asyncTraceSharder) blockBoundariesForTenant(numBlocks int) [][]byte {
 		numBlockShards = s.maxDynamicBlockShards
 	}
 
-	return blockboundary.CreateBlockBoundaries(numBlockShards)
+	return numBlockShards
 }
 
 // buildShardedRequests returns a slice of requests sharded on block boundaries.

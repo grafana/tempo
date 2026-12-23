@@ -13,8 +13,6 @@ import (
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
 )
 
-const testMaxSpans = 100_000
-
 func spanID(b byte) []byte { return []byte{0, 0, 0, 0, 0, 0, 0, b} }
 
 // testSpan is a span in a response. The parent is 0 for a root span.
@@ -133,7 +131,7 @@ func TestScanTraceByIDResponse(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			got := scanTraceByIDResponse(tc.body, testMaxSpans)
+			got := scanTraceByIDResponse(tc.body)
 			require.Equal(t, tc.want, got)
 		})
 	}
@@ -147,7 +145,7 @@ func TestScanTraceByIDResponseWrongWireTypes(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := wrapField(1, wrapField(1, wrapField(2, wrapField(2, span))))
-			got := scanTraceByIDResponse(b, testMaxSpans)
+			got := scanTraceByIDResponse(b)
 			require.False(t, got.ok)
 			require.True(t, got.found)
 		})
@@ -178,7 +176,7 @@ func TestScanTraceByIDResponseLastFieldWins(t *testing.T) {
 	span = append(span, 0x39, 9, 0, 0, 0, 0, 0, 0, 0)
 	b := wrapField(1, wrapField(1, wrapField(2, wrapField(2, span))))
 
-	got := scanTraceByIDResponse(b, testMaxSpans)
+	got := scanTraceByIDResponse(b)
 	require.True(t, got.ok)
 	require.Equal(t, [][8]byte{idOf(2)}, got.spanIDs)
 	require.Equal(t, uint64(9), got.minStart)
@@ -188,26 +186,6 @@ func TestScanTraceByIDResponseLastFieldWins(t *testing.T) {
 	sp := resp.Trace.ResourceSpans[0].ScopeSpans[0].Spans[0]
 	require.Equal(t, spanID(2), sp.SpanId)
 	require.Equal(t, uint64(9), sp.StartTimeUnixNano)
-}
-
-func TestScanTraceByIDResponseMaxSpans(t *testing.T) {
-	spans := make([]*v1.Span, 0, 10)
-	for i := range 10 {
-		spans = append(spans, &v1.Span{SpanId: spanID(byte(i + 1)), StartTimeUnixNano: uint64(100 - i)})
-	}
-	b, err := proto.Marshal(&tempopb.TraceByIDResponse{Trace: &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{ScopeSpans: []*v1.ScopeSpans{{Spans: spans}}}}}})
-	require.NoError(t, err)
-
-	got := scanTraceByIDResponse(b, 10)
-	require.True(t, got.ok)
-	require.False(t, got.truncated)
-	require.Equal(t, 10, got.spanCount)
-
-	got = scanTraceByIDResponse(b, 9)
-	require.True(t, got.ok)
-	require.True(t, got.found)
-	require.True(t, got.truncated)
-	require.Equal(t, 9, got.spanCount)
 }
 
 // FuzzScanTraceByIDResponse checks that the scanner agrees with Unmarshal.
@@ -226,7 +204,7 @@ func FuzzScanTraceByIDResponse(f *testing.F) {
 	f.Add([]byte(`{"trace":{}}`))
 
 	f.Fuzz(func(t *testing.T, b []byte) {
-		got := scanTraceByIDResponse(b, testMaxSpans) // must not panic
+		got := scanTraceByIDResponse(b) // must not panic
 
 		var resp tempopb.TraceByIDResponse
 		if err := resp.Unmarshal(b); err != nil {
@@ -238,7 +216,7 @@ func FuzzScanTraceByIDResponse(f *testing.F) {
 			return
 		}
 
-		if !got.ok || got.truncated {
+		if !got.ok {
 			return
 		}
 
@@ -298,7 +276,7 @@ func BenchmarkScanTraceByIDResponse(b *testing.B) {
 			b.SetBytes(int64(len(body)))
 			b.ReportAllocs()
 			for b.Loop() {
-				scanTraceByIDResponse(body, math.MaxInt)
+				scanTraceByIDResponse(body)
 			}
 		})
 		b.Run(fmt.Sprintf("unmarshal spans=%d", n), func(b *testing.B) {

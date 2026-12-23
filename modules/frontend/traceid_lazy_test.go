@@ -747,7 +747,7 @@ func TestLazyTraceIDPlannerInspectSummary(t *testing.T) {
 		},
 		{name: "partial trace", job: blockJob, resp: partial, want: lazySummary{hit: true, unknown: true, from: blockJob.oldestStart}},
 		{name: "unreadable", job: blockJob, resp: garbage, want: lazySummary{hit: true, unknown: true, from: blockJob.oldestStart}},
-		{name: "no body", job: live, resp: empty, want: lazySummary{hit: true, unknown: true, from: now}},
+		{name: "no body", job: live, resp: empty, want: lazySummary{}},
 		{name: "external job never counts", job: lazyJob{external: true}, resp: hitResponse(t, testSpan{id: 1, start: now}), want: lazySummary{}},
 	}
 
@@ -948,8 +948,9 @@ func TestLazyTraceIDPlannerCapsTrackedSpans(t *testing.T) {
 	cfg := LazySearchConfig{Enabled: true, SafetyWindow: 24 * time.Hour, WindowGrowthFactor: 4}
 	run := newPlanRun(t, cfg, now, []*backend.BlockMeta{planBlock(now, "5h", 5*time.Hour, time.Hour), planBlock(now, "700h", 700*time.Hour, time.Hour)}, 5)
 
-	// the spans and a parent that is not among them add up to more ids than the planner keeps track of
-	run.planner.Observe(lazySummary{hit: true, from: now.Add(-6 * time.Hour), spanIDs: ids(0, lazyMaxTrackedSpans), parentIDs: ids(lazyMaxTrackedSpans, 1)})
+	run.planner.Observe(lazySummary{hit: true, from: now.Add(-6 * time.Hour), spanIDs: ids(0, lazyMaxTrackedSpans)})
+	require.False(t, run.planner.unknown)
+	run.planner.Observe(lazySummary{hit: true, from: now.Add(-6 * time.Hour), spanIDs: ids(lazyMaxTrackedSpans, 1)})
 	require.True(t, run.planner.unknown)
 	require.True(t, run.planner.hasOrphans())
 	require.Nil(t, run.planner.seen)
