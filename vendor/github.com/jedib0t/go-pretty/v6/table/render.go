@@ -171,7 +171,7 @@ func (t *Table) renderColumnSeparator(out *strings.Builder, row rowStr, colIdx i
 		separator := t.getColumnSeparator(row, colIdx, hint)
 
 		colors := t.getSeparatorColors(hint)
-		if colors.EscapeSeq() != "" {
+		if len(colors) > 0 {
 			out.WriteString(colors.Sprint(separator))
 		} else {
 			out.WriteString(separator)
@@ -266,7 +266,7 @@ func (t *Table) renderMarginLeft(out *strings.Builder, hint renderHint) {
 	if t.style.Options.DrawBorder {
 		border := t.getBorderLeft(hint)
 		colors := t.getBorderColors(hint)
-		if colors.EscapeSeq() != "" {
+		if len(colors) > 0 {
 			out.WriteString(colors.Sprint(border))
 		} else {
 			out.WriteString(border)
@@ -278,7 +278,7 @@ func (t *Table) renderMarginRight(out *strings.Builder, hint renderHint) {
 	if t.style.Options.DrawBorder {
 		border := t.getBorderRight(hint)
 		colors := t.getBorderColors(hint)
-		if colors.EscapeSeq() != "" {
+		if len(colors) > 0 {
 			out.WriteString(colors.Sprint(border))
 		} else {
 			out.WriteString(border)
