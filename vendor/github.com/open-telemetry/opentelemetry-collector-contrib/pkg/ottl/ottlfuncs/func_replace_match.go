@@ -43,7 +43,7 @@ func createReplaceMatchFunction[K any](_ ottl.FunctionContext, oArgs ottl.Argume
 
 func replaceMatch[K any](target ottl.GetSetter[K], pattern, replacement ottl.StringGetter[K], fn ottl.Optional[ottl.FunctionGetter[K]], replacementFormat ottl.Optional[ottl.StringGetter[K]]) (ottl.ExprFunc[K], error) {
 	literalPattern, ok := ottl.GetLiteralValue(pattern)
-	var compiledPattern glob.Glob
+	var compiledPattern *glob.Pattern
 	var err error
 	if ok {
 		compiledPattern, err = glob.Compile(literalPattern)

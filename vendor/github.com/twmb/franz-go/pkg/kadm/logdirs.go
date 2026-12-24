@@ -65,7 +65,7 @@ func (r AlterReplicaLogDirsReq) dirfor(t string, p int32) string {
 // partition directories.
 type AlterAllReplicaLogDirsResponses map[int32]AlterReplicaLogDirsResponses
 
-// Sorted returns the responses sorted by broker, topic, and partition.
+// Sorted returns the responses sorted by broker, dir, topic, and partition.
 func (rs AlterAllReplicaLogDirsResponses) Sorted() []AlterReplicaLogDirsResponse {
 	var all []AlterReplicaLogDirsResponse
 	rs.Each(func(r AlterReplicaLogDirsResponse) {
@@ -86,7 +86,7 @@ func (rs AlterAllReplicaLogDirsResponses) Each(fn func(AlterReplicaLogDirsRespon
 // directories for a single broker.
 type AlterReplicaLogDirsResponses map[string]map[int32]AlterReplicaLogDirsResponse
 
-// Sorted returns the responses sorted by topic and partition.
+// Sorted returns the responses sorted by dir, topic, and partition.
 func (rs AlterReplicaLogDirsResponses) Sorted() []AlterReplicaLogDirsResponse {
 	var all []AlterReplicaLogDirsResponse
 	rs.Each(func(r AlterReplicaLogDirsResponse) {
@@ -105,8 +105,8 @@ func (rs AlterReplicaLogDirsResponses) Each(fn func(AlterReplicaLogDirsResponse)
 	}
 }
 
-// AlterReplicaLogDirsResponse contains a the response for an individual
-// altered partition directory.
+// AlterReplicaLogDirsResponse contains the response for an individual altered
+// partition directory.
 type AlterReplicaLogDirsResponse struct {
 	Broker    int32  // Broker is the broker this response came from.
 	Dir       string // Dir is the directory this partition was requested to be moved to.
@@ -139,11 +139,16 @@ func (a AlterReplicaLogDirsResponse) Less(other AlterReplicaLogDirsResponse) boo
 	return a.Partition < other.Partition
 }
 
-func newAlterLogDirsResp(node int32, req AlterReplicaLogDirsReq, resp *kmsg.AlterReplicaLogDirsResponse) AlterReplicaLogDirsResponses {
-	a := make(AlterReplicaLogDirsResponses)
+func newAlterLogDirsResp(a AlterReplicaLogDirsResponses, node int32, req AlterReplicaLogDirsReq, resp *kmsg.AlterReplicaLogDirsResponse) AlterReplicaLogDirsResponses {
+	if a == nil {
+		a = make(AlterReplicaLogDirsResponses)
+	}
 	for _, kt := range resp.Topics {
-		ps := make(map[int32]AlterReplicaLogDirsResponse)
-		a[kt.Topic] = ps
+		ps := a[kt.Topic]
+		if ps == nil {
+			ps = make(map[int32]AlterReplicaLogDirsResponse)
+			a[kt.Topic] = ps
+		}
 		for _, kp := range kt.Partitions {
 			ps[kp.Partition] = AlterReplicaLogDirsResponse{
 				Broker:    node,
@@ -171,7 +176,7 @@ func (cl *Client) AlterAllReplicaLogDirs(ctx context.Context, alter AlterReplica
 	resps := make(AlterAllReplicaLogDirsResponses)
 	return resps, shardErrEachBroker(req, shards, func(b BrokerDetail, kr kmsg.Response) error {
 		resp := kr.(*kmsg.AlterReplicaLogDirsResponse)
-		resps[b.NodeID] = newAlterLogDirsResp(b.NodeID, alter, resp) // one node ID, no need to unique-check
+		resps[b.NodeID] = newAlterLogDirsResp(resps[b.NodeID], b.NodeID, alter, resp) // kgo reshards a retried shard to every replica, so a node can answer twice
 		return nil
 	})
 }
@@ -188,7 +193,7 @@ func (cl *Client) AlterBrokerReplicaLogDirs(ctx context.Context, broker int32, a
 		return nil, err
 	}
 	resp := kresp.(*kmsg.AlterReplicaLogDirsResponse)
-	return newAlterLogDirsResp(broker, alter, resp), nil
+	return newAlterLogDirsResp(nil, broker, alter, resp), nil
 }
 
 func describeLogDirsReq(s TopicsSet) *kmsg.DescribeLogDirsRequest {
@@ -250,21 +255,23 @@ func (ds DescribedLogDirs) Lookup(d, t string, p int32) (DescribedLogDirPartitio
 }
 
 // LookupPartition returns the described partition if it exists in any
-// directory. Brokers should only have one replica of a partition, so this
-// should always find at most one partition.
+// directory. While a partition moves between directories, a broker reports
+// both the current and the future replica, and this returns the current
+// replica.
 func (ds DescribedLogDirs) LookupPartition(t string, p int32) (DescribedLogDirPartition, bool) {
+	var future DescribedLogDirPartition
+	var hasFuture bool
 	for _, dir := range ds {
-		ps, exists := dir.Topics[t]
-		if !exists {
-			continue
+		dp, exists := dir.Topics.Lookup(t, p)
+		switch {
+		case !exists:
+		case !dp.IsFuture:
+			return dp, true
+		default:
+			future, hasFuture = dp, true
 		}
-		dp, exists := ps[p]
-		if !exists {
-			continue
-		}
-		return dp, true
 	}
-	return DescribedLogDirPartition{}, false
+	return future, hasFuture
 }
 
 // Size returns the total size of all directories.
@@ -347,8 +354,8 @@ func (ds DescribedLogDirs) SortedPartitionsBySize() []DescribedLogDirPartition {
 	return all
 }
 
-// SmallestPartitionBySize returns the smallest partition by directory size, or
-// no partition if there are no partitions.
+// SmallestPartitionBySize returns the smallest partition by size, or no
+// partition if there are no partitions.
 func (ds DescribedLogDirs) SmallestPartitionBySize() (DescribedLogDirPartition, bool) {
 	sorted := ds.SortedPartitionsBySize()
 	if len(sorted) == 0 {
@@ -357,8 +364,8 @@ func (ds DescribedLogDirs) SmallestPartitionBySize() (DescribedLogDirPartition, 
 	return sorted[0], true
 }
 
-// LargestPartitionBySize returns the largest partition by directory size, or
-// no partition if there are no partitions.
+// LargestPartitionBySize returns the largest partition by size, or no
+// partition if there are no partitions.
 func (ds DescribedLogDirs) LargestPartitionBySize() (DescribedLogDirPartition, bool) {
 	sorted := ds.SortedPartitionsBySize()
 	if len(sorted) == 0 {
@@ -396,6 +403,10 @@ type DescribedLogDir struct {
 	Dir    string                // Dir is the described directory.
 	Topics DescribedLogDirTopics // Topics contains the topics with partitions in this directory.
 	Err    error                 // Err is non-nil if this directory could not be described.
+
+	TotalBytes  int64 // TotalBytes is the total size of the volume this directory is in; -1 if unreported (brokers below Kafka 3.3, or remote storage). Sizes of data in remote storage are not included.
+	UsableBytes int64 // UsableBytes is the usable size of the volume this directory is in; -1 if unreported (brokers below Kafka 3.3, or remote storage). Sizes of data in remote storage are not included.
+	IsCordoned  bool  // IsCordoned is whether this log directory is cordoned; requires Kafka 4.3+ (KIP-1066), false otherwise.
 }
 
 // Size returns the total size of all partitions in this directory. This is
@@ -456,8 +467,8 @@ func (ds DescribedLogDirTopics) Each(fn func(p DescribedLogDirPartition)) {
 	}
 }
 
-// DescribedLogDirPartition is the information for a single partitions described
-// log directory.
+// DescribedLogDirPartition is the information for a single partition's
+// described log directory.
 type DescribedLogDirPartition struct {
 	Broker    int32  // Broker is the broker this partition is on.
 	Dir       string // Dir is the directory this partition lives in.
@@ -471,9 +482,10 @@ type DescribedLogDirPartition struct {
 	//     if IsFuture {
 	//         logEndOffset - futureLogEndOffset
 	//     } else {
-	//         max(highWaterMark - logEndOffset)
+	//         max(highWaterMark - logEndOffset, 0)
 	//     }
 	//
+	// OffsetLag is -1 if the replica does not exist or is offline.
 	OffsetLag int64
 	// IsFuture is true if this replica was created by an
 	// AlterReplicaLogDirsRequest and will replace the current log of the
@@ -481,8 +493,8 @@ type DescribedLogDirPartition struct {
 	IsFuture bool
 }
 
-// Less returns if one dir partition is less than the other, by dir, topic,
-// partition, and size.
+// Less returns if one dir partition is less than the other, by broker, dir,
+// topic, partition, and size.
 func (p DescribedLogDirPartition) Less(other DescribedLogDirPartition) bool {
 	if p.Broker < other.Broker {
 		return true
@@ -517,21 +529,36 @@ func (p DescribedLogDirPartition) LessBySize(other DescribedLogDirPartition) boo
 	if p.Size < other.Size {
 		return true
 	}
+	if p.Size > other.Size {
+		return false
+	}
 	return p.Less(other)
 }
 
-func newDescribeLogDirsResp(node int32, resp *kmsg.DescribeLogDirsResponse) DescribedLogDirs {
-	ds := make(DescribedLogDirs)
+func newDescribeLogDirsResp(ds DescribedLogDirs, node int32, resp *kmsg.DescribeLogDirsResponse) DescribedLogDirs {
+	if ds == nil {
+		ds = make(DescribedLogDirs)
+	}
 	for _, rd := range resp.Dirs {
 		d := DescribedLogDir{
 			Broker: node,
 			Dir:    rd.Dir,
-			Topics: make(DescribedLogDirTopics),
+			Topics: ds[rd.Dir].Topics,
 			Err:    kerr.ErrorForCode(rd.ErrorCode),
+
+			TotalBytes:  rd.TotalBytes,
+			UsableBytes: rd.UsableBytes,
+			IsCordoned:  rd.IsCordoned,
+		}
+		if d.Topics == nil {
+			d.Topics = make(DescribedLogDirTopics)
 		}
 		for _, rt := range rd.Topics {
-			t := make(map[int32]DescribedLogDirPartition)
-			d.Topics[rt.Topic] = t
+			t := d.Topics[rt.Topic]
+			if t == nil {
+				t = make(map[int32]DescribedLogDirPartition)
+				d.Topics[rt.Topic] = t
+			}
 			for _, rp := range rt.Partitions {
 				t[rp.Partition] = DescribedLogDirPartition{
 					Broker:    node,
@@ -550,8 +577,8 @@ func newDescribeLogDirsResp(node int32, resp *kmsg.DescribeLogDirsResponse) Desc
 }
 
 // DescribeAllLogDirs describes the log directories for every input topic
-// partition on every broker. If the input set is nil, this describes all log
-// directories.
+// partition on every broker. If the input set is nil or empty, this describes
+// all log directories.
 //
 // This may return *ShardErrors.
 func (cl *Client) DescribeAllLogDirs(ctx context.Context, s TopicsSet) (DescribedAllLogDirs, error) {
@@ -566,14 +593,14 @@ func (cl *Client) DescribeAllLogDirs(ctx context.Context, s TopicsSet) (Describe
 		if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
 			return err
 		}
-		resps[b.NodeID] = newDescribeLogDirsResp(b.NodeID, resp) // one node ID, no need to unique-check
+		resps[b.NodeID] = newDescribeLogDirsResp(resps[b.NodeID], b.NodeID, resp) // kgo reshards a retried shard to every replica, so a node can answer twice
 		return nil
 	})
 }
 
 // DescribeBrokerLogDirs describes the log directories for the input topic
-// partitions on the given broker. If the input set is nil, this describes all
-// log directories.
+// partitions on the given broker. If the input set is nil or empty, this
+// describes all log directories.
 func (cl *Client) DescribeBrokerLogDirs(ctx context.Context, broker int32, s TopicsSet) (DescribedLogDirs, error) {
 	req := describeLogDirsReq(s)
 	b := cl.cl.Broker(int(broker))
@@ -588,5 +615,5 @@ func (cl *Client) DescribeBrokerLogDirs(ctx context.Context, broker int32, s Top
 	if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
 		return nil, err
 	}
-	return newDescribeLogDirsResp(broker, resp), nil
+	return newDescribeLogDirsResp(nil, broker, resp), nil
 }

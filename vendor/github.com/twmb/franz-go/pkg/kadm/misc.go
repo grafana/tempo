@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/crypto/pbkdf2"
+	"crypto/pbkdf2"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -22,12 +22,11 @@ import (
 // responded to, but the response indicates failure with a message.
 type ErrAndMessage struct {
 	Err        error  // Err is the response ErrorCode.
-	ErrMessage string // Message is the response ErrorMessage.
+	ErrMessage string // ErrMessage is the response ErrorMessage.
 }
 
 func (e *ErrAndMessage) Error() string {
-	var ke *kerr.Error
-	if errors.As(e.Err, &ke) && e.ErrMessage != "" {
+	if ke, ok := errors.AsType[*kerr.Error](e.Err); ok && e.ErrMessage != "" {
 		return ke.Message + ": " + e.ErrMessage
 	}
 	return e.Err.Error()
@@ -104,7 +103,8 @@ func (rs FindCoordinatorResponses) Ok() bool {
 
 // FindGroupCoordinators returns the coordinator for all requested group names.
 //
-// This may return *ShardErrors or *AuthError.
+// Failures are reported per key via each response's Err field, which can
+// unwrap to *AuthError.
 func (cl *Client) FindGroupCoordinators(ctx context.Context, groups ...string) FindCoordinatorResponses {
 	return cl.findCoordinators(ctx, 0, groups...)
 }
@@ -112,7 +112,8 @@ func (cl *Client) FindGroupCoordinators(ctx context.Context, groups ...string) F
 // FindTxnCoordinators returns the coordinator for all requested transactional
 // IDs.
 //
-// This may return *ShardErrors or *AuthError.
+// Failures are reported per key via each response's Err field, which can
+// unwrap to *AuthError.
 func (cl *Client) FindTxnCoordinators(ctx context.Context, txnIDs ...string) FindCoordinatorResponses {
 	return cl.findCoordinators(ctx, 1, txnIDs...)
 }
@@ -127,7 +128,8 @@ func (cl *Client) FindTxnCoordinators(ctx context.Context, txnIDs ...string) Fin
 //
 // This requires Kafka 4.2+ (KIP-932).
 //
-// This may return *ShardErrors or *AuthError.
+// Failures are reported per key via each response's Err field, which can
+// unwrap to *AuthError.
 func (cl *Client) FindShareCoordinators(ctx context.Context, shareGroups ...string) FindCoordinatorResponses {
 	return cl.findCoordinators(ctx, 2, shareGroups...)
 }
@@ -241,12 +243,16 @@ func (v *BrokerApiVersions) EachKeySorted(fn func(key, min, max int16)) {
 }
 
 // VersionGuess returns the best guess of Kafka that this broker is. This is a
-// shorcut for:
+// shortcut for:
 //
 //	kversion.FromApiVersionsResponse(v.Raw()).VersionGuess(opt...)
 //
-// Check the kversion.VersionGuess API docs for more details.
+// Check the kversion.VersionGuess API docs for more details. If the request to
+// this broker failed, this returns "unknown custom version".
 func (v *BrokerApiVersions) VersionGuess(opt ...kversion.VersionGuessOpt) string {
+	if v.raw == nil {
+		return "unknown custom version"
+	}
 	return kversion.FromApiVersionsResponse(v.raw).VersionGuess(opt...)
 }
 
@@ -371,7 +377,7 @@ type QuotasMatchType = kmsg.QuotasMatchType
 // match, and the match name if needed.
 type DescribeClientQuotaComponent struct {
 	Type      string          // Type is the type of entity component to describe ("user", "client-id", "ip").
-	MatchName *string         // MatchName is the name to match again; this is only needed when MatchType is 0 (exact).
+	MatchName *string         // MatchName is the name to match against; this is only needed when MatchType is 0 (exact).
 	MatchType QuotasMatchType // MatchType is how to match an entity.
 }
 
@@ -380,7 +386,7 @@ type DescribeClientQuotaComponent struct {
 // component of the entity, and "client-id=bar" is another.
 type DescribedClientQuota struct {
 	Entity ClientQuotaEntity // Entity is the entity of this described client quota.
-	Values ClientQuotaValues // Values contains the quota valies for this entity.
+	Values ClientQuotaValues // Values contains the quota values for this entity.
 }
 
 // DescribedClientQuotas contains client quotas that were described.
@@ -728,22 +734,48 @@ func (as AlteredUserSCRAMs) Ok() bool {
 // and deletes. This modifies elements of the upsert slice that need to have a
 // salted password generated.
 func (cl *Client) AlterUserSCRAMs(ctx context.Context, del []DeleteSCRAM, upsert []UpsertSCRAM) (AlteredUserSCRAMs, error) {
+	// Validate mechanisms up front for every input: the zero value would
+	// go on the wire as UNKNOWN, which the broker rejects per-user with
+	// UNSUPPORTED_SASL_MECHANISM. The password-generating path below has
+	// always validated; deletions and salt-based upsertions did not.
+	for _, d := range del {
+		if d.Mechanism != ScramSha256 && d.Mechanism != ScramSha512 {
+			return nil, fmt.Errorf("user %s: unknown deletion mechanism", d.User)
+		}
+	}
 	for i, u := range upsert {
+		if u.Mechanism != ScramSha256 && u.Mechanism != ScramSha512 {
+			return nil, fmt.Errorf("user %s: unknown mechanism", u.User)
+		}
 		if u.Password != "" {
 			if len(u.Salt) > 0 || len(u.SaltedPassword) > 0 {
 				return nil, fmt.Errorf("user %s: cannot specify both a password and a salt / salted password", u.User)
+			}
+			// Enforce the documented (and broker-enforced) iteration
+			// bounds up front: a zero or tiny count previously produced
+			// a weak pbkdf2 result client-side that only the broker's
+			// own validation caught. Zero defaults to the minimum.
+			if u.Iterations == 0 {
+				u.Iterations = 4096
+			}
+			if u.Iterations < 4096 || u.Iterations > 16384 {
+				return nil, fmt.Errorf("user %s: iterations %d is outside the allowed 4096 to 16384 range", u.User, u.Iterations)
 			}
 			u.Salt = make([]byte, 24)
 			if _, err := rand.Read(u.Salt); err != nil {
 				return nil, fmt.Errorf("user %s: unable to generate salt: %v", u.User, err)
 			}
+			var kdfErr error
 			switch u.Mechanism {
 			case ScramSha256:
-				u.SaltedPassword = pbkdf2.Key([]byte(u.Password), u.Salt, int(u.Iterations), sha256.Size, sha256.New)
+				u.SaltedPassword, kdfErr = pbkdf2.Key(sha256.New, u.Password, u.Salt, int(u.Iterations), sha256.Size)
 			case ScramSha512:
-				u.SaltedPassword = pbkdf2.Key([]byte(u.Password), u.Salt, int(u.Iterations), sha512.Size, sha512.New)
+				u.SaltedPassword, kdfErr = pbkdf2.Key(sha512.New, u.Password, u.Salt, int(u.Iterations), sha512.Size)
 			default:
 				return nil, fmt.Errorf("user %s: unknown mechanism, unable to generate password", u.User)
+			}
+			if kdfErr != nil {
+				return nil, fmt.Errorf("user %s: pbkdf2 err: %v", u.User, kdfErr)
 			}
 			upsert[i] = u
 		} else if len(u.Salt) == 0 || len(u.SaltedPassword) == 0 {
@@ -792,7 +824,7 @@ type ElectLeadersHow int8
 const (
 	// ElectPreferredReplica elects the preferred replica for a partition.
 	ElectPreferredReplica ElectLeadersHow = 0
-	// ElectLiveReplica elects the first life replica if there are no
+	// ElectLiveReplica elects the first live replica if there are no
 	// in-sync replicas (i.e., this is unclean leader election).
 	ElectLiveReplica ElectLeadersHow = 1
 )
@@ -820,13 +852,14 @@ type ElectLeadersResults map[string]map[int32]ElectLeadersResult
 // instead fall back to preferred replica (clean) leader election. You can
 // check the result's How function (or field) to see.
 //
-// If s is nil, this will elect leaders for all partitions.
+// If s is nil or empty, this elects leaders for all partitions.
 //
 // This will return *AuthError if you do not have ALTER on CLUSTER for
-// kafka-cluster.
+// kafka-cluster, and any other top-level error in the response as is.
 func (cl *Client) ElectLeaders(ctx context.Context, how ElectLeadersHow, s TopicsSet) (ElectLeadersResults, error) {
 	req := kmsg.NewPtrElectLeadersRequest()
 	req.ElectionType = int8(how)
+	req.TimeoutMillis = cl.timeoutMillis
 	for _, t := range s.IntoList() {
 		rt := kmsg.NewElectLeadersRequestTopic()
 		rt.Topic = t.Topic
@@ -838,6 +871,9 @@ func (cl *Client) ElectLeaders(ctx context.Context, how ElectLeadersHow, s Topic
 		return nil, err
 	}
 	if err := maybeAuthErr(resp.ErrorCode); err != nil {
+		return nil, err
+	}
+	if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
 		return nil, err
 	}
 	if resp.Version == 0 { // v0 does not have the election type field
@@ -982,7 +1018,7 @@ func (cl *Client) OffsetForLeaderEpoch(ctx context.Context, r OffsetForLeaderEpo
 // FeatureUpdate represents a request to update a single feature.
 type FeatureUpdate struct {
 	Feature         string // Feature is the name of the finalized feature to update.
-	MaxVersionLevel int16  // MaxVersionLevel is the new maximum version level for the feature. A value >= 1 is valid. A value < 1 requests deletion of the feature.
+	MaxVersionLevel int16  // MaxVersionLevel is the new maximum version level for the feature. A value of 0 deletes the feature, which Kafka 3.3+ allows only with UpgradeType 2 or 3.
 	UpgradeType     int8   // UpgradeType determines which type of upgrade: 1 = upgrade only (default), 2 = safe downgrades only (lossless), 3 = unsafe downgrades (lossy). Only used in v1+.
 }
 
@@ -1020,7 +1056,8 @@ func (u UpdatedFeatures) Error() error {
 // UpgradeType values: 1 = upgrade only (default), 2 = safe downgrades only (lossless),
 // 3 = unsafe downgrades (lossy).
 //
-// If validateOnly is true, the request is validated but not performed (only against Kafka 3.3+!).
+// If validateOnly is true, the request is validated but not performed.
+// validateOnly is sent only to Kafka 3.3+; older brokers apply the update.
 //
 // This may return *AuthError.
 func (cl *Client) UpdateFeatures(ctx context.Context, validateOnly bool, updates ...FeatureUpdate) (UpdatedFeatures, error) {
@@ -1036,6 +1073,9 @@ func (cl *Client) UpdateFeatures(ctx context.Context, validateOnly bool, updates
 		reqUpdate.Feature = u.Feature
 		reqUpdate.MaxVersionLevel = u.MaxVersionLevel
 		reqUpdate.UpgradeType = u.UpgradeType
+		if reqUpdate.UpgradeType == 0 {
+			reqUpdate.UpgradeType = 1 // Kafka rejects 0
+		}
 		// v0 of UpdateFeatures predates UpgradeType and uses
 		// AllowDowngrade instead. Set it so v0 brokers honor a
 		// requested downgrade/delete.

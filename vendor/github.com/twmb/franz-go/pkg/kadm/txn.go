@@ -116,7 +116,7 @@ func (ds DescribedProducersPartitions) Sorted() []DescribedProducersPartition {
 	return all
 }
 
-// SortedProducers returns all producers sorted first by partition, then by producer ID.
+// SortedProducers returns all producers sorted by topic, then partition, then producer ID.
 func (ds DescribedProducersPartitions) SortedProducers() []DescribedProducer {
 	var all []DescribedProducer
 	ds.EachProducer(func(d DescribedProducer) {
@@ -180,7 +180,7 @@ func (ds DescribedProducersTopics) SortedPartitions() []DescribedProducersPartit
 	return all
 }
 
-// SortedProducers returns all producers sorted first by partition, then by producer ID.
+// SortedProducers returns all producers sorted by topic, then partition, then producer ID.
 func (ds DescribedProducersTopics) SortedProducers() []DescribedProducer {
 	var all []DescribedProducer
 	ds.EachProducer(func(d DescribedProducer) {
@@ -307,7 +307,7 @@ type DescribedTransaction struct {
 	TimeoutMillis  int32  // TimeoutMillis is the timeout of this transaction in milliseconds.
 	StartTimestamp int64  // StartTimestamp is millisecond when this transaction started.
 	ProducerID     int64  // ProducerID is the ID in use by the transactional ID.
-	ProducerEpoch  int16  // ProducerEpoch is the epoch associated with the produce rID.
+	ProducerEpoch  int16  // ProducerEpoch is the epoch associated with the producer ID.
 
 	// Topics is the set of partitions in the transaction, if active. When
 	// preparing to commit or abort, this includes only partitions which do
@@ -389,9 +389,11 @@ func (cl *Client) DescribeTransactions(ctx context.Context, txnIDs ...string) (D
 	var seList *ShardErrors
 	if len(txnIDs) == 0 {
 		listed, err := cl.ListTransactions(ctx, nil, nil)
+		var isShardErr bool
+		seList, isShardErr = errors.AsType[*ShardErrors](err)
 		switch {
 		case err == nil:
-		case errors.As(err, &seList):
+		case isShardErr:
 		default:
 			return nil, err
 		}
@@ -430,11 +432,11 @@ func (cl *Client) DescribeTransactions(ctx context.Context, txnIDs ...string) (D
 		return nil
 	})
 
-	var seDesc *ShardErrors
+	seDesc, isShardErr := errors.AsType[*ShardErrors](err)
 	switch {
 	case err == nil:
 		return described, seList.into()
-	case errors.As(err, &seDesc):
+	case isShardErr:
 		if seList != nil {
 			seDesc.Errs = append(seList.Errs, seDesc.Errs...)
 		}
@@ -498,8 +500,9 @@ func (cl *Client) ListTransactions(ctx context.Context, producerIDs []int64, fil
 // Filter states can be used to return transactions only in the requested
 // states. By default, this returns all transactions you have DESCRIBE access
 // to. Producer IDs can be specified to filter for transactions from the given
-// producer. TxIDPatterns, a re2 regular expression, is used to further filter
-// by transactional ID. This requires Kafka 4.1+.
+// producer. txIDPattern, a re2 regular expression, is used to further filter
+// by transactional ID. The pattern is sent only to Kafka 4.1+ (KIP-1152);
+// older brokers return transactions with any transactional ID.
 //
 // This may return *ShardErrors or *AuthError.
 func (cl *Client) ListTransactionsByTxPattern(ctx context.Context, producerIDs []int64, filterStates []string, txIDPattern string) (ListedTransactions, error) {
@@ -605,7 +608,7 @@ func (ts TxnMarkersTopicResponses) Sorted() []TxnMarkersTopicResponse {
 	return all
 }
 
-// SortedPartitions returns all topics sorted by topic then partition.
+// SortedPartitions returns all partitions sorted by topic then partition.
 func (ts TxnMarkersTopicResponses) SortedPartitions() []TxnMarkersPartitionResponse {
 	var all []TxnMarkersPartitionResponse
 	ts.EachPartition(func(p TxnMarkersPartitionResponse) {
@@ -640,7 +643,7 @@ type TxnMarkersResponse struct {
 	Topics     TxnMarkersTopicResponses // Topics contains the topics that markers were written for, for this ProducerID.
 }
 
-// TxnMarkersResponses contains per-partition-ID responses to a WriteTxnMarkers
+// TxnMarkersResponses contains per-producer-ID responses to a WriteTxnMarkers
 // request.
 type TxnMarkersResponses map[int64]TxnMarkersResponse
 
