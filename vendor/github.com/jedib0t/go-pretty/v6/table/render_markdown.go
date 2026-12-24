@@ -52,8 +52,7 @@ func (t *Table) markdownRenderRow(out *strings.Builder, row rowStr, hint renderH
 		if colIdx < len(row) {
 			colStr = row[colIdx]
 		}
-		colStr = strings.ReplaceAll(colStr, "|", "\\|")
-		colStr = strings.ReplaceAll(colStr, "\n", "<br/>")
+		colStr = markdownEscape(colStr)
 		if t.style.Markdown.PadContent {
 			out.WriteRune(' ')
 			align := t.getAlign(colIdx, hint)
@@ -66,6 +65,13 @@ func (t *Table) markdownRenderRow(out *strings.Builder, row rowStr, hint renderH
 		}
 		out.WriteRune('|')
 	}
+}
+
+// markdownEscape escapes the content of a cell so that it does not break the
+// table: "|" is escaped and new-lines are replaced with "<br/>".
+func markdownEscape(str string) string {
+	str = strings.ReplaceAll(str, "|", "\\|")
+	return strings.ReplaceAll(str, "\n", "<br/>")
 }
 
 func (t *Table) markdownRenderRowAutoIndex(out *strings.Builder, colIdx int, hint renderHint) {

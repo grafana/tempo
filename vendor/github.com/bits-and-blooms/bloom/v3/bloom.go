@@ -175,7 +175,7 @@ func (f *BloomFilter) Merge(g *BloomFilter) error {
 	}
 
 	if f.k != g.k {
-		return fmt.Errorf("k's don't match: %d != %d", f.m, g.m)
+		return fmt.Errorf("k's don't match: %d != %d", f.k, g.k)
 	}
 
 	f.b.InPlaceUnion(g.b)
@@ -308,13 +308,28 @@ func EstimateFalsePositiveRate(m, k, n uint) (fpRate float64) {
 	return
 }
 
-// Approximating the number of items
+// ApproximatedSize estimates the number of items added to the filter from the
+// number of bits set.
 // https://en.wikipedia.org/wiki/Bloom_filter#Approximating_the_number_of_items_in_a_Bloom_filter
+//
+// It returns 0 for an empty filter. It returns math.MaxUint32 when the filter
+// is saturated (all bits set) or when the estimate does not fit in a uint32.
 func (f *BloomFilter) ApproximatedSize() uint32 {
 	x := float64(f.b.Count())
+	if x == 0 {
+		return 0
+	}
 	m := float64(f.Cap())
 	k := float64(f.K())
+	if x >= m {
+		// Saturated filter: return max value since the estimate is infinite.
+		return math.MaxUint32
+	}
 	size := -1 * m / k * math.Log(1-x/m) / math.Log(math.E)
+	// Converting NaN or a value out of range to uint32 is platform dependent.
+	if math.IsNaN(size) || size > float64(math.MaxUint32) {
+		return math.MaxUint32
+	}
 	return uint32(math.Floor(size + 0.5)) // round
 }
 
@@ -331,11 +346,20 @@ func (f BloomFilter) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON implements json.Unmarshaler interface.
+// A missing or null bitset is rejected. Leaving f.b nil would make Add and
+// Test panic on a nil pointer. m must be at least 1; a zero m panics on the
+// first membership operation (division by zero).
 func (f *BloomFilter) UnmarshalJSON(data []byte) error {
 	var j bloomFilterJSON
 	err := json.Unmarshal(data, &j)
 	if err != nil {
 		return err
+	}
+	if j.B == nil {
+		return fmt.Errorf("BloomFilter JSON missing bitset")
+	}
+	if j.M == 0 {
+		return fmt.Errorf("BloomFilter JSON m must be at least 1")
 	}
 	f.m = j.M
 	f.k = j.K

@@ -135,16 +135,21 @@ func justifyText(text string, textLength int, maxLength int) string {
 	}
 
 	// split the text into individual words
-	words := Filter(strings.Split(text, " "), func(item string) bool {
-		return item != ""
-	})
+	var words []string
+	numSpaces := 0
+	if escSeqsMayHoldSpace(text) {
+		words, numSpaces = escapeWords(text, func(r rune) bool { return r == ' ' })
+	} else {
+		words = Filter(strings.Split(text, " "), func(item string) bool { return item != "" })
+		numSpaces = strings.Count(text, " ")
+	}
 	// empty string implies result is just spaces for maxLength
 	if len(words) == 0 {
 		return strings.Repeat(" ", maxLength)
 	}
 
 	// get the number of spaces to insert into the text
-	numSpacesNeeded := maxLength - textLength + strings.Count(text, " ")
+	numSpacesNeeded := maxLength - textLength + numSpaces
 	if numSpacesNeeded < 0 {
 		// textLength (display-width) exceeds maxLength; this can happen
 		// when the cell contains wide Unicode characters (e.g. CJK) whose

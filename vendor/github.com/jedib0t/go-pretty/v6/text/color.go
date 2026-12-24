@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // colorsEnabled is true if colors are enabled and supported by the terminal.
@@ -175,7 +174,7 @@ func (c Color) HTMLProperty() string {
 
 // Sprint colorizes and prints the given string(s).
 func (c Color) Sprint(a ...interface{}) string {
-	return colorize(fmt.Sprint(a...), c.EscapeSeq())
+	return colorize(sprint(a), c.EscapeSeq())
 }
 
 // Sprintf formats and colorizes and prints the given string(s).
@@ -186,9 +185,6 @@ func (c Color) Sprintf(format string, a ...interface{}) string {
 // Colors represents an array of Color objects to render with.
 // Example: Colors{FgCyan, BgBlack}
 type Colors []Color
-
-// colorsSeqMap caches the escape sequence for a set of colors
-var colorsSeqMap = sync.Map{}
 
 // CSSClasses returns the CSS class names for the colors.
 func (c Colors) CSSClasses() string {
@@ -215,33 +211,36 @@ func (c Colors) EscapeSeq() string {
 		return ""
 	}
 
-	colorsKey := fmt.Sprintf("%#v", c)
-	escapeSeq, ok := colorsSeqMap.Load(colorsKey)
-	if !ok || escapeSeq == "" {
-		codes := make([]string, 0, len(c))
-		for _, color := range c {
-			codes = append(codes, c.colorToCode(color))
+	// built afresh every time: this is cheaper than building a key to look
+	// up a cached copy with
+	var out strings.Builder
+	out.Grow(len(EscapeStart) + len(c)*len("48;5;255;") + len(EscapeStop))
+	out.WriteString(EscapeStart)
+	for idx, color := range c {
+		if idx > 0 {
+			out.WriteByte(';')
 		}
-		escapeSeq = EscapeStart + strings.Join(codes, ";") + EscapeStop
-		colorsSeqMap.Store(colorsKey, escapeSeq)
+		writeColorCode(&out, color)
 	}
-	return escapeSeq.(string)
+	out.WriteString(EscapeStop)
+	return out.String()
 }
 
-// colorToCode converts a Color to its escape sequence code string.
-func (c Colors) colorToCode(color Color) string {
-	// Check if it's a 256-color foreground (1000-1255)
+// writeColorCode writes the escape sequence code of a Color, without the
+// escape sequence markers around it.
+func writeColorCode(out *strings.Builder, color Color) {
+	var buf [20]byte
 	if color >= fg256Start && color < fg256Start+256 {
-		colorIndex := int(color - fg256Start)
-		return fmt.Sprintf("38;5;%d", colorIndex)
+		// 256-color foreground (1000-1255)
+		out.WriteString("38;5;")
+		out.Write(strconv.AppendInt(buf[:0], int64(color-fg256Start), 10))
+	} else if color >= bg256Start && color < bg256Start+256 {
+		// 256-color background (2000-2255)
+		out.WriteString("48;5;")
+		out.Write(strconv.AppendInt(buf[:0], int64(color-bg256Start), 10))
+	} else {
+		out.Write(strconv.AppendInt(buf[:0], int64(color), 10))
 	}
-	// Check if it's a 256-color background (2000-2255)
-	if color >= bg256Start && color < bg256Start+256 {
-		colorIndex := int(color - bg256Start)
-		return fmt.Sprintf("48;5;%d", colorIndex)
-	}
-	// Regular color
-	return strconv.Itoa(int(color))
 }
 
 // HTMLProperty returns the "class" attribute for the colors.
@@ -255,12 +254,22 @@ func (c Colors) HTMLProperty() string {
 
 // Sprint colorizes and prints the given string(s).
 func (c Colors) Sprint(a ...interface{}) string {
-	return colorize(fmt.Sprint(a...), c.EscapeSeq())
+	return colorize(sprint(a), c.EscapeSeq())
 }
 
 // Sprintf formats and colorizes and prints the given string(s).
 func (c Colors) Sprintf(format string, a ...interface{}) string {
 	return colorize(fmt.Sprintf(format, a...), c.EscapeSeq())
+}
+
+// sprint is fmt.Sprint, without the cost of formatting a lone string.
+func sprint(a []interface{}) string {
+	if len(a) == 1 {
+		if str, ok := a[0].(string); ok {
+			return str
+		}
+	}
+	return fmt.Sprint(a...)
 }
 
 func colorize(s string, escapeSeq string) string {

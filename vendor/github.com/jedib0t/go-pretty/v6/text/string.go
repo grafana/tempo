@@ -38,13 +38,7 @@ func InsertEveryN(str string, runeToInsert rune, n int) string {
 		var cluster string
 		cluster, str, _, state = uniseg.StepString(str, state)
 		for idx, c := range cluster {
-			if esp.InSequence() {
-				esp.Consume(c)
-				out.WriteRune(c)
-				continue
-			}
-			esp.Consume(c)
-			if esp.InSequence() {
+			if esp.ParseRune(c) {
 				out.WriteRune(c)
 				continue
 			}
@@ -78,17 +72,15 @@ func LongestLineLen(str string) int {
 	//fmt.Println(str)
 	for _, c := range str {
 		//fmt.Printf("%03d | %03d | %c | %5v | %v | %#v\n", idx, c, c, esp.inEscSeq, esp.Codes(), esp.escapeSeq)
-		if esp.InSequence() {
-			esp.Consume(c)
+		if esp.ParseRune(c) {
 			continue
 		}
-		esp.Consume(c)
 		if c == '\n' {
 			if currLength > maxLength {
 				maxLength = currLength
 			}
 			currLength = 0
-		} else if !esp.InSequence() {
+		} else {
 			currLength += RuneWidth(c)
 		}
 	}
@@ -120,17 +112,23 @@ func OverrideRuneWidthEastAsianWidth(val bool) {
 
 // Pad pads the given string with as many characters as needed to make it as
 // long as specified (maxLen). This function does not count escape sequences
-// while calculating length of the string. Ex.:
+// while calculating length of the string. Wide padding runes are repeated only
+// as many times as fit; zero-width padding leaves the string unchanged. Ex.:
 //
 //	Pad("Ghost", 0, ' ') == "Ghost"
 //	Pad("Ghost", 3, ' ') == "Ghost"
 //	Pad("Ghost", 5, ' ') == "Ghost"
 //	Pad("Ghost", 7, ' ') == "Ghost  "
 //	Pad("Ghost", 10, '.') == "Ghost....."
+//	Pad("Ghost", 9, '界') == "Ghost界界"
 func Pad(str string, maxLen int, paddingChar rune) string {
 	strLen := StringWidthWithoutEscSequences(str)
 	if strLen < maxLen {
-		str += strings.Repeat(string(paddingChar), maxLen-strLen)
+		padding := string(paddingChar)
+		paddingWidth := StringWidthWithoutEscSequences(padding)
+		if paddingWidth > 0 {
+			str += strings.Repeat(padding, (maxLen-strLen)/paddingWidth)
+		}
 	}
 	return str
 }
@@ -205,8 +203,7 @@ func RepeatAndTrim(str string, maxRunes int) string {
 	for idx := 0; idx < len(str); {
 		c, size := utf8.DecodeRuneInString(str[idx:])
 		idx += size
-		if esp.InSequence() || c == EscapeStartRune {
-			esp.Consume(c)
+		if esp.ParseRune(c) {
 			continue
 		}
 		if textBegin < 0 {
@@ -248,7 +245,7 @@ func repeatAndTrim(str string, maxLen int) string {
 //	RuneCount("\x1b[33mGhost\x1b[0m") == 5
 //	RuneCount("\x1b[33mGhost\x1b[0") == 5
 //
-// Deprecated: in favor of RuneWidthWithoutEscSequences
+// Deprecated: in favor of StringWidthWithoutEscSequences
 func RuneCount(str string) int {
 	return StringWidthWithoutEscSequences(str)
 }
@@ -306,14 +303,17 @@ func RuneWidthWithoutEscSequences(str string) int {
 	return StringWidthWithoutEscSequences(str)
 }
 
-// Snip returns the given string with a fixed length. For ex.:
+// Snip trims the given string to the given maximum display width, ending it
+// with the snipIndicator when it is too long; a string that already fits is
+// returned unchanged. Escape sequences are not counted towards the width. For
+// ex.:
 //
 //	Snip("Ghost", 0, "~") == "Ghost"
 //	Snip("Ghost", 1, "~") == "~"
 //	Snip("Ghost", 3, "~") == "Gh~"
 //	Snip("Ghost", 5, "~") == "Ghost"
-//	Snip("Ghost", 7, "~") == "Ghost  "
-//	Snip("\x1b[33mGhost\x1b[0m", 7, "~") == "\x1b[33mGhost\x1b[0m  "
+//	Snip("Ghost", 7, "~") == "Ghost"
+//	Snip("\x1b[33mGhost\x1b[0m", 7, "~") == "\x1b[33mGhost\x1b[0m"
 func Snip(str string, length int, snipIndicator string) string {
 	if length > 0 {
 		lenStr := StringWidthWithoutEscSequences(str)
@@ -369,12 +369,7 @@ func StringWidthWithoutEscSequences(str string) int {
 
 	count, esp := 0, EscSeqParser{skipParse: true}
 	for _, c := range str {
-		if esp.InSequence() {
-			esp.Consume(c)
-			continue
-		}
-		esp.Consume(c)
-		if !esp.InSequence() {
+		if !esp.ParseRune(c) {
 			count += RuneWidth(c)
 		}
 	}
@@ -407,10 +402,12 @@ func Trim(str string, maxLen int) string {
 		// sequence can start inside a cluster.
 		if esp.InSequence() || str[idx] == byte(EscapeStartRune) {
 			sChr, size := utf8.DecodeRuneInString(str[idx:])
-			esp.Consume(sChr)
-			out.WriteRune(sChr)
-			idx += size
-			continue
+			if esp.ParseRune(sChr) {
+				out.WriteRune(sChr)
+				idx += size
+				continue
+			}
+			// the rune is text: the escape sequence was over without it
 		}
 
 		// Count the display width of the whole grapheme cluster (wide East
@@ -502,13 +499,7 @@ func trimCluster(str string) (int, int) {
 func trailingEscSequences(str string, esp *EscSeqParser) string {
 	var out strings.Builder
 	for _, c := range str {
-		if esp.InSequence() {
-			esp.Consume(c)
-			out.WriteRune(c)
-			continue
-		}
-		esp.Consume(c)
-		if esp.InSequence() {
+		if esp.ParseRune(c) {
 			out.WriteRune(c)
 		}
 	}
@@ -525,16 +516,10 @@ func Widen(str string) string {
 
 	esp := EscSeqParser{skipParse: true}
 	for _, c := range str {
-		if esp.InSequence() {
+		if esp.ParseRune(c) {
 			sb.WriteRune(c)
-			esp.Consume(c)
-			continue
-		}
-		esp.Consume(c)
-		if !esp.InSequence() {
-			sb.WriteString(width.Widen.String(string(c)))
 		} else {
-			sb.WriteRune(c)
+			sb.WriteString(width.Widen.String(string(c)))
 		}
 	}
 	return sb.String()
