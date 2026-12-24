@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-kit/log"
@@ -23,6 +24,9 @@ import (
 // metricsNamespace is the Prometheus namespace shared by this package's metrics.
 const metricsNamespace = "tempodb"
 
+// labelRole is the label name carrying the cache role on this package's metrics.
+const labelRole = "role"
+
 // cacheStoreSizeBytes records the byte size of every item written to a tempodb backend cache, labelled by role.
 var cacheStoreSizeBytes = promauto.NewHistogramVec(prometheus.HistogramOpts{
 	Namespace:                       metricsNamespace,
@@ -32,21 +36,29 @@ var cacheStoreSizeBytes = promauto.NewHistogramVec(prometheus.HistogramOpts{
 	NativeHistogramBucketFactor:     1.1,
 	NativeHistogramMaxBucketNumber:  100,
 	NativeHistogramMinResetDuration: 1 * time.Hour,
-}, []string{"role"})
+}, []string{labelRole})
 
 // cacheRequests counts cache lookups by role and outcome (hit / miss).
 var cacheRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 	Namespace: metricsNamespace,
 	Name:      "cache_requests_total",
 	Help:      "Cache lookup outcome by role.",
-}, []string{"role", "outcome"})
+}, []string{labelRole, "outcome"})
 
 // cacheRequestBytes counts bytes served on hit and bytes fetched from backend on miss, by role.
 var cacheRequestBytes = promauto.NewCounterVec(prometheus.CounterOpts{
 	Namespace: metricsNamespace,
 	Name:      "cache_request_bytes_total",
 	Help:      "Bytes served by cache (hit) or fetched on miss, by role.",
-}, []string{"role", "outcome"})
+}, []string{labelRole, "outcome"})
+
+// cacheOverlappingRequests counts ReadRange calls that start while another call for the same cache key is
+// still in flight in this process, by role. It measures how much concurrent identical work could be coalesced.
+var cacheOverlappingRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: metricsNamespace,
+	Name:      "cache_overlapping_requests_total",
+	Help:      "ReadRange calls that started while another call for the same cache key was in flight in this process, by role.",
+}, []string{labelRole})
 
 const (
 	cacheOutcomeHit  = "hit"
@@ -70,6 +82,10 @@ type readerWriter struct {
 	offsetIdxCache  cache.Cache
 	traceIDIdxCache cache.Cache
 	pageCache       cache.Cache
+
+	// inflightReads counts ReadRange calls in flight per cache key. It only feeds cacheOverlappingRequests.
+	inflightMtx   sync.Mutex
+	inflightReads map[string]int
 }
 
 func NewCache(cfgBloom *BloomConfig, nextReader backend.RawReader, nextWriter backend.RawWriter, cacheProvider cache.Provider, logger log.Logger) (backend.RawReader, backend.RawWriter, error) {
@@ -85,6 +101,8 @@ func NewCache(cfgBloom *BloomConfig, nextReader backend.RawReader, nextWriter ba
 
 		nextReader: nextReader,
 		nextWriter: nextWriter,
+
+		inflightReads: map[string]int{},
 	}
 
 	level.Info(logger).Log(
@@ -156,6 +174,7 @@ func (r *readerWriter) ReadRange(ctx context.Context, name string, keypath backe
 	if cache != nil {
 		role = string(cacheInfo.Role)
 		k = strings.Join(append(keypath, name, strconv.Itoa(int(offset)), strconv.Itoa(len(buffer))), ":")
+		defer r.trackInflight(k, role)()
 		b, found := cache.FetchKey(ctx, k)
 		if found {
 			cacheRequests.WithLabelValues(role, cacheOutcomeHit).Inc()
@@ -176,6 +195,27 @@ func (r *readerWriter) ReadRange(ctx context.Context, name string, keypath backe
 	}
 
 	return err
+}
+
+// trackInflight registers a ReadRange call for key k and counts it when another call for the same key is
+// already in flight. The returned function must be called when the call finishes.
+func (r *readerWriter) trackInflight(k, role string) func() {
+	r.inflightMtx.Lock()
+	if r.inflightReads[k] > 0 {
+		cacheOverlappingRequests.WithLabelValues(role).Inc()
+	}
+	r.inflightReads[k]++
+	r.inflightMtx.Unlock()
+
+	return func() {
+		r.inflightMtx.Lock()
+		if r.inflightReads[k] <= 1 {
+			delete(r.inflightReads, k)
+		} else {
+			r.inflightReads[k]--
+		}
+		r.inflightMtx.Unlock()
+	}
 }
 
 // Shutdown implements backend.RawReader
