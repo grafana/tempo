@@ -19,7 +19,7 @@ On macOS, you can install these with the following commands:
 ```console
 brew install jsonnet
 brew install jsonnet-bundler 
-go install github.com/jsonnet-bundler/jsonnet-bundler/cmd/jb@v0.6.0
+go install github.com/jsonnet-bundler/jsonnet-bundler/cmd/jb@v0.6.1
 ```
 
 ## Use the mixins
