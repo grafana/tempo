@@ -698,9 +698,6 @@ func Test_NativeOnlyExemplars(t *testing.T) {
 		t.Logf("Native-only - Captured samples: %d", len(appender.samples))
 		t.Logf("Native-only - Captured exemplars: %d", len(appender.exemplars))
 
-		// This test might still use bucket exemplars due to Prometheus's default behavior,
-		// but it helps us understand the difference
-
 		require.Len(t, appender.exemplars, 2, "Should have exactly 2 exemplars for 2 observations")
 
 		for i, ex := range appender.exemplars {
@@ -976,28 +973,28 @@ func Test_nativeHistogram_leadingZero(t *testing.T) {
 }
 
 // TestNewNativeHistogram_SortsUnsortedBuckets verifies newNativeHistogram
-// normalizes its classic buckets (matching newHistogram). In hybrid/both mode
-// the buckets reach prometheus.NewHistogram on first series creation, which
-// panics on non-monotonic input; a static histogram_buckets config is not
-// validated upstream.
+// normalizes its classic buckets (matching newHistogram). The cumulative bucket
+// counts rely on the bounds being in increasing order; a static
+// histogram_buckets config is not validated upstream.
 func TestNewNativeHistogram_SortsUnsortedBuckets(t *testing.T) {
-	require.NotPanics(t, func() {
-		h := newNativeHistogram("test_native_histogram", []float64{5, 0.5, 2, 1}, noopLimiter, "trace_id", HistogramModeBoth, nil, testTenant, &mockOverrides{}, 15*time.Minute)
-		assert.Equal(t, []float64{0.5, 1, 2, 5}, h.buckets)
+	h := newNativeHistogram("test_native_histogram", []float64{5, 0.5, 2, 1}, noopLimiter, "trace_id", HistogramModeBoth, nil, testTenant, &mockOverrides{}, 15*time.Minute)
+	assert.Equal(t, []float64{0.5, 1, 2, 5}, h.buckets)
 
-		// Observing builds the per-series prometheus.Histogram from the buckets;
-		// this is where unsorted buckets would have panicked.
-		lbls := buildTestLabels([]string{"label"}, []string{"value-1"})
-		h.ObserveWithExemplar(lbls, 1.5, "trace-1", 1.0)
-	})
+	lbls := buildTestLabels([]string{"label"}, []string{"value-1"})
+	h.ObserveWithExemplar(lbls, 1.5, "trace-1", 1.0)
+
+	appender := &capturingAppender{}
+	require.NoError(t, h.collectMetrics(appender, time.Now().UnixMilli()))
+
+	var buckets []string
+	for _, s := range appender.samples {
+		if s.l.Get("__name__") == "test_native_histogram_bucket" && s.v > 0 {
+			buckets = append(buckets, s.l.Get("le"))
+		}
+	}
+	assert.Equal(t, []string{"2", "5", "+Inf"}, buckets)
 }
 
-// TestNativeHistogram_EmptyTraceIDEmitsNoExemplar verifies the Histogram
-// interface contract (empty trace ID = no exemplar) on the native
-// implementation: spans without a trace ID — or with an all-zero one, which
-// TraceIDToHexString renders as "" — must not attach a traceID="" exemplar to
-// the observation, matching the classic histogram, which drops empty
-// exemplars at collect time.
 func TestNativeHistogram_EmptyTraceIDEmitsNoExemplar(t *testing.T) {
 	for _, mode := range []HistogramMode{HistogramModeNative, HistogramModeBoth} {
 		t.Run(HistogramModeToString[mode], func(t *testing.T) {
