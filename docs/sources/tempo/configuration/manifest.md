@@ -385,6 +385,9 @@ query_frontend:
     trace_by_id:
         query_shards: 50
         blocks_per_shard: 30
+        lazy_search:
+            safety_window: 24h0m0s
+            window_growth_factor: 4
     metrics:
         concurrent_jobs: 1000
         target_bytes_per_job: 629145600

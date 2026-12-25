@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/go-kit/log" //nolint:all //deprecated
 	"github.com/grafana/tempo/v3/modules/frontend/combiner"
@@ -36,9 +37,11 @@ type asyncTraceSharder struct {
 	jobsPerQuery          *prometheus.HistogramVec
 	maxDynamicBlockShards int // 0 means uncapped
 	estimator             *jobcost.Estimator
+	lazyMetrics           *lazyMetrics
+	now                   func() time.Time
 }
 
-func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, reader tempodb.Reader, jobsPerQuery *prometheus.HistogramVec, estimator *jobcost.Estimator, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
+func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, reader tempodb.Reader, jobsPerQuery *prometheus.HistogramVec, lazyMetrics *lazyMetrics, estimator *jobcost.Estimator, logger log.Logger) pipeline.AsyncMiddleware[combiner.PipelineResponse] {
 	return pipeline.AsyncMiddlewareFunc[combiner.PipelineResponse](func(next pipeline.AsyncRoundTripper[combiner.PipelineResponse]) pipeline.AsyncRoundTripper[combiner.PipelineResponse] {
 		// Fixed jobs that are always emitted: 1 ingester (+ 1 external when enabled).
 		fixedJobs := 1
@@ -66,6 +69,8 @@ func newAsyncTraceIDSharder(cfg *TraceByIDConfig, maxOutstandingPerTenant int, r
 			jobsPerQuery:          jobsPerQuery,
 			maxDynamicBlockShards: maxDynamicBlockShards,
 			estimator:             estimator,
+			lazyMetrics:           lazyMetrics,
+			now:                   time.Now,
 		}
 	})
 }
@@ -79,6 +84,10 @@ func (s asyncTraceSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 	traceByIDReq, err := api.ParseTraceByIDRequest(pipelineRequest.HTTPRequest())
 	if err != nil {
 		return pipeline.NewBadRequest(err), nil
+	}
+
+	if s.lazySearch(pipelineRequest) {
+		return s.lazyRoundTrip(pipelineRequest, traceByIDReq)
 	}
 
 	reqs, err := s.buildShardedRequests(pipelineRequest, traceByIDReq)
@@ -108,6 +117,81 @@ func (s asyncTraceSharder) RoundTrip(pipelineRequest pipeline.Request) (pipeline
 	}, s.next), nil
 }
 
+// lazySearch reports whether the request is searched lazily. Requests with start or end never are,
+// even if their mode ignores the range, like mode=ingesters.
+func (s asyncTraceSharder) lazySearch(req pipeline.Request) bool {
+	if !s.cfg.LazySearch.Enabled {
+		return false
+	}
+
+	query := req.HTTPRequest().URL.Query()
+	return !query.Has("start") && !query.Has("end")
+}
+
+// lazyRoundTrip searches the blocks wave by wave, see lazyTraceIDPlanner.
+func (s asyncTraceSharder) lazyRoundTrip(parent pipeline.Request, traceByIDReq *tempopb.TraceByIDRequest) (pipeline.Responses[combiner.PipelineResponse], error) {
+	userID, err := validation.ExtractValidTenantID(parent.Context())
+	if err != nil {
+		return nil, err
+	}
+
+	// ended by the planner
+	ctx, span := tracer.Start(parent.Context(), "frontend.LazyTraceByID")
+
+	now := s.now()
+	blocks := s.reader.TraceByIDBlockMetas(ctx, userID, time.Time{}, time.Time{})
+	if len(blocks) > 0 {
+		startJobCostQuery(parent.Context(), s.estimator, userID, jobcost.OpTraceByID)
+	}
+	planner := newLazyTraceIDPlanner(s.cfg.LazySearch, now, blocks)
+	planner.metrics = s.lazyMetrics
+	planner.jobsPerQuery = s.jobsPerQuery.WithLabelValues(traceByIDOp)
+	planner.span = span
+	planner.buildLive = func() ([]pipeline.Request, error) {
+		req, err := s.ingesterRequest(parent, userID)
+		if err != nil {
+			return nil, err
+		}
+		req.SetResponseData(lazyJob{oldestStart: now})
+		reqs := []pipeline.Request{req}
+
+		if s.cfg.ExternalEnabled {
+			req, err = s.externalRequest(parent, userID, traceByIDReq)
+			if err != nil {
+				return nil, err
+			}
+			req.SetResponseData(lazyJob{external: true})
+			reqs = append(reqs, req)
+		}
+		return reqs, nil
+	}
+	planner.buildBlocks = func(blocks []*backend.BlockMeta) (pipeline.Request, error) {
+		// queriers that ignore the blocks search the block id range
+		minID, maxID := blockIDRange(blocks)
+		req, err := s.blockRequest(parent, userID, traceByIDReq, minID, maxID, blocks)
+		if err != nil {
+			return nil, err
+		}
+		req.SetResponseData(lazyJobFromBlocks(blocks))
+		return req, nil
+	}
+	planner.blocksPerJob = s.lazyBlocksPerJob
+
+	return pipeline.NewAsyncWaves(ctx, s.cfg.ConcurrentShards, planner, s.next), nil
+}
+
+// blockIDRange returns the smallest and the largest id of the blocks. blocks must not be empty.
+func blockIDRange(blocks []*backend.BlockMeta) (minID, maxID []byte) {
+	byID := func(a, b *backend.BlockMeta) int { return bytes.Compare(a.BlockID[:], b.BlockID[:]) }
+	return slices.MinFunc(blocks, byID).BlockID[:], slices.MaxFunc(blocks, byID).BlockID[:]
+}
+
+// lazyBlocksPerJob returns the blocks per job for a wave of n blocks, so the jobs are balanced.
+func (s *asyncTraceSharder) lazyBlocksPerJob(n int) int {
+	shards := s.numBlockShards(n)
+	return (n + shards - 1) / shards
+}
+
 // blockBoundariesForTenant returns the block boundaries to use when building sharded requests.
 //
 // When cfg.BlocksPerShard > 0 the number of block shards is derived dynamically from
@@ -117,11 +201,16 @@ func (s *asyncTraceSharder) blockBoundariesForTenant(numBlocks int) [][]byte {
 	if s.cfg.BlocksPerShard == 0 {
 		return s.blockBoundaries
 	}
+	return blockboundary.CreateBlockBoundaries(s.numBlockShards(numBlocks))
+}
 
+// numBlockShards returns the number of block jobs for numBlocks blocks. It needs BlocksPerShard > 0.
+func (s *asyncTraceSharder) numBlockShards(numBlocks int) int {
 	numBlockShards := int(math.Ceil(float64(numBlocks) / float64(s.cfg.BlocksPerShard)))
 
 	// Always ensure at least one job is created.
-	// Older queriers ignore the blocks and search their own blocklist, so they still need a block job.
+	// Older queriers ignore the blocks and search their own blocklist, so the full search still needs a
+	// block job. The lazy search sends no block job for zero blocks.
 	// TODO: remove with querier blocklist polling, then zero blocks can mean zero block jobs
 	if numBlockShards < 1 {
 		numBlockShards = 1
@@ -133,7 +222,7 @@ func (s *asyncTraceSharder) blockBoundariesForTenant(numBlocks int) [][]byte {
 		numBlockShards = s.maxDynamicBlockShards
 	}
 
-	return blockboundary.CreateBlockBoundaries(numBlockShards)
+	return numBlockShards
 }
 
 // buildShardedRequests returns a slice of requests sharded on block boundaries.
@@ -159,26 +248,15 @@ func (s *asyncTraceSharder) buildShardedRequests(parent pipeline.Request, traceB
 	reqs := make([]pipeline.Request, 0, len(blockBoundaries))
 
 	// Job 0: ingester job
-	req, err := cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
-		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
-			QueryMode: querier.QueryModeIngesters,
-		})
-	})
+	req, err := s.ingesterRequest(parent, userID)
 	if err != nil {
 		return nil, err
 	}
-	req.SetCost(s.estimator.LiveStore())
 	reqs = append(reqs, req)
 
 	// Job 1: external job (if enabled)
 	if s.cfg.ExternalEnabled {
-		req, err = cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
-			return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
-				QueryMode: querier.QueryModeExternal,
-				Start:     traceByIDReq.Start,
-				End:       traceByIDReq.End,
-			})
-		})
+		req, err = s.externalRequest(parent, userID, traceByIDReq)
 		if err != nil {
 			return nil, err
 		}
@@ -191,26 +269,61 @@ func (s *asyncTraceSharder) buildShardedRequests(parent pipeline.Request, traceB
 	// blockBoundaries has length equal to numBlockShards+1, and we create shards between adjacent boundaries
 	for i := 1; i < len(blockBoundaries); i++ {
 		// TODO: remove with querier blocklist polling, then skip shards with no blocks
-		shardBlocks := backend.TraceByIDBlocksFromMetas(blocksInRange(blocks, blockBoundaries[i-1], blockBoundaries[i]))
-
-		req, err = cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
-			return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
-				QueryMode:  querier.QueryModeBlocks,
-				BlockStart: hex.EncodeToString(blockBoundaries[i-1]),
-				BlockEnd:   hex.EncodeToString(blockBoundaries[i]),
-				Start:      traceByIDReq.Start,
-				End:        traceByIDReq.End,
-				Blocks:     shardBlocks,
-			})
-		})
+		req, err = s.blockRequest(parent, userID, traceByIDReq, blockBoundaries[i-1], blockBoundaries[i], blocksInRange(blocks, blockBoundaries[i-1], blockBoundaries[i]))
 		if err != nil {
 			return nil, err
 		}
-		req.SetCost(s.estimator.Block(userID, jobcost.OpTraceByID, uint64(len(shardBlocks.Blocks))))
 		reqs = append(reqs, req)
 	}
 
 	return reqs, nil
+}
+
+// ingesterRequest builds the job that searches the live-stores.
+func (s *asyncTraceSharder) ingesterRequest(parent pipeline.Request, userID string) (pipeline.Request, error) {
+	req, err := cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
+		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
+			QueryMode: querier.QueryModeIngesters,
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	req.SetCost(s.estimator.LiveStore())
+	return req, nil
+}
+
+// externalRequest builds the job that searches the external backend.
+func (s *asyncTraceSharder) externalRequest(parent pipeline.Request, userID string, traceByIDReq *tempopb.TraceByIDRequest) (pipeline.Request, error) {
+	return cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
+		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
+			QueryMode: querier.QueryModeExternal,
+			Start:     traceByIDReq.Start,
+			End:       traceByIDReq.End,
+		})
+	})
+}
+
+// blockRequest builds the job that searches the given blocks. Queriers that ignore the blocks search
+// the block id range instead.
+func (s *asyncTraceSharder) blockRequest(parent pipeline.Request, userID string, traceByIDReq *tempopb.TraceByIDRequest, blockStart, blockEnd []byte, blocks []*backend.BlockMeta) (pipeline.Request, error) {
+	shardBlocks := backend.TraceByIDBlocksFromMetas(blocks)
+
+	req, err := cloneRequestforQueriers(parent, userID, func(r *http.Request) (*http.Request, error) {
+		return api.BuildTraceByIDRequest(r, &tempopb.TraceByIDRequest{
+			QueryMode:  querier.QueryModeBlocks,
+			BlockStart: hex.EncodeToString(blockStart),
+			BlockEnd:   hex.EncodeToString(blockEnd),
+			Start:      traceByIDReq.Start,
+			End:        traceByIDReq.End,
+			Blocks:     shardBlocks,
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	req.SetCost(s.estimator.Block(userID, jobcost.OpTraceByID, uint64(len(shardBlocks.Blocks))))
+	return req, nil
 }
 
 // blocksInRange needs blocks sorted by id and matches includeBlock's inclusive bounds.

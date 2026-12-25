@@ -137,6 +137,8 @@ Parameters:
 - `end = (unix epoch seconds)`
   Optional. Along with `start` define a time range from which traces should be returned. Providing both `start` and `end` includes traces for the specified time range only. If the parameters aren't provided then Tempo checks for the trace across all blocks in backend. If the parameters are provided, it only checks in the blocks within the specified time range, this can result in trace not being found or partial results if it doesn't fall in the specified time range.
 
+  With the experimental `query_frontend.trace_by_id.lazy_search.enabled` setting, requests without `start` and `end` search the newest blocks first and stop early. Spans more than `safety_window` older than the oldest span found can be missing. Pass `start` and `end` to search all blocks in a range.
+
 When span pruning is applied, the response also includes a `pruneStatus` field. It's omitted when the trace wasn't pruned.
 
 - `PRUNED_ON_READ`: Tempo pruned the trace while serving this request. The original spans remain in storage, and querying again with `span_pruning=false` returns them.
@@ -190,6 +192,8 @@ Parameters:
   Optional. Along with `end` define a time range from which traces should be returned.
 - `end = (unix epoch seconds)`
   Optional. Along with `start` define a time range from which traces should be returned. Providing both `start` and `end` includes traces for the specified time range only. If the parameters aren't provided then Tempo checks for the trace across all blocks in backend. If the parameters are provided, it only checks in the blocks within the specified time range, this can result in trace not being found or partial results if it doesn't fall in the specified time range.
+
+  With the experimental `query_frontend.trace_by_id.lazy_search.enabled` setting, requests without `start` and `end` search the newest blocks first and stop early. Spans more than `safety_window` older than the oldest span found can be missing. Pass `start` and `end` to search all blocks in a range.
 
 {{< admonition type="warning" >}}
 Span pruning is experimental. The `span_pruning*` parameters, their behavior, and the response format may change in future releases.
@@ -774,6 +778,7 @@ body that identifies both traces by their IDs. Partial traces are rejected.
 
 This endpoint uses the same `max_bytes_per_trace` limit as
 [querying a trace by ID](#query-v2).
+With the experimental lazy search, a trace without `start` and `end` can miss old spans, as described there.
 
 ```
 POST /api/v2/traces/diff
