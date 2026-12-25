@@ -178,8 +178,12 @@ func (a Attribute) String() string {
 		scope += "."
 	}
 
-	// does attr contain something that can't be emitted unquoted
-	if ContainsNonAttributeRune(att) || strings.ContainsRune(att, '"') {
+	// does attr contain something that can't be emitted unquoted. A scoped empty
+	// name would print as just the scope, and a top-level name starting with a
+	// digit would be read back as a number (.404 is 0.404).
+	if ContainsNonAttributeRune(att) || strings.ContainsRune(att, '"') ||
+		(att == "" && scope != "") ||
+		(scope == "." && att[0] >= '0' && att[0] <= '9') {
 		att = `"` + attributeIdentEscaper.Replace(att) + `"`
 	}
 
