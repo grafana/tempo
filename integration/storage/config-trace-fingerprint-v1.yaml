@@ -1,0 +1,4 @@
+storage:
+  trace:
+    block:
+      trace_fingerprint_version: v1

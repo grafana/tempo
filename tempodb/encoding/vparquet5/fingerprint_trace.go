@@ -6,6 +6,30 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
+// newTraceSimilarity returns the stored columns for r. The columns cannot be
+// null, so empty and unavailable results are stored as zeros. A computed
+// fingerprint always has at least one shingle, so a stored ShingleCount of 0
+// means the trace has no fingerprint.
+func newTraceSimilarity(r tracefingerprint.Result) TraceSimilarity {
+	if r.Status != tracefingerprint.StatusComputed {
+		return TraceSimilarity{}
+	}
+	return TraceSimilarity{Signature: r.Fingerprint, ShingleCount: r.ShingleCount}
+}
+
+const similaritySize = tracefingerprint.Size + 4 // signature and uint32 shingle count
+
+// estimatedSimilarityBytes returns how much the Similarity columns add to the
+// size estimate of a trace written for meta. A computed fingerprint is random
+// and does not compress, so it counts at full size rather than the 1 byte per
+// 20 used for other values. Unsigned blocks omit the columns.
+func estimatedSimilarityBytes(meta *backend.BlockMeta) int {
+	if meta.Options[TraceSignatureVersionOption] != TraceSignatureVersionV1 {
+		return 0
+	}
+	return similaritySize
+}
+
 type parquetSpan struct{ span *Span }
 
 func (s parquetSpan) ID() []byte       { return s.span.SpanID }
