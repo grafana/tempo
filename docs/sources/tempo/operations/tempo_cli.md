@@ -843,15 +843,12 @@ Options:
   `none` writes no fingerprints.
   Fingerprints are never copied from the input block,
   so this option is required when the input block has fingerprints.
+  Import blocks with `v1` fingerprints only if all compactors in the cluster
+  recompute fingerprints when merging traces.
 - `--fingerprint-report <path>` After the rewrite, read the new block back
   and write a JSON report of fingerprint measurements to this file.
   Needs a vParquet5 block.
   The file must not exist, and it can't be in the input or output block directory.
-
-{{< admonition type="note" >}}
-A block written with `--fingerprint v1` is flagged `nocompact`,
-because compaction doesn't recompute fingerprints when it merges traces.
-{{< /admonition >}}
 
 The fingerprint report records the rewrite time and memory use,
 the size of the fingerprint columns,
