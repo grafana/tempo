@@ -113,6 +113,7 @@ func (e *Engine) ExecuteSearch(ctx context.Context, searchReq *tempopb.SearchReq
 		}, nil
 	}
 
+	fetchSpansRequest.ArrayFetch = cfg.resolveArrayFetch(rootExpr.Hints)
 	fetchSpansRequest.TraceStartTimeUnixNanos = unixSecToNano(searchReq.Start)
 	fetchSpansRequest.TraceEndTimeUnixNanos = unixSecToNano(searchReq.End)
 
@@ -524,8 +525,10 @@ func (s Static) AsAnyValue() *common_v1.AnyValue {
 	}
 }
 
+// StaticFromAnyValue converts a proto value to a Static. Like in storage, an array with a single element
+// becomes a scalar, and an empty or mixed-type array becomes nil.
 func StaticFromAnyValue(a *common_v1.AnyValue) Static {
-	switch v := a.Value.(type) {
+	switch v := a.GetValue().(type) {
 	case *common_v1.AnyValue_StringValue:
 		return NewStaticString(v.StringValue)
 	case *common_v1.AnyValue_IntValue:
@@ -534,6 +537,49 @@ func StaticFromAnyValue(a *common_v1.AnyValue) Static {
 		return NewStaticBool(v.BoolValue)
 	case *common_v1.AnyValue_DoubleValue:
 		return NewStaticFloat(v.DoubleValue)
+	case *common_v1.AnyValue_ArrayValue:
+		return staticFromArrayValue(v.ArrayValue)
+	default:
+		return NewStaticNil()
+	}
+}
+
+func staticFromArrayValue(arr *common_v1.ArrayValue) Static {
+	var (
+		strs   []string
+		ints   []int
+		floats []float64
+		bools  []bool
+	)
+	for _, e := range arr.GetValues() {
+		switch v := e.GetValue().(type) {
+		case *common_v1.AnyValue_StringValue:
+			strs = append(strs, v.StringValue)
+		case *common_v1.AnyValue_IntValue:
+			ints = append(ints, int(v.IntValue))
+		case *common_v1.AnyValue_DoubleValue:
+			floats = append(floats, v.DoubleValue)
+		case *common_v1.AnyValue_BoolValue:
+			bools = append(bools, v.BoolValue)
+		}
+	}
+
+	switch n := len(arr.GetValues()); n {
+	case 0:
+		return NewStaticNil()
+	case 1:
+		if _, nested := arr.Values[0].GetValue().(*common_v1.AnyValue_ArrayValue); nested {
+			return NewStaticNil()
+		}
+		return StaticFromAnyValue(arr.Values[0])
+	case len(strs):
+		return NewStaticStringArray(strs)
+	case len(ints):
+		return NewStaticIntArray(ints)
+	case len(floats):
+		return NewStaticFloatArray(floats)
+	case len(bools):
+		return NewStaticBooleanArray(bools)
 	default:
 		return NewStaticNil()
 	}

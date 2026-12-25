@@ -210,6 +210,10 @@ type ReadOverrides struct {
 	// for this tenant.  When not set, then the default behavior is used. Maybe be overridden by query hints.
 	MetricsSpanOnlyFetch *bool `yaml:"metrics_spanonly_fetch,omitempty" json:"metrics_spanonly_fetch,omitempty"`
 
+	// ArrayFetch, when set, enables or disables fetching whole array attributes by default for TraceQL search
+	// and metrics queries for this tenant. When not set, it is disabled. May be overridden by query hints.
+	ArrayFetch *bool `yaml:"array_fetch,omitempty" json:"array_fetch,omitempty"`
+
 	// MetricsExtrapolate, when set, enables or disables per-span sampling extrapolation by default for TraceQL metrics
 	// queries for this tenant. When not set, extrapolation is off. May be overridden by the extrapolate query hint.
 	MetricsExtrapolate *bool `yaml:"metrics_extrapolate,omitempty" json:"metrics_extrapolate,omitempty"`

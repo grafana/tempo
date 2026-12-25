@@ -70,6 +70,26 @@ func TestInterner_UnsafeClone(t *testing.T) {
 	}
 }
 
+func TestInterner_UnsafeCloneKeepsLevels(t *testing.T) {
+	i := New()
+	defer i.Close()
+
+	for _, value := range []pq.Value{
+		pq.ByteArrayValue([]byte("foo")).Level(2, 3, 4),
+		pq.FixedLenByteArrayValue([]byte("bar")).Level(1, 5, 7),
+		pq.Int64Value(42).Level(3, 4, 1),
+	} {
+		clone := i.UnsafeClone(&value)
+		if clone.RepetitionLevel() != value.RepetitionLevel() || clone.DefinitionLevel() != value.DefinitionLevel() || clone.Column() != value.Column() {
+			t.Errorf("expected levels %d/%d and column %d, got %d/%d and %d", value.RepetitionLevel(), value.DefinitionLevel(), value.Column(),
+				clone.RepetitionLevel(), clone.DefinitionLevel(), clone.Column())
+		}
+		if !pq.Equal(value, clone) {
+			t.Errorf("expected %v, got %v", value, clone)
+		}
+	}
+}
+
 func TestPqValueMemoryLayout(t *testing.T) {
 	var pqVal pq.Value
 	var localVal pqValue

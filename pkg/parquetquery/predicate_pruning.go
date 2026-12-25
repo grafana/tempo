@@ -14,6 +14,7 @@ type PredicateStats struct {
 	KeptPages             int64
 	InspectedValues       int64
 	KeptValues            int64
+	ExpandedValues        int64 // list elements queued by list expansion in addition to the one that started it; a seek can skip some
 }
 
 // predicateNullValue returns the null pq.Value fed to KeepValue when deciding

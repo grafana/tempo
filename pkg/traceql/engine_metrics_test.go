@@ -760,6 +760,24 @@ func TestCompileMetricsQueryRangeFetchSpansRequest(t *testing.T) {
 				},
 			},
 		},
+		"fetch_all_elements": {
+			q: "{span.foo = `a`} | rate() by (span.foo)",
+			expectedReq: FetchSpansRequest{
+				AllConditions: true,
+				Conditions: []Condition{
+					{
+						// by() reads the attribute after the filter
+						Attribute:        NewScopedAttribute(AttributeScopeSpan, false, "foo"),
+						Op:               OpEqual,
+						Operands:         Operands{NewStaticString("a")},
+						FetchAllElements: true,
+					},
+					{
+						Attribute: IntrinsicSpanStartTimeAttribute,
+					},
+				},
+			},
+		},
 		"structural_rate_by": {
 			q: "{name=`foo`} > {} | rate() by (name)",
 			expectedReq: FetchSpansRequest{
@@ -5185,6 +5203,98 @@ func TestMergeExemplars(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := mergeExemplars(tt.a, tt.b)
 			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestArrayFetchResolution(t *testing.T) {
+	tests := []struct {
+		name string
+		hint string
+		opts []CompileOption
+		want bool
+	}{
+		{name: "default"},
+		{name: "option", opts: []CompileOption{WithArrayFetch(true)}, want: true},
+		{name: "hint", hint: "with(array_fetch=true)", opts: []CompileOption{WithUnsafeHints(true)}, want: true},
+		{name: "unsafe hint not allowed", hint: "with(array_fetch=true)"},
+		{name: "hint disables option", hint: "with(array_fetch=false)", opts: []CompileOption{WithArrayFetch(true), WithUnsafeHints(true)}},
+		{name: "hint enables option", hint: "with(array_fetch=true)", opts: []CompileOption{WithArrayFetch(false), WithUnsafeHints(true)}, want: true},
+		{name: "unsafe hint not allowed keeps option", hint: "with(array_fetch=false)", opts: []CompileOption{WithArrayFetch(true)}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+"/search", func(t *testing.T) {
+			fetcher := &MockSpanSetFetcher{iterator: &MockSpanSetIterator{}}
+			_, err := NewEngine().ExecuteSearch(t.Context(), &tempopb.SearchRequest{Query: "{ span.foo = `a` } " + tt.hint}, fetcher, tt.opts...)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, fetcher.capturedRequest.ArrayFetch)
+		})
+		t.Run(tt.name+"/metrics", func(t *testing.T) {
+			eval, err := NewEngine().CompileMetricsQueryRange(&tempopb.QueryRangeRequest{
+				Query: "{ span.foo = `a` } | rate() " + tt.hint,
+				Start: 1,
+				End:   2,
+				Step:  1,
+			}, tt.opts...)
+			require.NoError(t, err)
+			me, err := singleBatchMetricsEvaluator(eval)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, me.storageReq.ArrayFetch)
+		})
+	}
+}
+
+// TestMetricsArrayLabels checks that array labels survive the proto conversion between the query layers.
+func TestMetricsArrayLabels(t *testing.T) {
+	const start = uint64(1 * time.Second)
+	counts := map[string]float64{} // number of spans by value
+	var spans []Span
+	for i, v := range []Static{
+		NewStaticStringArray([]string{"a", "b"}),
+		NewStaticStringArray([]string{"a", "c"}),
+		NewStaticIntArray([]int{1, 2}),
+		NewStaticFloatArray([]float64{1.5, 2.5}),
+		NewStaticBooleanArray([]bool{true, false}),
+		NewStaticString("a"),
+	} {
+		counts[v.String()] = float64(i + 1)
+		for range i + 1 {
+			span := newMockSpan(nil).WithStartTime(start + 1).WithDuration(uint64(time.Second))
+			span.attributes[NewScopedAttribute(AttributeScopeSpan, false, "x")] = v
+			spans = append(spans, span)
+		}
+	}
+	averages := map[string]float64{} // every span takes a second
+	for v := range counts {
+		averages[v] = 1
+	}
+
+	for query, want := range map[string]map[string]float64{
+		"{ } | count_over_time() by (span.x)":            counts,
+		"{ } | count_over_time() by (span.x) | topk(10)": counts,
+		"{ } | avg_over_time(duration) by (span.x)":      averages,
+		"{ } | compare({ true })":                        counts,
+	} {
+		t.Run(query, func(t *testing.T) {
+			req := &tempopb.QueryRangeRequest{Query: query, Start: start, End: 3 * start, Step: uint64(time.Second)}
+			res, _, err := runTraceQLMetric(req, spans)
+			require.NoError(t, err)
+
+			got := map[string]float64{}
+			for _, s := range res {
+				for _, l := range s.Labels {
+					if l.Name != "span.x" {
+						continue
+					}
+					for _, v := range s.Values {
+						if !math.IsNaN(v) {
+							got[l.Value.String()] += v
+						}
+					}
+				}
+			}
+			delete(got, NewStaticString("nil").String()) // compare() adds a total for each attribute
+			require.Equal(t, want, got)
 		})
 	}
 }

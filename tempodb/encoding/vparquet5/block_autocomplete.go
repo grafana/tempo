@@ -1289,11 +1289,8 @@ func (d *distinctAttrCollector) String() string {
 }
 
 func (d *distinctAttrCollector) KeepGroup(result *parquetquery.IteratorResult) bool {
-	var val traceql.Static
-
 	for _, e := range result.Entries {
-		// Ignore nulls, this leaves val as the remaining found value,
-		// or nil if the key was found but no matching values
+		// Ignore nulls, the key was found but has no matching values
 		if e.Value.Kind() < 0 {
 			continue
 		}
@@ -1307,6 +1304,8 @@ func (d *distinctAttrCollector) KeepGroup(result *parquetquery.IteratorResult) b
 				}
 			}
 		} else {
+			// Array attributes have one entry per element, emit each of them.
+			var val traceql.Static
 			switch e.Key {
 			case "string":
 				val = traceql.NewStaticString(unsafeToString(e.Value.ByteArray()))
@@ -1317,12 +1316,9 @@ func (d *distinctAttrCollector) KeepGroup(result *parquetquery.IteratorResult) b
 			case "bool":
 				val = traceql.NewStaticBool(e.Value.Boolean())
 			}
-		}
-	}
-
-	if val.Type != traceql.TypeNil {
-		if !d.existsTagValue(val) {
-			result.AppendOtherValue("", val)
+			if val.Type != traceql.TypeNil && !d.existsTagValue(val) {
+				result.AppendOtherValue("", val)
+			}
 		}
 	}
 

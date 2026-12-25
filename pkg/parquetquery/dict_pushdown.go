@@ -72,8 +72,8 @@ func (r *dictPageReader) matchDictionary(dict pq.Dictionary, cc pq.ColumnChunk, 
 		anyMatch = anyMatch || m
 	}
 
-	if maxDef, ok := fileMaxDefinitionLevel(cc); ok {
-		r.matches, r.matchNull, r.maxDef = matches, matchNull, maxDef
+	if col := fileColumn(cc); col != nil {
+		r.matches, r.matchNull, r.maxDef = matches, matchNull, byte(col.MaxDefinitionLevel())
 	}
 	return anyMatch
 }
@@ -84,19 +84,16 @@ func (r *dictPageReader) reset() {
 	r.matches = nil
 }
 
-// fileMaxDefinitionLevel returns cc's max definition level from the file's own column.
+// fileColumn returns the column of cc from the file's own schema, or nil if cc isn't read from a file.
 // The row group's schema isn't used: a file opened with another schema
 // (parquet.FileSchema) can map the column to a different leaf.
-func fileMaxDefinitionLevel(cc pq.ColumnChunk) (byte, bool) {
+func fileColumn(cc pq.ColumnChunk) *pq.Column {
 	fc, ok := cc.(*pq.FileColumnChunk)
 	if !ok {
-		return 0, false
+		return nil
 	}
-	col, ok := fc.Node().(*pq.Column)
-	if !ok {
-		return 0, false
-	}
-	return byte(col.MaxDefinitionLevel()), true
+	col, _ := fc.Node().(*pq.Column)
+	return col
 }
 
 // setPage points the reader at pg, or deactivates it when pg isn't pushed down.
@@ -155,18 +152,28 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 			continue
 		}
 
-		c.stats.InspectedValues++
-		if index < 0 {
-			if !r.matchNull {
+		if c.currPageN > c.expandEnd {
+			c.stats.InspectedValues++
+			if index < 0 {
+				if !r.matchNull {
+					continue
+				}
+			} else if !r.matches[index] {
 				continue
 			}
-		} else if !r.matches[index] {
-			continue
-		}
-		c.stats.KeptValues++
+			c.stats.KeptValues++
 
-		if c.sampler != nil && !c.sampler.Sample() {
-			continue
+			if c.sampler != nil && !c.sampler.Sample() {
+				continue
+			}
+
+			if c.expandLists {
+				if n := c.expandList(); n > 0 {
+					r.slot -= n
+					r.index -= n // lists with more than one element hold no nulls
+					continue
+				}
+			}
 		}
 
 		if index < 0 {

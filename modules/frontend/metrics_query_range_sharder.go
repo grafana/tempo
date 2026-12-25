@@ -261,7 +261,7 @@ func (s *queryRangeSharder) backendRequests(ctx context.Context, tenantID string
 func (s *queryRangeSharder) buildBackendRequests(ctx context.Context, tenantID string, parent pipeline.Request, searchReq tempopb.QueryRangeRequest, firstShardIdx int, blockIter func(shardIterFn, jobIterFn), reqCh chan<- pipeline.Request, getExemplarsForBlock func(*backend.BlockMeta) uint32) {
 	defer close(reqCh)
 
-	queryHash := hashForQueryRangeRequest(&searchReq)
+	queryHash := withArrayFetchSalt(hashForQueryRangeRequest(&searchReq), arrayFetchEnabled(s.overrides, tenantID))
 	colsToJSON := api.NewDedicatedColumnsToJSON()
 
 	blockIter(nil, func(m *backend.BlockMeta, shard, startPage, pages int) {

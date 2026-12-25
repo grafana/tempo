@@ -723,6 +723,9 @@ func (q *Querier) SearchBlock(ctx context.Context, req *tempopb.SearchBlockReque
 		if p := q.limits.EngineBytesTracking(tenantID); p != nil {
 			compileOpts = append(compileOpts, traceql.WithEngineBytesTracking(*p))
 		}
+		if p := q.limits.ArrayFetch(tenantID); p != nil {
+			compileOpts = append(compileOpts, traceql.WithArrayFetch(*p))
+		}
 		return q.engine.ExecuteSearch(ctx, req.SearchReq, fetcher, compileOpts...)
 	}
 

@@ -112,9 +112,6 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 		{name: "instrumentation not-exists nil", query: `{ instrumentation.telemetry.sdk != nil }`},
 		// vp5 storage quirks no engine-evaluate path reproduces.
 		{name: "unscoped not-exists quirk", query: `{ .abc = nil }`, unsupported: true},
-		{name: "array member negation string", query: `{ span.tags != "a" }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: nil},
-		{name: "array member negation int", query: `{ span.ports != 80 }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: nil},
-		{name: "array member negation regex", query: `{ span.tags !~ "a.*" }`, diverges: true, wantSearch: hexIDs(ids, "D"), wantFilter: nil},
 	}
 
 	for _, tc := range cases {
@@ -149,27 +146,6 @@ func TestFilterParityWithNormalSearch(t *testing.T) {
 				return
 			}
 			require.Equal(t, gt, got, "the filter must match a real vp5 search for %q", tc.query)
-		})
-	}
-}
-
-// TestArrayNegationDivergesFromSearch pins a known, accepted divergence: negating an array-valued
-// attribute against one of its members. vp5 pushes the predicate to the value columns and keeps the
-// surviving (non-matching) elements, so the span matches. The in-memory filter evaluates the whole
-// array with TraceQL's not-in semantics, so it does not. Positive array ops (=, =~, >, <) and negation
-// of a non-member agree and are covered by the parity table. If a change makes these agree, move them
-// into the parity table and delete this test.
-func TestArrayNegationDivergesFromSearch(t *testing.T) {
-	trace, _ := makeParityTrace() // D has tags=[a,b,c], ports=[80,443]
-	block := buildVp5Block(t, trace)
-	for _, q := range []string{`{ span.tags != "a" }`, `{ span.ports != 80 }`, `{ span.tags !~ "a.*" }`} {
-		t.Run(q, func(t *testing.T) {
-			gt := searchVp5Block(t, block, q)
-			f, err := Options{Query: q}.Compile()
-			require.NoError(t, err)
-			out, err := f.Process(trace)
-			require.NoError(t, err)
-			require.NotEqual(t, gt, matchedHexIDs(out), "array-member negation is a documented divergence")
 		})
 	}
 }

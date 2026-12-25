@@ -1,0 +1,6 @@
+change_type: feature
+component: traceql
+note: Add the experimental `array_fetch` override and query hint to fetch whole array attributes instead of only the matching elements.
+issues: []
+subtext: The hint requires `unsafe_query_hints`.
+user: stoewer

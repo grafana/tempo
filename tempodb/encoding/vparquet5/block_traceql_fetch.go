@@ -58,12 +58,17 @@ func (b *backendBlock) FetchSpans(ctx context.Context, req traceql.FetchSpansReq
 func fetchSpans(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spanOnlyIterator, error) {
 	makeIter := makeIterFunc(ctx, rowGroups, pf)
 	makeNilIter := makeNilIterFunc(ctx, rowGroups, pf)
-	iter, span, err := create(makeIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllConditions, false, dc, req.SpanSampler)
+	firstPassIter, secondPassIter := makeIter, makeIter
+	if req.ArrayFetch {
+		firstPassIter = makeArrayIterFunc(makeIter, hintedArrayColumns(req.Conditions, dc))
+		secondPassIter = makeArrayIterFunc(makeIter, hintedArrayColumns(req.SecondPassConditions, dc))
+	}
+	iter, span, err := create(firstPassIter, makeNilIter, nil, req.Conditions, req.SecondPass, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, req.SpanStartTimeUnixNanos, req.SpanEndTimeUnixNanos, req.AllConditions, false, dc, req.SpanSampler)
 	if err != nil {
 		return nil, err
 	}
 	if len(req.SecondPassConditions) > 0 || req.SecondPassSelectAll {
-		iter, span, err = create(makeIter, makeNilIter, iter, req.SecondPassConditions, nil, 0, 0, 0, 0, false, req.SecondPassSelectAll, dc, nil)
+		iter, span, err = create(secondPassIter, makeNilIter, iter, req.SecondPassConditions, nil, 0, 0, 0, 0, false, req.SecondPassSelectAll, dc, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1200,11 +1205,11 @@ func (c *scopedAttributeCollector) Result() *parquetquery.IteratorResult {
 	case len(c.strBuffer) > 1:
 		c.at.s = traceql.NewStaticStringArray(util.Clone(c.strBuffer))
 	case len(c.intBuffer) > 1:
-		c.at.s = traceql.NewStaticIntArray(c.intBuffer)
+		c.at.s = traceql.NewStaticIntArray(util.Clone(c.intBuffer))
 	case len(c.floatBuffer) > 1:
-		c.at.s = traceql.NewStaticFloatArray(c.floatBuffer)
+		c.at.s = traceql.NewStaticFloatArray(util.Clone(c.floatBuffer))
 	case len(c.boolBuffer) > 1:
-		c.at.s = traceql.NewStaticBooleanArray(c.boolBuffer)
+		c.at.s = traceql.NewStaticBooleanArray(util.Clone(c.boolBuffer))
 	default:
 		// Key existed, but its value did not match the pushed-down predicate.
 		c.at.s = traceql.StaticNil
@@ -1403,6 +1408,14 @@ type spanCollector2 struct {
 	firstPassTraceCopied    bool
 	firstPassResourceCopied bool
 
+	// The elements of a dedicated column list can arrive in separate results. list is the value that the last
+	// dedicated entry was added to, listRow the row number of that entry, and listStrs or listInts hold the
+	// elements of the value once it is an array.
+	list     *attrVal
+	listRow  parquetquery.RowNumber
+	listStrs []string
+	listInts []int
+
 	name string
 }
 
@@ -1461,6 +1474,7 @@ func (c *spanCollector2) Reset(rowNumber parquetquery.RowNumber) {
 	}
 	c.at.rowNum = rowNumber
 	c.atRes.RowNumber = rowNumber
+	c.list = nil
 }
 
 func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
@@ -1677,41 +1691,23 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 		// --------------------
 		// --------------------
 		default:
-			// Decomposed attributes from dedicated columns.
+			// Decomposed attributes from dedicated columns. An existence iterator delivers all elements of a
+			// list in one result, the other iterators one element per result.
 			scope := param.(traceql.AttributeScope)
-			x := attrVal{
-				a: traceql.NewScopedAttribute(scope, false, kv.Key),
-			}
-
-			switch kv.Value.Kind() {
-			case parquet.Boolean:
-				x.s = traceql.NewStaticBool(kv.Value.Boolean())
-			case parquet.Int32, parquet.Int64:
-				x.s = traceql.NewStaticInt(int(kv.Value.Int64()))
-			case parquet.Float:
-				x.s = traceql.NewStaticFloat(kv.Value.Double())
-			case parquet.ByteArray:
-				x.s = traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))
-			default:
-				if kv.Value.IsNull() {
-					// Record the null/missing-attribute match with StaticNil (mismatch: false)
-					// so minAttributes counts it while AttributeFor treats the attribute as absent.
-					x.s = traceql.StaticNil
-				} else {
-					panic("unhandled attribute value kind: " + kv.Value.Kind().String())
-				}
-			}
-
 			var attrs *[]attrVal
+			listLevel := -1
 			switch scope {
 			case traceql.AttributeScopeTrace:
 				attrs = &sp.traceAttrs
 			case traceql.AttributeScopeResource:
 				attrs = &sp.resourceAttrs
+				listLevel = DefinitionLevelResourceAttrs
 			case traceql.AttributeScopeSpan:
 				attrs = &sp.spanAttrs
+				listLevel = DefinitionLevelResourceSpansILSSpanAttrs
 			case traceql.AttributeScopeEvent:
 				attrs = &sp.eventAttrs
+				listLevel = DefinitionLevelResourceSpansILSSpanEventAttrs
 			case traceql.AttributeScopeLink:
 				attrs = &sp.linkAttrs
 			case traceql.AttributeScopeInstrumentation:
@@ -1720,13 +1716,54 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 				panic("unhandled scopedAttribute: " + scope.String())
 			}
 
-			// A dedicated column nil must not hide a value of another type read from generic attributes.
-			if kv.Value.IsNull() && hasAttr(*attrs, x.a) {
-				return
+			for i := 0; i < len(res.Entries); {
+				e := res.Entries[i]
+				a := traceql.NewScopedAttribute(scope, false, e.Key)
+				if e.Value.RepetitionLevel() == listLevel && c.extendList(*attrs, a, e.Value, res.RowNumber, listLevel) {
+					i++
+					continue
+				}
+
+				var n int
+				*attrs, n = appendDedicated(*attrs, a, res, i, listLevel)
+				i += n
+				c.list, c.listRow = nil, res.RowNumber
+				if n == 1 { // a list with more elements in one result is complete
+					c.list = &(*attrs)[len(*attrs)-1]
+				}
 			}
-			*attrs = append(*attrs, x)
 		}
 	}
+}
+
+// extendList appends v to the value of a, if that value is the last one in attrs, was added by the entry
+// before and belongs to the same list. The first element of a list can be filtered out, so the row number
+// must show that both elements have the same parent. The second element turns the scalar into an array
+// with new storage, later elements are appended.
+func (c *spanCollector2) extendList(attrs []attrVal, a traceql.Attribute, v parquet.Value, rowNumber parquetquery.RowNumber, listLevel int) bool {
+	if len(attrs) == 0 || c.list != &attrs[len(attrs)-1] || c.list.a != a ||
+		!parquetquery.EqualRowNumber(listLevel-1, c.listRow, rowNumber) {
+		return false
+	}
+
+	switch c.list.s.Type {
+	case traceql.TypeString:
+		c.listStrs = []string{c.list.s.EncodeToString(false), unsafeToString(v.Bytes())}
+		c.list.s = traceql.NewStaticStringArray(c.listStrs)
+	case traceql.TypeStringArray:
+		c.listStrs = append(c.listStrs, unsafeToString(v.Bytes()))
+		c.list.s = traceql.NewStaticStringArray(c.listStrs)
+	case traceql.TypeInt:
+		first, _ := c.list.s.Int()
+		c.listInts = []int{first, int(v.Int64())}
+		c.list.s = traceql.NewStaticIntArray(c.listInts)
+	case traceql.TypeIntArray:
+		c.listInts = append(c.listInts, int(v.Int64()))
+		c.list.s = traceql.NewStaticIntArray(c.listInts)
+	default:
+		return false
+	}
+	return true
 }
 
 func (c *spanCollector2) Result() *parquetquery.IteratorResult {

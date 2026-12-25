@@ -23,6 +23,11 @@ type Condition struct {
 
 	// Hints
 	Precision time.Duration
+	// FetchAllElements requests whole array values instead of only the elements that match the
+	// condition. The engine sets it when it needs all elements after filtering, e.g. in by(), compare()
+	// or to evaluate negated operators. FetchSpans honors it only with FetchSpansRequest.ArrayFetch.
+	// Storage that ignores it returns only the matching elements.
+	FetchAllElements bool
 }
 
 func SearchMetaConditions() []Condition {
@@ -123,10 +128,40 @@ type FetchSpansRequest struct {
 	SecondPass           SecondPassFn
 	SecondPassConditions []Condition
 	SecondPassSelectAll  bool // Ignore second pass conditions and select all attributes
+
+	// ArrayFetch enables fetching whole array attributes. Fetch returns all elements of an array
+	// attribute if one element matches a condition, FetchSpans does so for conditions with the
+	// FetchAllElements hint. Storage that doesn't support it ignores it.
+	ArrayFetch bool
 }
 
 func (f *FetchSpansRequest) appendCondition(c ...Condition) {
 	f.Conditions = append(f.Conditions, c...)
+}
+
+// fetchAllElements sets the FetchAllElements hint on all conditions on an attribute with the name of a,
+// in any scope. Unscoped attributes can resolve to any scope, and a few extra hints only cost speed.
+// Intrinsics are never arrays and are skipped.
+func (f *FetchSpansRequest) fetchAllElements(a Attribute) {
+	if a.Intrinsic != IntrinsicNone {
+		return
+	}
+	for _, conditions := range [][]Condition{f.Conditions, f.SecondPassConditions} {
+		for i, c := range conditions {
+			if c.Attribute.Intrinsic == IntrinsicNone && c.Attribute.Name == a.Name {
+				conditions[i].FetchAllElements = true
+			}
+		}
+	}
+}
+
+// fetchForAggregate fetches all elements of an attribute that a metrics aggregate reads, in the second pass
+// unless it's fetched already. A filtered array with one element left would be read as a scalar.
+func (f *FetchSpansRequest) fetchForAggregate(a Attribute) {
+	f.fetchAllElements(a)
+	if !f.HasAttribute(a) {
+		f.SecondPassConditions = append(f.SecondPassConditions, Condition{Attribute: a})
+	}
 }
 
 func (FetchSpansRequest) match(cc, a Attribute) bool {

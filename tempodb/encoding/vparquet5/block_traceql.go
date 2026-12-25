@@ -1712,7 +1712,7 @@ func (i *spansetIterator) Close() {
 //                                                            V
 
 func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
-	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
+	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler, req.ArrayFetch)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
 	}
@@ -1720,7 +1720,7 @@ func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File,
 	if req.SecondPass != nil {
 		iter = newBridgeIterator(newRebatchIterator(iter), req.SecondPass)
 
-		iter, err = createAllIterator(ctx, iter, req.SecondPassConditions, false, 0, 0, rowGroups, pf, dc, req.SecondPassSelectAll, nil, nil)
+		iter, err = createAllIterator(ctx, iter, req.SecondPassConditions, false, 0, 0, rowGroups, pf, dc, req.SecondPassSelectAll, nil, nil, req.ArrayFetch)
 		if err != nil {
 			return nil, fmt.Errorf("error creating second pass iterator: %w", err)
 		}
@@ -1788,6 +1788,7 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	pf *parquet.File, dc backend.DedicatedColumns, selectAll bool,
 	traceSampler traceql.Sampler,
 	spanSampler traceql.Sampler,
+	arrayFetch bool,
 ) (parquetquery.Iterator, error) {
 	// categorize conditions by scope
 	catConditions, mingledConditions, err := categorizeConditions(conditions)
@@ -1796,6 +1797,9 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	}
 
 	makeIter := makeIterFunc(ctx, rgs, pf)
+	if arrayFetch {
+		makeIter = makeArrayIterFunc(makeIter, allArrayColumns)
+	}
 	makeNilIter := makeNilIterFunc(ctx, rgs, pf)
 
 	// Global state
@@ -3257,6 +3261,51 @@ func hasAttr(attrs []attrVal, a traceql.Attribute) bool {
 	return false
 }
 
+// continuesList reports whether the entry at i continues the dedicated column list of the entry before it.
+// Every element of a list after the first has the list level as repetition level.
+func continuesList(res *parquetquery.IteratorResult, i, listLevel int) bool {
+	return i < len(res.Entries) && res.Entries[i].Value.RepetitionLevel() == listLevel && res.Entries[i].Key == res.Entries[i-1].Key
+}
+
+// appendDedicated appends the value of the dedicated column attribute a, which starts at the entry i, to attrs
+// and returns the number of entries it used. A list with more than one element becomes an array. Dedicated
+// columns only hold strings and ints.
+func appendDedicated(attrs []attrVal, a traceql.Attribute, res *parquetquery.IteratorResult, i, listLevel int) ([]attrVal, int) {
+	n := 1
+	for continuesList(res, i+n, listLevel) {
+		n++
+	}
+	entries := res.Entries[i : i+n]
+	first := entries[0].Value
+
+	var val traceql.Static
+	switch kind := first.Kind(); {
+	case first.IsNull():
+		// The attribute doesn't exist. This must not hide a value of another type read from generic attributes.
+		if hasAttr(attrs, a) {
+			return attrs, n
+		}
+		val = traceql.StaticNil
+	case kind == parquet.ByteArray && n == 1:
+		val = traceql.NewStaticString(unsafeToString(first.Bytes()))
+	case kind == parquet.ByteArray:
+		values := make([]string, n)
+		for j := range values {
+			values[j] = unsafeToString(entries[j].Value.Bytes())
+		}
+		val = traceql.NewStaticStringArray(values)
+	case n == 1:
+		val = traceql.NewStaticInt(int(first.Int64()))
+	default:
+		values := make([]int, n)
+		for j := range values {
+			values[j] = int(entries[j].Value.Int64())
+		}
+		val = traceql.NewStaticIntArray(values)
+	}
+	return append(attrs, attrVal{a: a, s: val}), n
+}
+
 // createDedicatedExistenceIterator also reads generic attributes for != nil, = nil and select/by, because values of another type than the dedicated column are written there.
 func createDedicatedExistenceIterator(makeIter, makeNilIter makeIterFn, cond traceql.Condition, columnPath string,
 	definitionLevel int, keyPath string, newGenericIter func() (parquetquery.Iterator, error),
@@ -3485,7 +3534,8 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	var durationNanos uint64
 
 	// Merge all individual columns into the span
-	for _, kv := range res.Entries {
+	for i := 0; i < len(res.Entries); i++ {
+		kv := res.Entries[i]
 		switch kv.Key {
 		case columnPathSpanID:
 			sp.id = kv.Value.ByteArray()
@@ -3546,23 +3596,10 @@ func (c *spanCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 			}
 			sp.addSpanAttr(traceql.IntrinsicSpanMultiplierAttribute, traceql.NewStaticFloat(m))
 		default:
-			// TODO - This exists for span-level dedicated columns like http.status_code
-			// Are nils possible here?
-			switch kv.Value.Kind() {
-			case parquet.Boolean:
-				sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticBool(kv.Value.Boolean()))
-			case parquet.Int32, parquet.Int64:
-				sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticInt(int(kv.Value.Int64())))
-			case parquet.Float:
-				sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticFloat(kv.Value.Double()))
-			case parquet.ByteArray:
-				sp.addSpanAttr(newSpanAttr(kv.Key), traceql.NewStaticString(unsafeToString(kv.Value.Bytes())))
-			default:
-				// This is a null value, indicating the attribute doesn't exist
-				if kv.Value.IsNull() && !hasAttr(sp.spanAttrs, newSpanAttr(kv.Key)) {
-					sp.addSpanAttr(newSpanAttr(kv.Key), traceql.StaticNil)
-				}
-			}
+			// span-level dedicated columns like http.status_code
+			var n int
+			sp.spanAttrs, n = appendDedicated(sp.spanAttrs, newSpanAttr(kv.Key), res, i, DefinitionLevelResourceSpansILSSpanAttrs)
+			i += n - 1
 		}
 	}
 
@@ -3721,18 +3758,10 @@ func (c *batchCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	}
 
 	// Gather Attributes from dedicated resource-level columns
-	for _, e := range res.Entries {
-		switch e.Value.Kind() {
-		case parquet.Int64:
-			c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.NewStaticInt(int(e.Value.Int64()))})
-		case parquet.ByteArray:
-			c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.NewStaticString(unsafeToString(e.Value.Bytes()))})
-		default:
-			// This is a null value, indicating the attribute doesn't exist
-			if e.Value.IsNull() && !hasAttr(c.resAttrs, newResAttr(e.Key)) {
-				c.resAttrs = append(c.resAttrs, attrVal{a: newResAttr(e.Key), s: traceql.StaticNil})
-			}
-		}
+	for i := 0; i < len(res.Entries); {
+		var n int
+		c.resAttrs, n = appendDedicated(c.resAttrs, newResAttr(res.Entries[i].Key), res, i, DefinitionLevelResourceAttrs)
+		i += n
 	}
 
 	if c.minAttributes > 0 {
@@ -4044,7 +4073,8 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 		}
 	}
 
-	for _, e := range res.Entries {
+	for i := 0; i < len(res.Entries); i++ {
+		e := res.Entries[i]
 		switch e.Key {
 		case ColumnPathEventName:
 			// This column isn't nullable, so a null here means the span didn't have any events at all, so skip them.
@@ -4062,26 +4092,10 @@ func (c *eventCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 				})
 			}
 		default:
-			// TODO - This exists for span-level dedicated columns like http.status_code
-			// Are nils possible here?
-			switch e.Value.Kind() {
-			case parquet.Boolean:
-				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: traceql.NewStaticBool(e.Value.Boolean())})
-			case parquet.Int32, parquet.Int64:
-				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: traceql.NewStaticInt(int(e.Value.Int64()))})
-			case parquet.Float:
-				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: traceql.NewStaticFloat(e.Value.Double())})
-			case parquet.ByteArray:
-				ev.attrs = append(ev.attrs, attrVal{a: newEventAttr(e.Key), s: traceql.NewStaticString(unsafeToString(e.Value.Bytes()))})
-			default:
-				// null value indicates attribute doesn't exist
-				if e.Value.IsNull() && !hasAttr(ev.attrs, newEventAttr(e.Key)) {
-					ev.attrs = append(ev.attrs, attrVal{
-						a: newEventAttr(e.Key),
-						s: traceql.StaticNil,
-					})
-				}
-			}
+			// event-level dedicated columns
+			var n int
+			ev.attrs, n = appendDedicated(ev.attrs, newEventAttr(e.Key), res, i, DefinitionLevelResourceSpansILSSpanEventAttrs)
+			i += n - 1
 		}
 	}
 

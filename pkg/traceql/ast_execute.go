@@ -420,6 +420,17 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 		return StaticNil, nil
 	}
 
+	// The attribute has the value of the first fetched event or link, others can still match.
+	if lhsT.isArray() || rhsT.isArray() {
+		match, err := o.matchesAnyEventOrLink(span, lhs, rhs)
+		if err != nil {
+			return NewStaticNil(), err
+		}
+		if match {
+			return StaticTrue, nil
+		}
+	}
+
 	// ensure the resolved types are still valid
 	if !lhsT.isMatchingOperand(rhsT) || !o.Op.binaryTypesValid(lhsT, rhsT) {
 		return StaticNil, nil
@@ -541,97 +552,20 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	case lhsT.isMatchingArrayElement(rhsT):
 		// if operands matching arrays / array elements, execute array operations
 
-		// we only support boolean op in the arrays
+		// arithmetic on arrays is not defined, the result is unknown
 		if !o.Op.isBoolean() {
-			return NewStaticNil(), errors.ErrUnsupported
+			return NewStaticNil(), nil
+		}
+		// array operations like IN, NOT IN, REGEX_MATCH_ANY, REGEX_MATCH_NONE are not symmetric
+		if o.Op.isArrayOp() && !rhsT.isArray() {
+			return NewStaticNil(), errors.New("array operators require array on the right side")
 		}
 
-		var (
-			// the operator to apply to each element of the array
-			elemOp Operator
-
-			// the array and scalar side of the operation
-			array  Static
-			scalar Static
-
-			flipOperands bool
-		)
-
-		if lhs.Type.isArray() && rhs.Type.isArray() {
-			return NewStaticNil(), errors.New("array operators must consist of a scalar and an array operand")
+		match, err := o.executeOnArrays(lhs, rhs)
+		if err != nil {
+			return NewStaticNil(), err
 		}
-
-		// determine which side is the array and which is the scalar
-		if o.Op.isArrayOp() {
-			elemOp = o.Op.toElementOp()
-			array = rhs
-			scalar = lhs
-
-			// array operations like IN, NOT IN, REGEX_MATCH_ANY, REGEX_MATCH_NONE are not symmetric
-			if !array.Type.isArray() {
-				return NewStaticNil(), errors.New("array operators require array on the right side")
-			}
-		} else {
-			elemOp = o.Op
-			array = rhs
-			scalar = lhs
-
-			if scalar.Type.isArray() {
-				elemOp = getFlippedOp(o.Op)
-				array, scalar = scalar, array
-
-				// for regex operations we assume the RHS is a regex: must flip back operands later
-				if elemOp == OpRegex || elemOp == OpNotRegex {
-					flipOperands = true
-				}
-			}
-		}
-
-		// operators like OpNotEqual and OpNotRegex have the semantics of 'not in' / 'match none': must check all elements
-		matchAll := elemOp == OpNotEqual || elemOp == OpNotRegex
-
-		// apply operation to each element of the array
-		var elemCount, matchCount int
-		for i, elem := range array.Elements() {
-			elemCount++
-
-			l := scalar
-			r := elem
-			if flipOperands {
-				l, r = r, l
-			}
-
-			var exp []*regexp.Regexp
-			if len(o.compiledExpressions) > i {
-				exp = o.compiledExpressions[i : i+1]
-			}
-
-			res, exp, err := binOpExecuteScalar(elemOp, l, r, exp)
-			if err != nil {
-				return NewStaticNil(), err
-			}
-
-			if len(o.compiledExpressions) == i {
-				o.compiledExpressions = append(o.compiledExpressions, exp...)
-			}
-
-			match, ok := res.Bool()
-			if ok && match {
-				matchCount++
-				if !matchAll {
-					break
-				}
-			}
-		}
-
-		var result Static
-		if matchAll {
-			result = NewStaticBool(matchCount == elemCount)
-		} else {
-			result = NewStaticBool(matchCount > 0)
-		}
-
-		return result, nil
+		return NewStaticBool(match), nil
 	}
 
 	// if no operation was executed, execute float operations as a catch-all
@@ -666,6 +600,90 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	}
 
 	return result, nil
+}
+
+// executeOnArrays executes a comparison with an array on one or both sides, e.g. an array attribute and a
+// scalar, or a literal created by the rewriter. It compares every pair of elements, a scalar counts as one
+// element: =, =~, ordering operators, IN and MATCH ANY (and && and || on boolean arrays) match if any pair
+// matches; !=, !~, NOT IN and MATCH NONE match if no pair is equal or matches.
+func (o *BinaryOperation) executeOnArrays(lhs, rhs Static) (bool, error) {
+	elemOp := o.Op.toElementOp()
+	matchAll := elemOp == OpNotEqual || elemOp == OpNotRegex
+
+	for i, r := range rhs.Elements() {
+		// regexps are cached by their position in the right operand
+		var exp []*regexp.Regexp
+		if i < len(o.compiledExpressions) {
+			exp = o.compiledExpressions[i : i+1]
+		}
+
+		for _, l := range lhs.Elements() {
+			var (
+				res Static
+				err error
+			)
+			res, exp, err = binOpExecuteScalar(elemOp, l, r, exp)
+			if err != nil {
+				return false, err
+			}
+			if i == len(o.compiledExpressions) {
+				o.compiledExpressions = append(o.compiledExpressions, exp...)
+			}
+
+			match, ok := res.Bool()
+			match = ok && match
+			if match != matchAll {
+				// found a match for IN / MATCH ANY or a non-match for NOT IN / MATCH NONE
+				return match, nil
+			}
+		}
+	}
+
+	return matchAll, nil
+}
+
+// matchesAnyEventOrLink returns whether an array attribute of an event or link matches a literal on any event
+// or link of the span. Storage returns whole arrays, so the first one can fail a condition that a later one
+// passes. Each condition is checked on its own, different conditions can match on different events.
+func (o *BinaryOperation) matchesAnyEventOrLink(span Span, lhs, rhs Static) (bool, error) {
+	if !o.Op.isBoolean() {
+		return false, nil
+	}
+
+	attr, attrOnLeft := o.LHS.(Attribute)
+	value, literal := lhs, o.RHS
+	if !attrOnLeft {
+		var ok bool
+		if attr, ok = o.RHS.(Attribute); !ok {
+			return false, nil
+		}
+		value, literal = rhs, o.LHS
+	}
+	if attr.Scope != AttributeScopeEvent && attr.Scope != AttributeScopeLink {
+		return false, nil
+	}
+	if _, ok := literal.(Static); !ok || !value.Type.isArray() {
+		return false, nil
+	}
+
+	// the closure moves its variables to the heap: copy the operands, so that returning early doesn't allocate
+	var (
+		want, l, r = attr, lhs, rhs
+		match      bool
+		err        error
+	)
+	span.AllAttributesFunc(func(a Attribute, v Static) {
+		if match || err != nil || a != want {
+			return
+		}
+		if attrOnLeft {
+			l = v
+		} else {
+			r = v
+		}
+		match, err = o.executeOnArrays(l, r)
+	})
+	return match, err
 }
 
 // binOpExecuteScalar executes binary operations on scalar values only. This is used for comparing array elements
@@ -789,22 +807,6 @@ func binOpExecuteScalar(op Operator, lhs, rhs Static, expressions []*regexp.Rege
 		return NewStaticBool(lhs.NotEquals(&rhs)), expressions, nil
 	default:
 		return NewStaticNil(), nil, errors.New("unexpected operator " + op.String())
-	}
-}
-
-// getFlippedOp will return the flipped op, used when flipping the LHS and RHS of a BinaryOperation
-func getFlippedOp(op Operator) Operator {
-	switch op {
-	case OpGreater:
-		return OpLess
-	case OpGreaterEqual:
-		return OpLessEqual
-	case OpLess:
-		return OpGreater
-	case OpLessEqual:
-		return OpGreaterEqual
-	default:
-		return op
 	}
 }
 

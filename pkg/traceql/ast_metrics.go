@@ -150,32 +150,21 @@ func newMetricsAggregateQuantileOverTime(attr Attribute, qs []float64, by []Attr
 
 func (a *MetricsAggregate) extractConditions(request *FetchSpansRequest) {
 	// For metrics aggregators based on a span attribute we have to include it
-	includeAttribute := a.attr != (Attribute{}) && !request.HasAttribute(a.attr)
-	if includeAttribute {
-		request.SecondPassConditions = append(request.SecondPassConditions, Condition{
-			Attribute: a.attr,
-		})
+	if a.attr != (Attribute{}) {
+		request.fetchForAggregate(a.attr)
 	}
 
 	for _, b := range a.by {
 		// In the case of the AllConditions, it is enough to check that the
 		// attribute is present in any of the passes.
-		if request.AllConditions {
-			if !request.HasAttribute(b) {
-				request.SecondPassConditions = append(request.SecondPassConditions, Condition{
-					Attribute: b,
-				})
-			}
-		} else {
-			// In the case of AllConditions set to false, as is the case with a
-			// structural query, we need to ensure that the `by` attribute is present
-			// in the second pass conditions as well, so that we load the column and
-			// can return the appropriate values.
-			if !request.SecondPassHasAttribute(b) {
-				request.SecondPassConditions = append(request.SecondPassConditions, Condition{
-					Attribute: b,
-				})
-			}
+		request.fetchForAggregate(b)
+
+		// In the case of AllConditions set to false, as is the case with a
+		// structural query, we need to ensure that the `by` attribute is present
+		// in the second pass conditions as well, so that we load the column and
+		// can return the appropriate values.
+		if !request.AllConditions && !request.SecondPassHasAttribute(b) {
+			request.SecondPassConditions = append(request.SecondPassConditions, Condition{Attribute: b})
 		}
 	}
 }

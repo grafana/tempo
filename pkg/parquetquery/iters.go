@@ -432,10 +432,23 @@ func SyncIteratorOptBufferSize(bufferSize int) SyncIteratorOpt {
 
 // SyncIteratorOptMaxDefinitionLevel specifies the maximum definition level that
 // can be expected for this column. Allows for better efficiency, but not
-// required for correct behavior.
+// required for correct behavior, except with SyncIteratorOptExpandLists.
 func SyncIteratorOptMaxDefinitionLevel(maxDefinitionLevel int) SyncIteratorOpt {
 	return func(i *SyncIterator) {
 		i.maxDefinitionLevel = maxDefinitionLevel
+	}
+}
+
+// SyncIteratorOptExpandLists makes the iterator return every element of a list in which at
+// least one element passes the filter and the sampler. The elements are returned in order, one
+// result each. It applies to the innermost list of a repeated column whose max repetition
+// level equals its max definition level, which must be set with
+// SyncIteratorOptMaxDefinitionLevel. It has no effect on other columns or without a filter.
+// A seek at the definition level of the list returns its elements from the target on, if one of
+// them is kept.
+func SyncIteratorOptExpandLists() SyncIteratorOpt {
+	return func(i *SyncIterator) {
+		i.expandLists = true
 	}
 }
 
@@ -471,6 +484,8 @@ type SyncIterator struct {
 	tenant     string         // label for exported stats, from ctx
 	sampler    Sampler
 
+	expandLists bool // see SyncIteratorOptExpandLists
+
 	// Status
 	span            trace.Span
 	curr            RowNumber
@@ -485,6 +500,7 @@ type SyncIterator struct {
 	currBuf         []pq.Value
 	currBufN        int
 	currPageN       int
+	expandEnd       int            // exclusive end of the list being expanded, a position in the page like currPageN
 	at              IteratorResult // Current value pointed at by iterator. Returned by call Next and SeekTo, valid until next call.
 
 	// Seek scratch state owned by next(). Copied from its arguments so the
@@ -543,6 +559,7 @@ func NewSyncIterator(ctx context.Context, rgs []pq.RowGroup, column int, opts ..
 	if i.filter != nil {
 		i.tenant, _ = user.ExtractOrgID(ctx)
 	}
+	i.expandLists = i.expandLists && i.filter != nil && len(rgs) > 0 && expandableColumn(rgs[0].ColumnChunks()[column], i.maxDefinitionLevel)
 
 	// Default value, always clone results until we have
 	// checked the column type and determined it isn't needed.
@@ -819,12 +836,13 @@ func (c *SyncIterator) seekWithinPage(to RowNumber, definitionLevel int) {
 	pq.Release(c.currPage)
 	c.currPage = pg
 	c.currPageMin = c.curr
+	c.currBufN = 0
 	c.currPageN = 0
+	c.expandEnd = 0
 	// Dictionary pages never take a buffer. Returning nil would put an empty slice in
 	// the pool, and the next Get would allocate a new buffer.
 	if c.currBuf != nil {
-		syncIteratorPoolPut(c.currBuf)
-		c.currBuf = nil
+		c.releaseBuf()
 	}
 	c.dictPageReader.setPage(pg)
 	if c.dictPageReader.active {
@@ -894,18 +912,12 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 		}
 
 		// Read next batch of values if needed
-		if c.currBuf == nil {
-			c.currBuf = syncIteratorPoolGet(c.readSize, 0)
-		}
-		if c.currBufN >= len(c.currBuf) || len(c.currBuf) == 0 {
-			c.currBuf = c.currBuf[:cap(c.currBuf)]
-			n, err := c.currValues.ReadValues(c.currBuf)
-			if err != nil && !errors.Is(err, io.EOF) {
+		if c.currBufN >= len(c.currBuf) {
+			ok, err := c.refill()
+			if err != nil {
 				return EmptyRowNumber(), nil, err
 			}
-			c.currBuf = c.currBuf[:n]
-			c.currBufN = 0
-			if n == 0 {
+			if !ok {
 				// This value reader and page are exhausted.
 				c.setPage(nil)
 				continue
@@ -926,6 +938,10 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 				continue
 			}
 
+			if c.currPageN <= c.expandEnd {
+				return c.curr, v, nil
+			}
+
 			if c.filter != nil {
 				c.stats.InspectedValues++
 				if !c.filter.KeepValue(*v) {
@@ -938,9 +954,88 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 				continue
 			}
 
+			if c.expandLists {
+				if n := c.expandList(); n > 0 {
+					c.currBufN -= n
+					continue
+				}
+			}
 			return c.curr, v, nil
 		}
 	}
+}
+
+// refill reads the next batch of values of the current page into currBuf and resets
+// currBufN. It is used when dictionary pushdown is inactive. It returns false if the
+// page has no values left.
+func (c *SyncIterator) refill() (bool, error) {
+	if c.currBuf == nil {
+		c.currBuf = syncIteratorPoolGet(c.readSize, 0)
+	}
+	if c.expandLists {
+		size := c.listAlignedReadSize()
+		c.currBuf = slices.Grow(c.currBuf[:0], size)[:size]
+	} else {
+		c.currBuf = c.currBuf[:cap(c.currBuf)]
+	}
+	n, err := c.currValues.ReadValues(c.currBuf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	c.currBuf = c.currBuf[:n]
+	c.currBufN = 0
+	return n > 0, nil
+}
+
+// listAlignedReadSize returns how many values the next read takes from the current page: readSize, or
+// more to reach the end of the last list, so that every list lies inside one batch. This relies on
+// pages holding whole rows, which parquet-go guarantees.
+func (c *SyncIterator) listAlignedReadSize() int {
+	size, rl := c.readSize, c.currPage.RepetitionLevels()
+	for c.currPageN+size < len(rl) && int(rl[c.currPageN+size]) == c.maxDefinitionLevel {
+		size++
+	}
+	return size
+}
+
+// releaseBuf returns currBuf to the pool. A buffer that grew to more than twice readSize
+// for a long list is dropped, so that it doesn't inflate the buffers of other iterators.
+func (c *SyncIterator) releaseBuf() {
+	if !c.expandLists || cap(c.currBuf) <= 2*c.readSize {
+		syncIteratorPoolPut(c.currBuf)
+	}
+	c.currBuf = nil
+}
+
+// expandList is called after the filter kept the current value. If the value is in a list with more than one
+// element, it rewinds the iterator to before the first element and returns by how many values. The caller
+// moves its own positions back by the same number and reads the list again, this time without the filter.
+// The skipped elements were not returned before, so no element is returned twice.
+func (c *SyncIterator) expandList() int {
+	lvl, rl := c.maxDefinitionLevel, c.currPage.RepetitionLevels()
+	start, end := c.currPageN-1, c.currPageN
+	for start > 0 && int(rl[start]) == lvl {
+		start--
+	}
+	for end < len(rl) && int(rl[end]) == lvl {
+		end++
+	}
+	if end-start == 1 {
+		return 0
+	}
+
+	n := c.currPageN - start
+	c.curr[rl[start]]-- // Next increments it again and resets the levels below
+	c.currPageN, c.expandEnd = start, end
+	c.stats.ExpandedValues += int64(end - start - 1)
+	return n
+}
+
+// expandableColumn reports whether list expansion applies to the column: it is repeated and
+// its max repetition and definition levels equal maxDef.
+func expandableColumn(cc pq.ColumnChunk, maxDef int) bool {
+	col := fileColumn(cc)
+	return col != nil && maxDef > 0 && col.MaxRepetitionLevel() == maxDef && col.MaxDefinitionLevel() == maxDef
 }
 
 // beforeSeekTarget returns true if the iterator's current position is before the seek target.
@@ -982,12 +1077,12 @@ func (c *SyncIterator) setPage(pg pq.Page) {
 	c.currPageMin = EmptyRowNumber()
 	c.currBufN = 0
 	c.currPageN = 0
+	c.expandEnd = 0
 
 	// If we don't immediately have a new incoming page
 	// then return the buffer to the pool.
 	if pg == nil && c.currBuf != nil {
-		syncIteratorPoolPut(c.currBuf)
-		c.currBuf = nil
+		c.releaseBuf()
 	}
 
 	// Handle an incoming page
@@ -1068,6 +1163,7 @@ func (c *SyncIterator) Close() {
 			attribute.Int64("keptPages", c.stats.KeptPages),
 			attribute.Int64("inspectedValues", c.stats.InspectedValues),
 			attribute.Int64("keptValues", c.stats.KeptValues),
+			attribute.Int64("expandedValues", c.stats.ExpandedValues),
 		)
 	}
 	c.stats.flushMetrics(c.tenant)

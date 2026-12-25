@@ -81,26 +81,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 	case Attribute:
 		switch r := o.RHS.(type) {
 		case Static:
-			switch {
-			case !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
-				request.appendCondition(Condition{
-					Attribute: l,
-					Op:        OpNone,
-					Operands:  nil,
-				})
-			case r.Type == TypeBoolean && (o.Op == OpOr || o.Op == OpAnd):
-				request.appendCondition(Condition{
-					Attribute: l,
-					Op:        OpNone,
-					Operands:  nil,
-				})
-			default:
-				request.appendCondition(Condition{
-					Attribute: l,
-					Op:        o.Op,
-					Operands:  []Static{r},
-				})
-			}
+			request.appendCondition(filterCondition(l, o.Op, r))
 		case Attribute:
 			// Both sides are attributes, just fetch both
 			request.appendCondition(Condition{
@@ -127,26 +108,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 		case Static:
 			return // if both are Static, don't need to send any conditions
 		case Attribute:
-			switch {
-			case !o.Op.isBoolean(): // the fetch layer can't build predicates on operators that are not boolean
-				request.appendCondition(Condition{
-					Attribute: r,
-					Op:        OpNone,
-					Operands:  nil,
-				})
-			case l.Type == TypeBoolean && (o.Op == OpOr || o.Op == OpAnd):
-				request.appendCondition(Condition{
-					Attribute: r,
-					Op:        OpNone,
-					Operands:  nil,
-				})
-			default:
-				request.appendCondition(Condition{
-					Attribute: r,
-					Op:        o.Op,
-					Operands:  []Static{l},
-				})
-			}
+			request.appendCondition(filterCondition(r, o.Op, l))
 		default:
 			o.RHS.extractConditions(request)
 		}
@@ -154,6 +116,23 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 		o.LHS.extractConditions(request)
 		o.RHS.extractConditions(request)
 		request.AllConditions = request.AllConditions && (o.Op != OpOr)
+	}
+}
+
+// filterCondition returns the condition that compares a with operand, or one that only fetches a if the
+// fetch layer can't build a predicate for the comparison. A negated operator matches an array only if no
+// element matches, so the engine needs all elements to evaluate it.
+func filterCondition(a Attribute, op Operator, operand Static) Condition {
+	if !op.isBoolean() || (operand.Type == TypeBoolean && (op == OpAnd || op == OpOr)) {
+		return Condition{Attribute: a, Op: OpNone}
+	}
+
+	negated := op == OpNotEqual || op == OpNotRegex || op == OpNotIn || op == OpRegexMatchNone
+	return Condition{
+		Attribute:        a,
+		Op:               op,
+		Operands:         []Static{operand},
+		FetchAllElements: negated && a.Intrinsic == IntrinsicNone,
 	}
 }
 

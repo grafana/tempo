@@ -19,6 +19,7 @@ func (f *FetchSpansRequest) CoalesceConditions() {
 			for i := 0; i < len(f.Conditions); i++ {
 				for j := i + 1; j < len(f.Conditions); j++ {
 					if c, needsMatchAll, ok := coalesce(f.Conditions[i], f.Conditions[j]); ok {
+						c.FetchAllElements = f.Conditions[i].FetchAllElements || f.Conditions[j].FetchAllElements
 						f.Conditions[i] = c
 						f.Conditions = append(f.Conditions[:j], f.Conditions[j+1:]...)
 						j--

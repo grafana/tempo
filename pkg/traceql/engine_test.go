@@ -725,3 +725,30 @@ func TestExecuteTagValues(t *testing.T) {
 		})
 	}
 }
+
+func TestStaticFromAnyValueArray(t *testing.T) {
+	str, num, float, boolean := NewStaticString("a").AsAnyValue(), NewStaticInt(1).AsAnyValue(), NewStaticFloat(1.5).AsAnyValue(), NewStaticBool(true).AsAnyValue()
+	cases := []struct {
+		name string
+		vals []*v1.AnyValue
+		want Static
+	}{
+		{"nil array", nil, NewStaticNil()},
+		{"empty array", []*v1.AnyValue{}, NewStaticNil()},
+		{"string array", []*v1.AnyValue{str, str}, NewStaticStringArray([]string{"a", "a"})},
+		{"int array", []*v1.AnyValue{num, num}, NewStaticIntArray([]int{1, 1})},
+		{"float array", []*v1.AnyValue{float, float}, NewStaticFloatArray([]float64{1.5, 1.5})},
+		{"bool array", []*v1.AnyValue{boolean, boolean}, NewStaticBooleanArray([]bool{true, true})},
+		{"single string", []*v1.AnyValue{str}, NewStaticString("a")},
+		{"single int", []*v1.AnyValue{num}, NewStaticInt(1)},
+		{"single nil", []*v1.AnyValue{nil}, NewStaticNil()},
+		{"single array", []*v1.AnyValue{NewStaticIntArray([]int{1, 2}).AsAnyValue()}, NewStaticNil()},
+		{"nil element", []*v1.AnyValue{str, nil}, NewStaticNil()},
+		{"mixed types", []*v1.AnyValue{str, num}, NewStaticNil()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, StaticFromAnyValue(&v1.AnyValue{Value: &v1.AnyValue_ArrayValue{ArrayValue: &v1.ArrayValue{Values: tc.vals}}}))
+		})
+	}
+}

@@ -941,43 +941,6 @@ func TestSpansetOperationEvaluateArray(t *testing.T) {
 				}},
 			},
 		},
-		// TODO(adrian) enable test once BinaryOperation.execute() can handle operations where LHS and RHS are arrays
-		//{
-		//	"{ .foo = true || .foo = false }",
-		//	[]*Spanset{
-		//		{Spans: []Span{
-		//			&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticBooleanArray([]bool{true, false})}},
-		//			&mockSpan{id: []byte{2}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticBooleanArray([]bool{true, true})}},
-		//			&mockSpan{id: []byte{3}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticBooleanArray([]bool{false, false})}},
-		//		}},
-		//	},
-		//	[]*Spanset{
-		//		{Spans: []Span{
-		//			&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticBooleanArray([]bool{true, false})}},
-		// 			&mockSpan{id: []byte{2}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticBooleanArray([]bool{true, true})}},
-		// 			&mockSpan{id: []byte{3}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticBooleanArray([]bool{false, false})}},
-		// 		}},
-		// 	},
-		// },
-		// empty arrays
-		{
-			"{ .foo = 1 }",
-			[]*Spanset{
-				{Spans: []Span{
-					&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticIntArray([]int{})}},
-				}},
-			},
-			[]*Spanset{},
-		},
-		{
-			"{ .foo = `test` }",
-			[]*Spanset{
-				{Spans: []Span{
-					&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticStringArray([]string{})}},
-				}},
-			},
-			[]*Spanset{},
-		},
 	}
 	for _, tc := range testCases {
 		testEvaluator(t, tc)
@@ -1286,47 +1249,89 @@ func TestSpansetOperationEvaluateArraySymmetric(t *testing.T) {
 	}
 }
 
-func TestSpansetOperationEvaluateArrayUnsupported(t *testing.T) {
-	testCases := []evalTC{
-		{
-			"{ .foo + 3 = 4 }",
-			[]*Spanset{
-				{Spans: []Span{
-					&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticIntArray([]int{1, 2})}},
-				}},
-			},
-			[]*Spanset{},
-		},
-		{
-			"{ 4 = .foo + 3 }",
-			[]*Spanset{
-				{Spans: []Span{
-					&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticIntArray([]int{1, 2})}},
-				}},
-			},
-			[]*Spanset{},
-		},
+// TestBinaryOperationRegexArrayAndScalar runs one operation on spans whose attribute
+// alternates between arrays and scalars. The cached regexps must fit both.
+func TestBinaryOperationRegexArrayAndScalar(t *testing.T) {
+	values := []Static{
+		NewStaticStringArray([]string{"x", "ab", "c"}),
+		NewStaticString("ab"),
+		NewStaticStringArray([]string{"x", "y"}),
+		NewStaticString("zz"),
+		NewStaticStringArray([]string{"bb", "c", "d", "e"}),
+	}
+	testCases := []struct {
+		name     string
+		op       Operator
+		rhs      Static
+		expected []bool
+	}{
+		{"regex", OpRegex, NewStaticString("a.*"), []bool{true, true, false, false, false}},
+		{"not regex", OpNotRegex, NewStaticString("a.*"), []bool{false, false, true, true, true}},
+		{"match any", OpRegexMatchAny, NewStaticStringArray([]string{"a.*", "b.*"}), []bool{true, true, false, false, true}},
+		{"match none", OpRegexMatchNone, NewStaticStringArray([]string{"a.*", "b.*"}), []bool{false, false, true, true, false}},
 	}
 	for _, tc := range testCases {
-		t.Helper()
-
-		t.Run(tc.query, func(t *testing.T) {
-			ast, err := Parse(tc.query)
-			require.NoError(t, err)
-
-			// clone input to confirm it doesn't get modified
-			cloneIn := make([]*Spanset, len(tc.input))
-			for i := range tc.input {
-				cloneIn[i] = tc.input[i].clone()
-				cloneIn[i].Spans = append([]Span(nil), tc.input[i].Spans...)
+		t.Run(tc.name, func(t *testing.T) {
+			op := newBinaryOperation(tc.op, NewAttribute("foo"), tc.rhs)
+			for range testIterations {
+				for i, v := range values {
+					span := &mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): v}}
+					actual, err := op.execute(span)
+					require.NoError(t, err, "value %s", v)
+					require.Equal(t, NewStaticBool(tc.expected[i]), actual, "value %s", v)
+				}
 			}
-
-			pipeline, ok := ast.SinglePipeline()
-			require.True(t, ok)
-			_, err = pipeline.evaluate(tc.input)
-			require.Error(t, err, errors.ErrUnsupported)
 		})
 	}
+}
+
+func TestSpansetOperationEvaluateArrayConditions(t *testing.T) {
+	tags, nums, flags := NewAttribute("tags"), NewAttribute("nums"), NewAttribute("flags")
+	spans := []Span{
+		&mockSpan{id: []byte{1}, attributes: map[Attribute]Static{
+			tags: NewStaticStringArray([]string{"a", "b"}), nums: NewStaticIntArray([]int{1, 2}), flags: NewStaticBooleanArray([]bool{true, false}),
+		}},
+		&mockSpan{id: []byte{2}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"b", "c"}), flags: NewStaticBooleanArray([]bool{true, true})}},
+		&mockSpan{id: []byte{3}, attributes: map[Attribute]Static{tags: NewStaticStringArray([]string{"c", "d"}), flags: NewStaticBooleanArray([]bool{false, false})}},
+		&mockSpan{id: []byte{4}, attributes: map[Attribute]Static{tags: NewStaticString("a")}},
+	}
+	for _, tc := range []struct {
+		query string
+		want  []int
+	}{
+		// rewritten to IN, NOT IN, MATCH ANY and MATCH NONE
+		{`{ .tags = "a" || .tags = "b" }`, []int{1, 2, 4}},
+		{`{ .tags != "a" && .tags != "b" }`, []int{3}},
+		{`{ .tags =~ "a.*" || .tags =~ "d.*" }`, []int{1, 3, 4}},
+		{`{ .tags !~ "a.*" && .tags !~ "d.*" }`, []int{2}},
+		{`{ true = .flags || false = .flags }`, []int{1, 2, 3}},
+		// The rewriter doesn't run inside !( ) yet. These rows guard the rewrite once it does.
+		{`{ !(.tags = "a" || .tags = "b") }`, []int{3}},
+		{`{ !(.tags != "a" && .tags != "b") }`, []int{1, 2, 4}},
+		// arithmetic on an array matches nothing, like arithmetic on a missing attribute
+		{`{ .nums + 3 = 4 }`, nil},
+		{`{ 4 = .nums + 3 }`, nil},
+		{`{ .nums * 2 > 1 }`, nil},
+		{`{ !(.nums + 3 = 4) }`, nil},
+	} {
+		output := []*Spanset{}
+		if len(tc.want) > 0 {
+			output = append(output, &Spanset{})
+			for _, id := range tc.want {
+				output[0].Spans = append(output[0].Spans, spans[id-1])
+			}
+		}
+		testEvaluator(t, evalTC{tc.query, []*Spanset{{Spans: spans}}, output})
+	}
+}
+
+func TestBinaryOperationScalarInArrayDoesNotAllocate(t *testing.T) {
+	attr := NewAttribute("foo")
+	op := newBinaryOperation(OpIn, attr, NewStaticStringArray([]string{"a", "b"}))
+	span := &mockSpan{attributes: map[Attribute]Static{attr: NewStaticString("b")}}
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_, _ = op.execute(span)
+	}))
 }
 
 func TestScalarFilterEvaluate(t *testing.T) {
@@ -1986,19 +1991,34 @@ func TestBinOp(t *testing.T) {
 			rhs: NewStaticInt(2),
 			err: errors.New("array operators require array on the right side"),
 		},
-		// Array operations can't have two arrays
-		{
-			op:  OpNotIn,
-			lhs: NewStaticIntArray([]int{1, 2}),
-			rhs: NewStaticIntArray([]int{2, 3}),
-			err: errors.New("array operators must consist of a scalar and an array operand"),
-		},
-		{
-			op:  OpEqual,
-			lhs: NewStaticIntArray([]int{1, 2}),
-			rhs: NewStaticIntArray([]int{2, 3}),
-			err: errors.New("array operators must consist of a scalar and an array operand"),
-		},
+		// Array operations with arrays on both sides compare every pair of elements
+		{op: OpIn, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticIntArray([]int{2, 3}), expected: StaticTrue},
+		{op: OpIn, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticIntArray([]int{3, 4}), expected: StaticFalse},
+		{op: OpIn, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticFloatArray([]float64{3, 2}), expected: StaticTrue},
+		{op: OpIn, lhs: NewStaticStringArray([]string{"a", "b"}), rhs: NewStaticStringArray([]string{"z", "b"}), expected: StaticTrue},
+		{op: OpIn, lhs: NewStaticBooleanArray([]bool{false, false}), rhs: NewStaticBooleanArray([]bool{true}), expected: StaticFalse},
+		{op: OpIn, lhs: NewStaticStringArray([]string{"1", "2"}), rhs: NewStaticIntArray([]int{1, 2}), expected: NewStaticNil()},
+		{op: OpNotIn, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticIntArray([]int{2, 3}), expected: StaticFalse},
+		{op: OpNotIn, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticIntArray([]int{3, 4}), expected: StaticTrue},
+		{op: OpNotIn, lhs: NewStaticFloatArray([]float64{1, 2.5}), rhs: NewStaticIntArray([]int{3, 1}), expected: StaticFalse},
+		{op: OpNotIn, lhs: NewStaticStringArray([]string{"a", "b"}), rhs: NewStaticStringArray([]string{"y", "z"}), expected: StaticTrue},
+		{op: OpRegexMatchAny, lhs: NewStaticStringArray([]string{"one", "two"}), rhs: NewStaticStringArray([]string{"x.*", "tw.*"}), expected: StaticTrue},
+		{op: OpRegexMatchAny, lhs: NewStaticStringArray([]string{"one", "two"}), rhs: NewStaticStringArray([]string{"x.*", "y.*"}), expected: StaticFalse},
+		{op: OpRegexMatchNone, lhs: NewStaticStringArray([]string{"one", "two"}), rhs: NewStaticStringArray([]string{"x.*", "y.*"}), expected: StaticTrue},
+		{op: OpRegexMatchNone, lhs: NewStaticStringArray([]string{"one", "two"}), rhs: NewStaticStringArray([]string{"x.*", "tw.*"}), expected: StaticFalse},
+		{op: OpIn, lhs: NewStaticIntArray([]int{}), rhs: NewStaticIntArray([]int{1, 2}), expected: StaticFalse},
+		{op: OpNotIn, lhs: NewStaticIntArray([]int{}), rhs: NewStaticIntArray([]int{1, 2}), expected: StaticTrue},
+		{op: OpRegexMatchNone, lhs: NewStaticStringArray([]string{}), rhs: NewStaticStringArray([]string{"a.*"}), expected: StaticTrue},
+		// Comparisons of two arrays, e.g. two array attributes, compare every pair of elements
+		{op: OpEqual, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticIntArray([]int{3, 2}), expected: StaticTrue, symmetric: true},
+		{op: OpEqual, lhs: NewStaticStringArray([]string{"a", "b"}), rhs: NewStaticStringArray([]string{"c"}), expected: StaticFalse, symmetric: true},
+		{op: OpNotEqual, lhs: NewStaticStringArray([]string{"a", "b"}), rhs: NewStaticStringArray([]string{"c", "d"}), expected: StaticTrue, symmetric: true},
+		{op: OpNotEqual, lhs: NewStaticStringArray([]string{"a", "b"}), rhs: NewStaticStringArray([]string{"b"}), expected: StaticFalse, symmetric: true},
+		{op: OpGreater, lhs: NewStaticIntArray([]int{1, 5}), rhs: NewStaticFloatArray([]float64{3.5}), expected: StaticTrue},
+		{op: OpLess, lhs: NewStaticIntArray([]int{4, 5}), rhs: NewStaticIntArray([]int{1, 3}), expected: StaticFalse},
+		// Arithmetic on arrays is not defined, the result is nil
+		{op: OpAdd, lhs: NewStaticIntArray([]int{1, 2}), rhs: NewStaticInt(1), expected: NewStaticNil(), symmetric: true},
+		{op: OpMult, lhs: NewStaticFloatArray([]float64{1, 2}), rhs: NewStaticFloat(2), expected: NewStaticNil(), symmetric: true},
 	}
 
 	for _, tc := range testCases {
