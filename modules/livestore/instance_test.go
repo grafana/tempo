@@ -20,6 +20,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/tempopb"
 	util_log "github.com/grafana/tempo/v3/pkg/util/log"
 	"github.com/grafana/tempo/v3/pkg/util/test"
+	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
 
@@ -305,6 +306,95 @@ func TestLazyHeadBlockPreservesCutSchedule(t *testing.T) {
 	require.Nil(t, inst.blocks.Load().headBlock)
 
 	require.NoError(t, services.StopAndAwaitTerminated(t.Context(), ls))
+}
+
+func TestInstanceKeepsBlockOfOldSpansAfterDeleteOldBlocks(t *testing.T) {
+	// The Kafka record time, in whole seconds like the block meta.
+	recordTime := time.Unix(time.Now().Unix(), 0)
+
+	tests := []struct {
+		name               string
+		spanStart, spanEnd time.Duration // relative to the record time
+		// expected block range relative to the record time; a nil wantStart isn't checked
+		wantStart, wantEnd func(slack time.Duration) time.Duration
+	}{
+		{
+			name:      "old spans: start raised to the record time minus slack, end raised to start",
+			spanStart: -181 * time.Minute, spanEnd: -180 * time.Minute,
+			wantStart: func(slack time.Duration) time.Duration { return -slack },
+			wantEnd:   func(slack time.Duration) time.Duration { return -slack },
+		},
+		{
+			name:      "timely spans: span range kept",
+			spanStart: -10 * time.Second, spanEnd: -5 * time.Second,
+			wantStart: func(time.Duration) time.Duration { return -10 * time.Second },
+			wantEnd:   func(time.Duration) time.Duration { return -5 * time.Second },
+		},
+		{
+			// the start is only ever raised, so it stays at the span start here
+			name:      "future spans: end capped at the record time plus slack",
+			spanStart: 60 * time.Minute, spanEnd: 61 * time.Minute,
+			wantEnd: func(slack time.Duration) time.Duration { return slack },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inst, ls := defaultInstance(t)
+			require.IsType(t, kafkaCompleteBlockLifecycle{}, inst.completeBlockLifecycle)
+			slack := inst.Cfg.WAL.IngestionSlack
+
+			id := test.ValidTraceID(nil)
+			trace := test.MakeTrace(2, id)
+			for _, rs := range trace.ResourceSpans {
+				for _, ss := range rs.ScopeSpans {
+					for _, s := range ss.Spans {
+						s.StartTimeUnixNano = uint64(recordTime.Add(tc.spanStart).UnixNano())
+						s.EndTimeUnixNano = uint64(recordTime.Add(tc.spanEnd).UnixNano())
+					}
+				}
+			}
+			b, err := trace.Marshal()
+			require.NoError(t, err)
+			inst.pushBytes(t.Context(), recordTime, &tempopb.PushBytesRequest{
+				Traces: []tempopb.PreallocBytes{{Slice: b}},
+				Ids:    [][]byte{id},
+			})
+
+			drained, err := inst.cutIdleTraces(t.Context(), true)
+			require.NoError(t, err)
+			require.True(t, drained)
+			blockID, err := inst.cutBlocks(t.Context(), true)
+			require.NoError(t, err)
+			require.NotEqual(t, uuid.Nil, blockID)
+
+			requireRange := func(meta *backend.BlockMeta) {
+				t.Helper()
+				if tc.wantStart != nil {
+					require.Equal(t, recordTime.Add(tc.wantStart(slack)), meta.StartTime)
+				}
+				require.Equal(t, recordTime.Add(tc.wantEnd(slack)), meta.EndTime)
+			}
+
+			walBlock, ok := inst.blocks.Load().walBlocks[blockID]
+			require.True(t, ok)
+			requireRange(walBlock.BlockMeta())
+			require.NoError(t, inst.deleteOldBlocks())
+			require.Contains(t, inst.blocks.Load().walBlocks, blockID)
+			requireTraceInLiveStore(t, ls, id, trace)
+
+			completeBlock, err := inst.completeBlock(t.Context(), blockID)
+			require.NoError(t, err)
+			require.NotNil(t, completeBlock)
+			requireRange(completeBlock.BlockMeta())
+
+			require.NoError(t, inst.deleteOldBlocks())
+			require.Contains(t, inst.blocks.Load().completeBlocks, blockID)
+			requireTraceInLiveStore(t, ls, id, trace)
+
+			require.NoError(t, services.StopAndAwaitTerminated(t.Context(), ls))
+		})
+	}
 }
 
 func BenchmarkInstanceCreation(b *testing.B) {
