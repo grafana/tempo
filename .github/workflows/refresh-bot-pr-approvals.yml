@@ -1,0 +1,25 @@
+name: Refresh bot PR approvals
+
+# Ruleset-required workflows do not run on pull_request_review events.
+# Re-run the existing approval checks on the PR's head commit so they remain
+# responsible for counting approvals and enforcing policy.
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  refresh:
+    # Match all bots except:
+    # - 219655108: renovate-sh-app[bot]
+    # - 209701675: tempo-ci-app[bot]
+    if: github.repository == 'grafana/tempo'
+    uses: grafana/security-github-actions/.github/workflows/reusable-refresh-bot-pr-approvals.yml@330c2040b84c053a217775042429801717646fd7 # main
+    permissions:
+      actions: write
+      pull-requests: read
+    with:
+      bot-ids: "*"
+      exempt-bot-ids: "[219655108, 209701675]"
+      workflow-paths: '[".github/workflows/bot-pr-approvals.yml", ".github/workflows/org-required-assistant-approvals.yml"]'
