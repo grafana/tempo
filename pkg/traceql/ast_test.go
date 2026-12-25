@@ -668,8 +668,15 @@ func TestStatic_divideBy(t *testing.T) {
 		want Static
 	}{
 		{NewStaticInt(10), 2, NewStaticFloat(5)},
+		{NewStaticInt(-6), 2, NewStaticFloat(-3)},
+		{NewStaticInt(-1), 4, NewStaticFloat(-0.25)},
+		{NewStaticInt(0), 3, NewStaticFloat(0)},
+		{NewStaticInt(-4), 2, NewStaticFloat(-2)},
 		{NewStaticDuration(12 * time.Second), 2.1, NewStaticDuration(6 * time.Second)},
+		{NewStaticDuration(-12 * time.Second), 2.0, NewStaticDuration(-6 * time.Second)},
 		{NewStaticFloat(12.2), 2.0, NewStaticFloat(6.1)},
+		{NewStaticFloat(-4.5), 2.0, NewStaticFloat(-2.25)},
+		{NewStaticFloat(0), 3, NewStaticFloat(0)},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s/%.2f", tt.s.String(), tt.f), func(t *testing.T) {

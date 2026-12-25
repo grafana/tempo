@@ -1411,6 +1411,46 @@ func TestScalarFilterEvaluate(t *testing.T) {
 				},
 			},
 		},
+		// avg over a negative int attribute, https://github.com/grafana/tempo/issues/8621
+		{
+			"{ .foo = `a` } | avg(.value) = -3",
+			[]*Spanset{
+				{Spans: []Span{
+					&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(-2)}},
+					&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(-4)}},
+				}},
+			},
+			[]*Spanset{
+				{
+					Scalar: NewStaticFloat(-3),
+					Spans: []Span{
+						&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(-2)}},
+						&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(-4)}},
+					},
+					Attributes: []*SpansetAttribute{{Name: "avg(.value)", Val: NewStaticFloat(-3)}},
+				},
+			},
+		},
+		// avg over int attributes of mixed sign, https://github.com/grafana/tempo/issues/8621
+		{
+			"{ .foo = `a` } | avg(.value) = -2",
+			[]*Spanset{
+				{Spans: []Span{
+					&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(-6)}},
+					&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(2)}},
+				}},
+			},
+			[]*Spanset{
+				{
+					Scalar: NewStaticFloat(-2),
+					Spans: []Span{
+						&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(-6)}},
+						&mockSpan{attributes: map[Attribute]Static{NewAttribute("foo"): NewStaticString("a"), NewAttribute("value"): NewStaticInt(2)}},
+					},
+					Attributes: []*SpansetAttribute{{Name: "avg(.value)", Val: NewStaticFloat(-2)}},
+				},
+			},
+		},
 		// max
 		{
 			"{ .foo = `a` } | max(duration) >= 10ms",
