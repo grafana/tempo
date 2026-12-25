@@ -19,11 +19,17 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl"
 )
 
-////////////////////////////////////////////////////////
-// NOTE:                                              //
-// NOTE: Make sure new configs are added to OptValues //
-// NOTE:                                              //
-////////////////////////////////////////////////////////
+// Kafka refuses a topic name longer than 249 bytes.
+const maxTopicLen = 249
+
+//////////////////////////////////////////////////////////////////////////
+// NOTE:                                                                //
+// NOTE: Make sure new configs are added to OptValues.                  //
+// NOTE:                                                                //
+// NOTE: OptValues returns cfg fields as stored, so changing a field's  //
+// NOTE: type changes what OptValue returns: that is a breaking change. //
+// NOTE:                                                                //
+//////////////////////////////////////////////////////////////////////////
 
 // Opt is an option to configure a client.
 type Opt interface {
@@ -280,6 +286,8 @@ func (cfg *cfg) validate() error {
 
 		{name: "rack", s: cfg.rack, allowed: 512},
 		{name: "share group", s: cfg.shareGroup, allowed: 16382},
+		{name: "group", s: cfg.group, allowed: 16382},
+		{name: "instance id", sp: &cfg.instanceID, allowed: 16382},
 	} {
 		s := limit.s
 		if limit.sp != nil && *limit.sp != nil {
@@ -486,11 +494,17 @@ func (cfg *cfg) validate() error {
 			if topic == "" {
 				return errors.New("invalid empty topic name in ConsumeTopics")
 			}
+			if len(topic) > maxTopicLen {
+				return fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d in ConsumeTopics", len(topic), maxTopicLen)
+			}
 		}
 	}
 	for topic, partitions := range cfg.partitions {
 		if topic == "" {
 			return errors.New("invalid empty topic name in ConsumePartitions")
+		}
+		if len(topic) > maxTopicLen {
+			return fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d in ConsumePartitions", len(topic), maxTopicLen)
 		}
 		for p, o := range partitions {
 			if p < 0 {
@@ -971,10 +985,6 @@ func AllowAutoTopicCreation() Opt {
 //
 // This number corresponds to the broker's socket.request.max.bytes, which
 // defaults to 100MiB.
-//
-// The only Kafka request that could come reasonable close to hitting this
-// limit should be produce requests, and thus this limit is only enforced for
-// produce requests.
 func BrokerMaxWriteBytes(v int32) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.maxBrokerWriteBytes = v }}
 }
@@ -1275,10 +1285,15 @@ func MaxProduceRequestsInflightPerBroker(n int) ProducerOpt {
 // example, zstd compression was introduced in Kafka 2.1, so the preference can
 // be first zstd, fallback snappy, fallback none.
 //
-// The default preference is [snappy, none], which should be fine for all old
-// consumers since snappy compression has existed since Kafka 0.8.0.  To use
-// zstd, your brokers must be at least 2.1 and all consumers must be upgraded
-// to support decoding zstd records.
+// The default preference is [snappy, none]. Snappy has been part of the Kafka
+// protocol since Kafka 0.8.0, but some clients only decode it when an optional
+// library is installed (for example, ruby-kafka needs the snappy gem). Make sure
+// every consumer of your topics can decode the codecs you produce with, or use
+// [NoCompression] to disable compression. To use zstd, your brokers must be at
+// least 2.1 and all consumers must be upgraded to support decoding zstd records.
+//
+// A batch is only sent compressed if compressing makes it smaller, so small or
+// incompressible batches go out uncompressed even with a codec configured.
 //
 // Alternatively, if you want finer control over compression you can use
 // [WithCompressor] for complete control.
@@ -1969,9 +1984,8 @@ func DisableFetchCRCValidation() ConsumerOpt {
 // fetch from a preferred replica before switching back to the leader.
 // Periodically switching back to the leader allows the leader to re-choose a
 // perhaps better preferred replica (say you added a new cluster, or added
-// nodes to an existing cluster, or something else changed). For implementation
-// simplicity, the interval is checked after fetch responses, meaning one more
-// request can be issued after the interval has elapsed.
+// nodes to an existing cluster, or something else changed). The consumer also
+// switches back to the leader if a fetch to the preferred replica fails.
 //
 // The default interval is 30 minutes.
 func RecheckPreferredReplicaInterval(interval time.Duration) ConsumerOpt {

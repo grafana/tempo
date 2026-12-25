@@ -35,6 +35,10 @@ attributes:
   partition:
     description: The Kafka topic partition.
     type: int
+  stage:
+    description: The record processing stage.
+    type: string
+    enum: [decode, consume]
   topic:
     description: The Kafka topic.
     type: string
@@ -47,7 +51,7 @@ telemetry:
       extended_documentation: Only produced when franz-go is enabled.
       optional: true
       stability: development
-      unit: "1"
+      unit: "{connection}"
       sum:
         value_type: int
         monotonic: true
@@ -58,7 +62,7 @@ telemetry:
       extended_documentation: Only produced when franz-go is enabled.
       optional: true
       stability: development
-      unit: "1"
+      unit: "{connection}"
       sum:
         value_type: int
         monotonic: true
@@ -109,10 +113,12 @@ telemetry:
     kafka_receiver_current_offset:
       enabled: true
       description: Current message offset
+      extended_documentation: Reported only for currently assigned partitions after processing at least one record. Reporting stops when a partition is lost, revoked, or terminally paused, and resumes after a reassigned partition processes a record. Temporary backpressure and rewind pauses continue reporting the last observed offset. With eager group_rebalance_strategies (e.g. range), every rebalance revokes all partitions, so each series pauses until that partition's next record; the default cooperative-sticky strategy only affects moved partitions.
       stability: development
       unit: "1"
       gauge:
         value_type: int
+        async: true
       attributes: [topic, partition]
     kafka_receiver_latency:
       enabled: true
@@ -130,7 +136,7 @@ telemetry:
       stability: deprecated
       description: The number of received messages.
       extended_documentation: Deprecated in favor of kafka_receiver_records.
-      unit: "1"
+      unit: "{message}"
       sum:
         value_type: int
         monotonic: true
@@ -140,24 +146,56 @@ telemetry:
     kafka_receiver_offset_lag:
       enabled: true
       description: Current offset lag
+      extended_documentation: Reported only for currently assigned partitions after processing at least one record. Reporting stops when a partition is lost, revoked, or terminally paused, and resumes after a reassigned partition processes a record. Temporary backpressure and rewind pauses continue reporting the last observed lag. With eager group_rebalance_strategies (e.g. range), every rebalance revokes all partitions, so each series pauses until that partition's next record; the default cooperative-sticky strategy only affects moved partitions.
       stability: development
-      unit: "1"
+      unit: "{record}"
       gauge:
         value_type: int
+        async: true
       attributes: [topic, partition]
     kafka_receiver_partition_close:
       enabled: true
       description: Number of finished partitions
       stability: development
-      unit: "1"
+      unit: "{partition}"
       sum:
         value_type: int
         monotonic: true
+    kafka_receiver_partition_data_wait:
+      enabled: true
+      description: Time waiting for data with no queued batch, current batch, or active record-processing call.
+      extended_documentation: Only produced with independent partition processing. Wait durations are recorded when a wait ends, including on partition loss or shutdown; ongoing waits, retries, rewinds, and time after shutdown are excluded. The SDK accumulates completed waits across assignments.
+      stability: development
+      unit: s
+      sum:
+        value_type: double
+        monotonic: true
+      attributes: [topic, partition]
+    kafka_receiver_partition_in_flight_records:
+      enabled: true
+      description: The number of active record-processing calls, including decoding, Consume, and retry backoff.
+      extended_documentation: Only produced with independent partition processing. Excludes queued records, completed calls awaiting marking, and calls from stopped assignments. The count returns to zero when an assignment stops.
+      stability: development
+      unit: "{record}"
+      sum:
+        value_type: int
+        monotonic: false
+      attributes: [topic, partition]
+    kafka_receiver_partition_paused:
+      enabled: true
+      description: Whether the partition is paused due to a processing error that left messages unmarked. 1 while paused, 0 otherwise.
+      extended_documentation: Reported for every currently assigned partition. Set when message_marking.after is true, the failure is not marked, and no rewind applies because error_backoff is disabled or the error is permanent. The series ends when the partition is revoked or lost, and a reassignment starts at 0. Pauses for rewind or backpressure are not reported.
+      stability: development
+      unit: "1"
+      gauge:
+        value_type: int
+        async: true
+      attributes: [topic, partition]
     kafka_receiver_partition_start:
       enabled: true
       description: Number of started partitions
       stability: development
-      unit: "1"
+      unit: "{partition}"
       sum:
         value_type: int
         monotonic: true
@@ -171,11 +209,21 @@ telemetry:
         value_type: double
         bucket_boundaries: [0, 0.005, 0.010, 0.025, 0.050, 0.075, 0.100, 0.250, 0.500, 0.750, 1, 2.5, 5, 7.5, 10, 25, 50, 75, 100]
       attributes: [node_id, topic, partition, outcome]
+    kafka_receiver_record_processing_duration:
+      enabled: true
+      description: The duration of each decode or Consume attempt, including failures and excluding retry backoff.
+      extended_documentation: Only produced with independent partition processing. Observations are recorded when attempts return.
+      stability: development
+      unit: s
+      histogram:
+        value_type: double
+        bucket_boundaries: [0, 0.005, 0.010, 0.025, 0.050, 0.075, 0.100, 0.250, 0.500, 0.750, 1, 2.5, 5, 7.5, 10, 25, 50, 75, 100]
+      attributes: [topic, partition, stage]
     kafka_receiver_records:
       enabled: true
       description: The number of received records.
       stability: development
-      unit: "1"
+      unit: "{record}"
       sum:
         value_type: int
         monotonic: true
@@ -195,38 +243,48 @@ telemetry:
         value_type: double
         bucket_boundaries: [0, 0.005, 0.010, 0.025, 0.050, 0.075, 0.100, 0.250, 0.500, 0.750, 1, 2.5, 5, 7.5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]
       attributes: [topic, partition]
+    kafka_receiver_records_dropped:
+      enabled: true
+      description: Number of records skipped because message marking advanced the offset past a record the pipeline did not accept.
+      extended_documentation: Counted once per Kafka record when processing fails and message_marking commits past it. This is enabled when message_marking.after is false, and also when after is true and on_error or on_permanent_error marks that failure. Records left unmarked for rewind, pause, or rebalance are not counted. With max_in_flight.records above 1 a skipped record is counted when the contiguous mark passes it, so one held behind an earlier unmarked failure at a pause or revoke is left to the next owner uncounted.
+      stability: development
+      unit: "{record}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [topic, partition]
     kafka_receiver_unmarshal_failed_log_records:
       enabled: true
-      description: Number of log records failed to be unmarshaled
+      description: Number of Kafka records that failed to decode as logs
       stability: development
-      unit: "1"
+      unit: "{record}"
       sum:
         value_type: int
         monotonic: true
       attributes: [topic, partition]
     kafka_receiver_unmarshal_failed_metric_points:
       enabled: true
-      description: Number of metric points failed to be unmarshaled
+      description: Number of Kafka records that failed to decode as metrics
       stability: development
-      unit: "1"
+      unit: "{record}"
       sum:
         value_type: int
         monotonic: true
       attributes: [topic, partition]
     kafka_receiver_unmarshal_failed_profiles:
       enabled: true
-      description: Number of profiles failed to be unmarshaled
+      description: Number of Kafka records that failed to decode as profiles
       stability: development
-      unit: "1"
+      unit: "{record}"
       sum:
         value_type: int
         monotonic: true
       attributes: [topic, partition]
     kafka_receiver_unmarshal_failed_spans:
       enabled: true
-      description: Number of spans failed to be unmarshaled
+      description: Number of Kafka records that failed to decode as traces
       stability: development
-      unit: "1"
+      unit: "{record}"
       sum:
         value_type: int
         monotonic: true

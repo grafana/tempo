@@ -15,14 +15,17 @@ $defs:
     type: object
     properties:
       enable:
-        description: Whether or not to auto-commit updated offsets back to the broker. (default enabled).
+        description: Whether or not to auto-commit updated offsets back to the broker.
+          (default enabled).
         type: boolean
       interval:
-        description: How frequently to commit updated offsets. Ineffective unless auto-commit is enabled (default 1s)
+        description: How frequently to commit updated offsets. Ineffective unless
+          auto-commit is enabled (default 1s)
         type: string
         format: duration
   awsmsk_config:
-    description: AWSMSKConfig defines the additional SASL authentication measures needed to use the AWS_MSK_IAM_OAUTHBEARER mechanism
+    description: AWSMSKConfig defines the additional SASL authentication measures
+      needed to use the AWS_MSK_IAM_OAUTHBEARER mechanism
     type: object
     properties:
       region:
@@ -40,27 +43,45 @@ $defs:
         items:
           type: string
       client_id:
-        description: ClientID holds the client ID advertised to Kafka, which can be used for enforcing ACLs, throttling quotas, and more (default "otel-collector")
+        description: ClientID holds the client ID advertised to Kafka, which can be
+          used for enforcing ACLs, throttling quotas, and more (default "otel-collector")
         type: string
       conn_idle_timeout:
-        description: ConnIdleTimeout specifies the time after which idle connections are not reused and may be closed.
+        description: ConnIdleTimeout specifies the time after which idle connections
+          are not reused and may be closed.
+        type: string
+        format: duration
+      dial_timeout:
+        description: DialTimeout specifies the time allowed to establish a connection
+          to a broker (default 10s).
         type: string
         format: duration
       metadata:
-        description: Metadata holds metadata-related configuration for producers and consumers.
+        description: Metadata holds metadata-related configuration for producers and
+          consumers.
         $ref: metadata_config
       protocol_version:
-        description: ProtocolVersion defines the Kafka protocol version that the client will assume it is running against.
+        description: ProtocolVersion defines the Kafka protocol version that the client
+          will assume it is running against.
         type: string
       rack_id:
-        description: RackID provides the rack identifier for this client to enable rack-aware replica selection when supported by the brokers. This maps to Kafka's standard "client.rack" setting. By default, this is empty.
+        description: RackID provides the rack identifier for this client to enable
+          rack-aware replica selection when supported by the brokers. This maps to
+          Kafka's standard "client.rack" setting. By default, this is empty.
         type: string
       tls:
-        description: TLS holds TLS-related configuration for connecting to Kafka brokers. By default the client will use an insecure connection unless SASL/AWS_MSK_IAM_OAUTHBEARER auth is configured.
+        description: TLS holds TLS-related configuration for connecting to Kafka brokers.
+          By default the client will use an insecure connection unless SASL/AWS_MSK_IAM_OAUTHBEARER
+          auth is configured.
         x-pointer: true
         $ref: go.opentelemetry.io/collector/config/configtls.client_config
       use_leader_epoch:
-        description: 'When enabled, the consumer uses the leader epoch returned by brokers (KIP-320) to detect log truncation. Setting this to false clears the leader epoch from fetch offsets, disabling KIP-320. Disabling can improve compatibility with brokers that don’t fully support leader epochs (e.g., Azure Event Hubs), at the cost of losing automatic log-truncation safety. NOTE: this is experimental and may be removed in a future release.'
+        description: 'When enabled, the consumer uses the leader epoch returned by
+          brokers (KIP-320) to detect log truncation. Setting this to false clears
+          the leader epoch from fetch offsets, disabling KIP-320. Disabling can improve
+          compatibility with brokers that don’t fully support leader epochs (e.g.,
+          Azure Event Hubs), at the cost of losing automatic log-truncation safety.
+          NOTE: this is experimental and may be removed in a future release.'
         type: boolean
   consumer_config:
     type: object
@@ -69,33 +90,52 @@ $defs:
         description: AutoCommit controls the auto-commit functionality of the consumer.
         $ref: auto_commit_config
       group_id:
-        description: GroupID specifies the ID of the consumer group that will be consuming messages from (default "otel-collector").
+        description: GroupID specifies the ID of the consumer group that will be consuming
+          messages from (default "otel-collector").
         type: string
       group_instance_id:
         description: GroupInstanceID specifies the ID of the consumer
         type: string
       group_rebalance_strategies:
-        description: GroupRebalanceStrategies specifies the ordered strategies to advertise for partition assignment. Kafka selects the first strategy supported by every member of the consumer group. Built-in values are "range", "roundrobin", "sticky", and "cooperative-sticky". Any other value is treated as the component ID of a registered extension that implements kgo.GroupBalancer. When omitted, the franz-go default applies, currently "cooperative-sticky". This field is mutually exclusive with GroupRebalanceStrategy.
+        description: GroupRebalanceStrategies specifies the ordered strategies to
+          advertise for partition assignment. Kafka selects the first strategy supported
+          by every member of the consumer group. Built-in values are "range", "roundrobin",
+          "sticky", and "cooperative-sticky". Any other value is treated as the component
+          ID of a registered extension that implements kgo.GroupBalancer. When omitted,
+          the franz-go default applies, currently "cooperative-sticky". This field
+          is mutually exclusive with GroupRebalanceStrategy.
         type: array
         items:
           $ref: group_rebalance_strategy
       heartbeat_interval:
-        description: HeartbeatInterval controls the Kafka consumer group coordination heartbeat interval. Heartbeats ensure the consumer's session remains active.
+        description: HeartbeatInterval controls the Kafka consumer group coordination
+          heartbeat interval. Heartbeats ensure the consumer's session remains active.
         type: string
         format: duration
       initial_offset:
-        description: InitialOffset specifies the initial offset to use if no offset was previously committed. Must be `latest` or `earliest` (default "latest").
+        description: InitialOffset specifies the initial offset to use if no offset
+          was previously committed. Must be `latest` or `earliest` (default "latest").
         type: string
+      max_decompress_batch_bytes:
+        description: MaxDecompressBatchBytes defines the maximum number of bytes to
+          allow for decompressing a single Kafka record batch. This limit is applied
+          after decompression, so it bounds the memory required for a decompressed
+          record batch. The default is 1 GiB (1073741824 bytes). This setting is independent
+          of MaxFetchSize and MaxPartitionFetchSize, which limit compressed bytes
+          on the wire.
+        type: integer
       max_fetch_size:
         description: The maximum bytes per fetch from Kafka (default "1048576")
         type: integer
         x-customType: int32
       max_fetch_wait:
-        description: The maximum amount of time to wait for MinFetchSize bytes to be available before the broker returns a response (default 250ms)
+        description: The maximum amount of time to wait for MinFetchSize bytes to
+          be available before the broker returns a response (default 250ms)
         type: string
         format: duration
       max_partition_fetch_size:
-        description: MaxPartitionFetchSize defines the maximum number of bytes to fetch per partition (default "1048576")
+        description: MaxPartitionFetchSize defines the maximum number of bytes to
+          fetch per partition (default "1048576")
         type: integer
         x-customType: int32
       min_fetch_size:
@@ -103,11 +143,13 @@ $defs:
         type: integer
         x-customType: int32
       session_timeout:
-        description: SessionTimeout controls the Kafka consumer group session timeout. The session timeout is used to detect the consumer's liveness.
+        description: SessionTimeout controls the Kafka consumer group session timeout.
+          The session timeout is used to detect the consumer's liveness.
         type: string
         format: duration
   group_rebalance_strategy:
-    description: GroupRebalanceStrategy defines the strategy to use for partition assignment.
+    description: GroupRebalanceStrategy defines the strategy to use for partition
+      assignment.
     type: string
   kerberos_config:
     description: KerberosConfig defines kerberos configuration.
@@ -133,25 +175,39 @@ $defs:
     type: object
     properties:
       full:
-        description: Whether to maintain a full set of metadata for all topics, or just the minimal set that has been necessary so far. The full set is simpler and usually more convenient, but can take up a substantial amount of memory if you have many topics and partitions. Defaults to true.
+        description: 'Full is ignored, and exists for backwards compatibility in config
+          parsing. Deprecated [v0.159.0]: this field is a no-op since the migration
+          to franz-go, which only fetches metadata for the topics the client produces
+          to or consumes from. This config will be removed in a future release.'
         type: boolean
       refresh_interval:
-        description: RefreshInterval controls the frequency at which cluster metadata is refreshed. Defaults to 10 minutes.
+        description: RefreshInterval controls the frequency at which cluster metadata
+          is refreshed. Defaults to 10 minutes.
         type: string
         format: duration
       retry:
-        description: Retry configuration for metadata. This configuration is useful to avoid race conditions when broker is starting at the same time as collector.
+        description: Retry configuration for retriable Kafka requests. This configuration
+          is useful to avoid race conditions when broker is starting at the same time
+          as collector.
         $ref: metadata_retry_config
   metadata_retry_config:
-    description: MetadataRetryConfig defines retry configuration for Metadata.
+    description: MetadataRetryConfig defines retry configuration for retriable Kafka
+      requests.
     type: object
     properties:
       backoff:
-        description: How long to wait for leader election to occur before retrying (default 250ms). Similar to the JVM's `retry.backoff.ms`.
+        description: 'The minimum time to wait before retrying a request (default
+          250ms). Similar to the JVM''s `retry.backoff.ms`: each successive retry
+          doubles the wait, with jitter applied, capped at max(5s, backoff). Unlike
+          Max, this applies to every retry path, including produce and fetch.'
         type: string
         format: duration
       max:
-        description: The total number of times to retry a metadata request when the cluster is in the middle of a leader election or at startup (default 3).
+        description: The total number of times to retry a retriable request, such
+          as when the cluster is in the middle of a leader election or at startup
+          (default 20). Applies to consumer group, offset commit/fetch and admin requests.
+          It does not apply to produce or fetch requests, nor to franz-go's internal
+          metadata refresh, which caps itself at 3 retries.
         type: integer
   plain_text_config:
     description: PlainTextConfig defines plaintext authentication.
@@ -168,26 +224,52 @@ $defs:
         description: Whether or not to allow automatic topic creation. (default enabled).
         type: boolean
       compression:
-        description: 'Compression Codec used to produce messages https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#CompressionCodec The options are: ''none'' (default), ''gzip'', ''snappy'', ''lz4'', and ''zstd'''
+        description: 'Compression Codec used to produce messages https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#CompressionCodec
+          The options are: ''none'' (default), ''gzip'', ''snappy'', ''lz4'', and
+          ''zstd'''
         type: string
       compression_params:
         description: CompressionParams defines compression parameters for the producer.
         $ref: go.opentelemetry.io/collector/config/configcompression.compression_params
       flush_max_messages:
-        description: The maximum number of messages the producer will send in a single broker request. Defaults to 10000 (franz-go default). Similar to `queue.buffering.max.messages` in the JVM producer.
+        description: The maximum number of records the producer buffers across all
+          partitions before Produce blocks waiting for broker acknowledgements. Defaults
+          to 10000 (franz-go default). Similar to `queue.buffering.max.messages` in
+          librdkafka.
         type: integer
       linger:
         description: Linger controls the linger time for the producer. (default 10ms).
         type: string
         format: duration
       max_broker_write_bytes:
-        description: MaxBrokerWriteBytes is the maximum bytes the producer will write to a broker in a single request. It must be >= MaxMessageBytes. Maps to franz-go's kgo.BrokerMaxWriteBytes, whose default (and minimum accepted value) is 100 MiB. (default 104857600)
+        description: MaxBrokerWriteBytes is the maximum bytes the producer will write
+          to a broker in a single request. It must be >= MaxMessageBytes. Maps to
+          franz-go's kgo.BrokerMaxWriteBytes, whose default (and minimum accepted
+          value) is 100 MiB. (default 104857600)
+        type: integer
+      max_inflight_requests_per_broker:
+        description: MaxInflightRequestsPerBroker is the maximum number of produce
+          requests the producer keeps in flight to each broker. Maps to franz-go's
+          kgo.MaxProduceRequestsInflightPerBroker. It only takes effect when idempotent
+          produce is disabled (required_acks 0 or 1); with required_acks "all" (-1)
+          idempotent produce manages the limit itself, so this must be left at 1.
+          Values above 1 may reorder records and may produce duplicates on connection
+          errors. (default 1)
         type: integer
       max_message_bytes:
-        description: MaxMessageBytes is the maximum message bytes the producer will accept to produce. It must be less than or equal to MaxBrokerWriteBytes, and must fit in an int32 as it maps to franz-go's kgo.ProducerBatchMaxBytes. (default 1000000)
+        description: MaxMessageBytes is the maximum message bytes the producer will
+          accept to produce. It must be less than or equal to MaxBrokerWriteBytes,
+          and must fit in an int32 as it maps to franz-go's kgo.ProducerBatchMaxBytes.
+          (default 1000000)
         type: integer
       required_acks:
-        description: 'RequiredAcks holds the number acknowledgements required before producing returns successfully. See: https://docs.confluent.io/platform/current/installation/configuration/producer-configs.html#acks Acceptable values are: 0 (NoResponse)   Does not wait for any acknowledgements. 1 (WaitForLocal) Waits for only the leader to write the record to its local log, but does not wait for followers to acknowledge. (default) -1 (WaitForAll)   Waits for all in-sync replicas to acknowledge. In YAML configuration, "all" is accepted as an alias for -1.'
+        description: 'RequiredAcks holds the number acknowledgements required before
+          producing returns successfully. See: https://docs.confluent.io/platform/current/installation/configuration/producer-configs.html#acks
+          Acceptable values are: 0 (NoResponse)   Does not wait for any acknowledgements.
+          1 (WaitForLocal) Waits for only the leader to write the record to its local
+          log, but does not wait for followers to acknowledge. (default) -1 (WaitForAll)   Waits
+          for all in-sync replicas to acknowledge. In YAML configuration, "all" is
+          accepted as an alias for -1.'
         $ref: required_acks
   required_acks:
     description: RequiredAcks defines record acknowledgement behavior for producers.
@@ -200,10 +282,12 @@ $defs:
         description: AWSMSK holds configuration specific to AWS MSK.
         $ref: awsmsk_config
       mechanism:
-        description: 'SASL Mechanism to be used, possible values are: (PLAIN, AWS_MSK_IAM_OAUTHBEARER, OAUTHBEARER, SCRAM-SHA-256 or SCRAM-SHA-512).'
+        description: 'SASL Mechanism to be used, possible values are: (PLAIN, AWS_MSK_IAM_OAUTHBEARER,
+          OAUTHBEARER, SCRAM-SHA-256 or SCRAM-SHA-512).'
         type: string
       oauthbearer_token_source:
-        description: ID of type "extension" providing a TokenSource for OAUTHBEARER Mechanism, typically named "oauth2client"
+        description: ID of type "extension" providing a TokenSource for OAUTHBEARER
+          Mechanism, typically named "oauth2client"
         type: string
         x-customType: go.opentelemetry.io/collector/component.ID
       password:

@@ -3,6 +3,7 @@ package kadm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -72,6 +73,9 @@ func (rs CreateTopicResponses) Sorted() []CreateTopicResponse {
 		l, r := s[i], s[j]
 		if l.ID.Less(r.ID) {
 			return true
+		}
+		if r.ID.Less(l.ID) {
+			return false
 		}
 		return l.Topic < r.Topic
 	})
@@ -155,6 +159,9 @@ func (cl *Client) CreateTopic(
 // authorization failures are included in the responses. This only returns an
 // error if the request fails to be issued. You may consider checking
 // ValidateCreateTopics before using this method.
+//
+// Without DESCRIBE_CONFIGS on a topic, Kafka does not return the topic's
+// settings: NumPartitions and ReplicationFactor are -1 and Configs is empty.
 func (cl *Client) CreateTopics(
 	ctx context.Context,
 	partitions int32,
@@ -256,6 +263,9 @@ func (rs DeleteTopicResponses) Sorted() []DeleteTopicResponse {
 		l, r := s[i], s[j]
 		if l.ID.Less(r.ID) {
 			return true
+		}
+		if r.ID.Less(l.ID) {
+			return false
 		}
 		return l.Topic < r.Topic
 	})
@@ -447,10 +457,10 @@ func (ds DeleteRecordsResponses) Error() error {
 }
 
 // DeleteRecords issues a delete records request for the given offsets. Per
-// offset, only the Offset field needs to be set.
+// offset, only the At field needs to be set.
 //
 // To delete records, Kafka sets the LogStartOffset for partitions to the
-// requested offset. All segments whose max partition is before the requested
+// requested offset. All segments whose max offset is before the requested
 // offset are deleted, and any records within the segment before the requested
 // offset can no longer be read.
 //
@@ -620,6 +630,7 @@ func (cl *Client) createPartitions(ctx context.Context, dry bool, add, set int, 
 		}
 	}
 
+	rs := make(CreatePartitionsResponses)
 	req := kmsg.NewCreatePartitionsRequest()
 	req.TimeoutMillis = cl.timeoutMillis
 	req.ValidateOnly = dry
@@ -629,17 +640,31 @@ func (cl *Client) createPartitions(ctx context.Context, dry bool, add, set int, 
 		if add == -1 {
 			rt.Count = int32(set)
 		} else {
-			rt.Count = int32(len(td[t].Partitions) + add)
+			// Surface metadata failures rather than masking them: a
+			// topic that errored (or was missing) in the listing
+			// previously computed Count = 0 + add, sending a shrink
+			// request whose broker error hid the real cause.
+			d, exists := td[t]
+			switch {
+			case !exists:
+				rs[t] = CreatePartitionsResponse{Topic: t, Err: fmt.Errorf("unable to determine the current partition count: %w", kerr.UnknownTopicOrPartition)}
+				continue
+			case d.Err != nil:
+				rs[t] = CreatePartitionsResponse{Topic: t, Err: fmt.Errorf("unable to determine the current partition count: %w", d.Err)}
+				continue
+			}
+			rt.Count = int32(len(d.Partitions) + add)
 		}
 		req.Topics = append(req.Topics, rt)
+	}
+	if len(req.Topics) == 0 {
+		return rs, nil
 	}
 
 	resp, err := req.RequestWith(ctx, cl.cl)
 	if err != nil {
 		return nil, err
 	}
-
-	rs := make(CreatePartitionsResponses)
 	for _, t := range resp.Topics {
 		rs[t.Topic] = CreatePartitionsResponse{
 			Topic:      t.Topic,
