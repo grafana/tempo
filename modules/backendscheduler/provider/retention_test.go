@@ -201,3 +201,40 @@ func TestRetentionProviderGatesOnActiveBatch(t *testing.T) {
 	require.False(t, seen["tenant-a"], "retention must be skipped while a redaction batch is active")
 	require.True(t, seen["tenant-b"], "retention must still run for tenants without an active batch")
 }
+
+// TestRetentionProviderStillGatesTenantForWindowedBatch pins that retention stays tenant-wide when a
+// batch carries a window: only compaction is scoped to the window.
+func TestRetentionProviderStillGatesTenantForWindowedBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	cfg := RetentionConfig{}
+	cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	cfg.Interval = 10 * time.Millisecond
+
+	workCfg := work.Config{}
+	workCfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+	w := work.New(workCfg)
+	require.NoError(t, w.AddBatch(&tempopb.RedactionBatch{
+		BatchId:           "batch-1",
+		TenantId:          "tenant-a",
+		Mode:              tempopb.RedactionMode_REDACTION_MODE_APPLY,
+		StartTimeUnixNano: time.Now().Add(-48 * time.Hour).UnixNano(),
+		EndTimeUnixNano:   time.Now().Add(-24 * time.Hour).UnixNano(),
+	}))
+
+	tenants := &staticTenantLister{tenants: []string{"tenant-a", "tenant-b"}}
+	limits, err := overrides.NewOverrides(overrides.Config{Defaults: overrides.Overrides{}}, nil, prometheus.NewRegistry())
+	require.NoError(t, err)
+	p := NewRetentionProvider(cfg, log.NewLogfmtLogger(os.Stderr), tenants, limits, w)
+
+	seen := make(map[string]bool)
+	for job := range p.Start(ctx) {
+		seen[job.Tenant()] = true
+		require.NoError(t, w.AddJob(job))
+		job.Start()
+	}
+
+	require.False(t, seen["tenant-a"], "retention must stay tenant-wide for a windowed batch")
+	require.True(t, seen["tenant-b"])
+}

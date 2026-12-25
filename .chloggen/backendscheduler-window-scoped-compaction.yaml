@@ -1,0 +1,5 @@
+change_type: enhancement
+component: backend-scheduler
+note: Pause compaction only for blocks overlapping an active redaction's time window, instead of for the whole tenant. A redaction without a window still pauses the tenant.
+issues: []
+user: zalegrala
