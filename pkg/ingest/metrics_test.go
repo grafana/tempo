@@ -45,6 +45,28 @@ func TestExportPartitionLagMetricsDisabled(t *testing.T) {
 	}
 }
 
+func TestSetPartitionLagResetsSecondsWhenCaughtUp(t *testing.T) {
+	const group = "test-group"
+
+	metricPartitionLag.Reset()
+	metricPartitionLagSeconds.Reset()
+	t.Cleanup(func() {
+		metricPartitionLag.Reset()
+		metricPartitionLagSeconds.Reset()
+	})
+
+	SetPartitionLagSeconds(group, 0, 30*time.Minute)
+	SetPartitionLagSeconds(group, 1, 30*time.Minute)
+
+	setPartitionLag(group, 0, 0)
+	setPartitionLag(group, 1, 5)
+
+	require.Equal(t, float64(0), testutil.ToFloat64(metricPartitionLag.WithLabelValues(group, "0")))
+	require.Equal(t, float64(0), testutil.ToFloat64(metricPartitionLagSeconds.WithLabelValues(group, "0")))
+	require.Equal(t, float64(5), testutil.ToFloat64(metricPartitionLag.WithLabelValues(group, "1")))
+	require.Equal(t, (30 * time.Minute).Seconds(), testutil.ToFloat64(metricPartitionLagSeconds.WithLabelValues(group, "1")))
+}
+
 func TestPruneUnassignedLagMetrics(t *testing.T) {
 	const group = "test-group"
 
