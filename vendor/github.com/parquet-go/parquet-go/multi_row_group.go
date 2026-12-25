@@ -175,6 +175,14 @@ func (c *multiColumnChunk) ColumnIndex() (ColumnIndex, error) {
 		if err != nil {
 			return nil, err
 		}
+		if index == nil {
+			return nil, ErrMissingColumnIndex
+		}
+		// A combined index compares boundaries using the column type. It
+		// cannot combine bounds ordered by a different comparator.
+		if columnIndexUsesNonDefaultOrder(index) {
+			return nil, ErrMissingColumnIndex
+		}
 		indexes[i] = index
 		numPages += index.NumPages()
 	}
@@ -207,6 +215,9 @@ func (c *multiColumnChunk) OffsetIndex() (OffsetIndex, error) {
 		index, err := chunk.OffsetIndex()
 		if err != nil {
 			return nil, err
+		}
+		if index == nil {
+			return nil, ErrMissingOffsetIndex
 		}
 		indexes[i] = index
 		numPages += index.NumPages()
@@ -306,6 +317,8 @@ func (f multiBloomFilter) Check(v Value) (bool, error) {
 			if ok, err := b.Check(v); ok || err != nil {
 				return ok, err
 			}
+		} else {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -345,6 +358,14 @@ func (m *multiColumnIndex) NullCount(pageIndex int) int64 {
 	return m.indexes[chunkIndex].NullCount(localIndex)
 }
 
+func (m *multiColumnIndex) hasNullCount(pageIndex int) bool {
+	chunkIndex, localIndex := m.mapPageIndex(pageIndex)
+	if nc, ok := m.indexes[chunkIndex].(columnIndexNullCounts); ok {
+		return nc.hasNullCount(localIndex)
+	}
+	return true
+}
+
 func (m *multiColumnIndex) NullPage(pageIndex int) bool {
 	chunkIndex, localIndex := m.mapPageIndex(pageIndex)
 	return m.indexes[chunkIndex].NullPage(localIndex)
@@ -358,6 +379,10 @@ func (m *multiColumnIndex) MinValue(pageIndex int) Value {
 func (m *multiColumnIndex) MaxValue(pageIndex int) Value {
 	chunkIndex, localIndex := m.mapPageIndex(pageIndex)
 	return m.indexes[chunkIndex].MaxValue(localIndex)
+}
+
+func (m *multiColumnIndex) hasNaNBounds() bool {
+	return slices.ContainsFunc(m.indexes, columnIndexHasNaNBounds)
 }
 
 func (m *multiColumnIndex) IsAscending() bool {
@@ -534,38 +559,47 @@ func (m *multiPages) SeekToRow(rowIndex int64) error {
 		return io.ErrClosedPipe
 	}
 
-	if m.pages != nil {
-		if err := m.pages.Close(); err != nil {
-			return err
-		}
-	}
-
 	// Use rowCounts if available (flattened chunks), otherwise use rowGroups
 	rowCounts := m.column.rowCounts
 	numChunks := len(m.column.chunks)
-	m.pages = nil
-	m.index = 0
+	target := 0
 
-	for m.index < numChunks {
+	for target < numChunks {
 		var numRows int64
-		if len(rowCounts) > m.index {
-			numRows = rowCounts[m.index]
+		if len(rowCounts) > target {
+			numRows = rowCounts[target]
 		} else {
 			// Fall back to rowGroups if rowCounts not populated
-			numRows = m.column.rowGroup.rowGroups[m.index].NumRows()
+			numRows = m.column.rowGroup.rowGroups[target].NumRows()
 		}
 		if rowIndex < numRows {
 			break
 		}
 		rowIndex -= numRows
-		m.index++
+		target++
 	}
 
-	if m.index < numChunks {
-		m.pages = m.column.chunks[m.index].Pages()
-		m.index++
+	// Reuse the active chunk's Pages reader when seeking within the same row
+	// group so cached pages, read buffers, dictionaries, and async state are
+	// preserved instead of torn down and recreated.
+	if m.pages != nil && target < numChunks && target == m.index-1 {
 		return m.pages.SeekToRow(rowIndex)
 	}
+
+	if m.pages != nil {
+		err := m.pages.Close()
+		m.pages = nil
+		if err != nil {
+			return err
+		}
+	}
+
+	if target < numChunks {
+		m.pages = m.column.chunks[target].Pages()
+		m.index = target + 1
+		return m.pages.SeekToRow(rowIndex)
+	}
+	m.index = numChunks
 	return nil
 }
 
