@@ -827,6 +827,12 @@ func defaultInstanceAndTmpDir(t testing.TB) (*instance, *LiveStore) {
 }
 
 func defaultConfig(t testing.TB, tmpDir string) Config {
+	const testTopic = "traces"
+	_, kafkaAddr := testkafka.CreateCluster(t, 1, testTopic)
+	return testKafkaConfig(t, tmpDir, kafkaAddr, testTopic)
+}
+
+func testKafkaConfig(t testing.TB, tmpDir, kafkaAddr, testTopic string) Config {
 	cfg := Config{}
 	cfg.RegisterFlagsAndApplyDefaults("", flag.NewFlagSet("", flag.ContinueOnError))
 	cfg.WAL.Filepath = tmpDir
@@ -835,10 +841,6 @@ func defaultConfig(t testing.TB, tmpDir string) Config {
 
 	cfg.BlockConfig.RegisterFlagsAndApplyDefaults("", flag.NewFlagSet("", flag.ContinueOnError))
 	cfg.BlockConfig.Version = encoding.LatestEncoding().Version()
-
-	// Set up test Kafka configuration
-	const testTopic = "traces"
-	_, kafkaAddr := testkafka.CreateCluster(t, 1, testTopic)
 
 	cfg.IngestConfig.Kafka.Address = flagext.StringSliceCSV{kafkaAddr}
 	cfg.IngestConfig.Kafka.Topic = testTopic

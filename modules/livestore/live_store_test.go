@@ -29,7 +29,9 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 const DataFileName = "data.parquet"
@@ -1256,6 +1258,48 @@ func TestIsLagged(t *testing.T) {
 
 // TestLiveStoreLifecyclersTerminatedOnStop verifies that both the partition lifecycler and the
 // livestore lifecycler are fully Terminated before LiveStore.stopping() returns.
+// TestLiveStoreNotReadyAfterPartitionReaderFails verifies that a live-store does not
+// stay running and ready after its Kafka partition reader fails during startup offset lookup.
+func TestLiveStoreNotReadyAfterPartitionReaderFails(t *testing.T) {
+	tmpDir := t.TempDir()
+	const testTopic = "traces"
+
+	cluster, kafkaAddr := testkafka.CreateCluster(t, 1, testTopic)
+	cluster.ControlKey(kmsg.ListOffsets, func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+
+		req := kreq.(*kmsg.ListOffsetsRequest)
+		res := req.ResponseKind().(*kmsg.ListOffsetsResponse)
+		res.Default()
+		res.Topics = []kmsg.ListOffsetsResponseTopic{{
+			Topic: testTopic,
+			Partitions: []kmsg.ListOffsetsResponseTopicPartition{{
+				Partition: testPartition,
+				ErrorCode: kerr.LeaderNotAvailable.Code,
+			}},
+		}}
+
+		return res, nil, true
+	})
+
+	cfg := testKafkaConfig(t, tmpDir, kafkaAddr, testTopic)
+
+	liveStore, err := liveStoreWithConfig(t, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = services.StopAndAwaitTerminated(context.Background(), liveStore)
+	})
+
+	require.NoError(t, liveStore.CheckReady(t.Context()), "live-store should become ready before the reader exhausts retries")
+
+	require.Eventually(t, func() bool {
+		return liveStore.reader.State() == services.Failed
+	}, 20*time.Second, 50*time.Millisecond, "partition reader should fail after offset lookup retries")
+
+	require.Equal(t, services.Failed, liveStore.State(), "live-store should fail when the partition reader fails")
+	require.Error(t, liveStore.CheckReady(t.Context()), "live-store should not report ready after the partition reader fails")
+}
+
 func TestLiveStoreLifecyclersTerminatedOnStop(t *testing.T) {
 	cfg := defaultConfig(t, t.TempDir())
 	liveStore, err := liveStoreWithConfig(t, cfg)
