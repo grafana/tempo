@@ -237,7 +237,7 @@ func TestCompactionFingerprintColumnOrder(t *testing.T) {
 	tr := fingerprintFragment(1, Span{SpanID: []byte{1}, Name: "GET"}, Span{SpanID: []byte{2}, Name: "db"})
 	input := extendedTrace{ResourceSpans: tr.ResourceSpans, Similarity: similarity{Other: []int32{7, 8}}, Extra: []int64{9, 10}}
 	row := sch.Deconstruct(nil, &input)
-	require.NoError(t, fp.update(row))
+	require.NoError(t, fp.update(row, nil))
 	var got extendedTrace
 	require.NoError(t, sch.Reconstruct(&got, row))
 	require.Equal(t, tr.Similarity.Signature, got.Similarity.Signature)
@@ -245,7 +245,8 @@ func TestCompactionFingerprintColumnOrder(t *testing.T) {
 	require.Equal(t, input.Similarity.Other, got.Similarity.Other)
 	require.Equal(t, input.Extra, got.Extra)
 
-	unsigned := parquet.SchemaOf(&extendedTrace{},
+	unsigned := parquet.SchemaOf(
+		&extendedTrace{},
 		parquet.StructTag(`parquet:"-"`, "Similarity", "Signature"),
 		parquet.StructTag(`parquet:"-"`, "Similarity", "ShingleCount"),
 	).Deconstruct(nil, &input)
@@ -296,12 +297,12 @@ func TestCompactionFingerprintRow(t *testing.T) {
 				missing = append(missing, v)
 			}
 		}
-		require.ErrorContains(t, fp.update(missing), name+": missing column")
-		require.ErrorContains(t, fp.update(repeated), name+": repeated column")
+		require.ErrorContains(t, fp.update(missing, nil), name+": missing column")
+		require.ErrorContains(t, fp.update(repeated, nil), name+": repeated column")
 	}
 	block := streamingBlock{rawFingerprints: fp}
 	require.Equal(t, estimateMarshalledSizeFromParquetRow(unsigned.Deconstruct(nil, tr))+tracefingerprint.Size+4, block.estimateRawSize(row))
-	require.NoError(t, fp.update(row))
+	require.NoError(t, fp.update(row, nil))
 	requireRowReleased(t, fp.collector)
 	var got Trace
 	require.NoError(t, sch.Reconstruct(&got, row))

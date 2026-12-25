@@ -3,11 +3,13 @@ package vparquet5
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb/backend"
+	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 )
 
 type compactionFingerprinter struct {
@@ -106,7 +108,7 @@ func (f *compactionFingerprinter) clear(rows []parquet.Row) error {
 	return nil
 }
 
-func (f *compactionFingerprinter) update(row parquet.Row) error {
+func (f *compactionFingerprinter) update(row parquet.Row, stats *common.TraceFingerprintStats) error {
 	sig, count, err := f.fields(row)
 	if err != nil {
 		return err
@@ -116,11 +118,18 @@ func (f *compactionFingerprinter) update(row parquet.Row) error {
 	validSignature := sig.Kind() == parquet.FixedLenByteArray && len(sig.ByteArray()) == tracefingerprint.Size &&
 		sig.RepetitionLevel() == 0 && sig.DefinitionLevel() == 0
 	if validCount && validSignature {
+		if stats != nil {
+			stats.Preserved++
+		}
 		return nil
 	}
+	start := time.Now()
 	result, err := f.collector.fingerprint(row)
 	if err != nil {
 		return fmt.Errorf("fingerprinting compacted trace: %w", err)
+	}
+	if stats != nil {
+		stats.Record(result.Status, time.Since(start))
 	}
 	// WriteRows consumes these bytes before the next row reuses scratch.
 	f.scratch = newTraceSimilarity(result)
