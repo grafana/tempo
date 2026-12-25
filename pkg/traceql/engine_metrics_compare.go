@@ -360,7 +360,13 @@ func (m *MetricsCompare) validate() error {
 }
 
 func (m *MetricsCompare) String() string {
-	return "compare(" + m.f.String() + "}"
+	if m.start != 0 || m.end != 0 {
+		return fmt.Sprintf("compare(%s, %d, %d, %d)", m.f.String(), m.topN, m.start, m.end)
+	}
+	if m.topN != 10 {
+		return fmt.Sprintf("compare(%s, %d)", m.f.String(), m.topN)
+	}
+	return fmt.Sprintf("compare(%s)", m.f.String())
 }
 
 var (
