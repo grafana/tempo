@@ -217,6 +217,10 @@ func (p *Processor) aggregateMetricsForSpan(svcName string, jobName string, inst
 				}
 			}
 		}
+		// No source label set: use the attribute the mapping is named after, if present.
+		if values == "" {
+			values, _ = processor_util.FindAttributeValue(m.Name, rs.Attributes, span.Attributes)
+		}
 		builder.Add(p.dimensionMappingLabels[i], values)
 	}
 
