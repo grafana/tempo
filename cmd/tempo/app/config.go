@@ -200,6 +200,10 @@ func (c *Config) CheckConfig() []ConfigWarning {
 		warnings = append(warnings, warnMCPServerEnabled)
 	}
 
+	if c.Generator.Storage.IgnoresQueueConfig() {
+		warnings = append(warnings, warnGeneratorQueueConfigIgnored)
+	}
+
 	dcWarnings, dcErr := c.StorageConfig.Trace.Block.DedicatedColumns.Validate()
 	if dcErr != nil {
 		warnings = append(warnings, ConfigWarning{
@@ -288,6 +292,10 @@ type ConfigWarning struct {
 }
 
 var (
+	warnGeneratorQueueConfigIgnored = ConfigWarning{
+		Message: "metrics_generator.storage.remote_write has a queue_config while metrics_generator.storage.mode is direct",
+		Explain: "queue_config is not used in direct mode. Use metrics_generator.storage.direct to configure the queue",
+	}
 	warnCompleteBlockTimeout = ConfigWarning{
 		Message: "live_store.complete_block_timeout < storage.trace.blocklist_poll",
 		Explain: "You may receive 404s between the time the live-store has flushed a trace and the querier is aware of the new block",

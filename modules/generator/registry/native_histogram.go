@@ -526,25 +526,30 @@ func (h *nativeHistogram) nativeHistograms(appender storage.Appender, lbls label
 }
 
 func (h *nativeHistogram) classicHistograms(appender storage.Appender, timeMs int64, s *nativeHistogramSeries) error {
+	// The zero sample of a new series is appended right before its value. Storage that
+	// sends without a WAL keeps consecutive samples of a series in one request, which
+	// is what guarantees they arrive in order.
+	endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
+
+	// sum
 	if s.isNew() {
-		endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
 		_, err := appender.Append(0, s.sumLabels, endOfLastMinuteMs, 0)
 		if err != nil && !isOutOfOrderError(err) {
 			return err
 		}
-		_, err = appender.Append(0, s.countLabels, endOfLastMinuteMs, 0)
-		if err != nil && !isOutOfOrderError(err) {
-			return err
-		}
 	}
-
-	// sum
 	_, err := appender.Append(0, s.sumLabels, timeMs, s.histogram.GetSampleSum())
 	if err != nil {
 		return err
 	}
 
 	// count
+	if s.isNew() {
+		_, err = appender.Append(0, s.countLabels, endOfLastMinuteMs, 0)
+		if err != nil && !isOutOfOrderError(err) {
+			return err
+		}
+	}
 	_, err = appender.Append(0, s.countLabels, timeMs, getIfGreaterThenZeroOr(s.histogram.GetSampleCountFloat(), s.histogram.GetSampleCount()))
 	if err != nil {
 		return err
