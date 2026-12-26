@@ -1,14 +1,52 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/tempo/v3/tempodb/backend"
+	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
+
+func TestHeatmapAttributeIndexLayout(t *testing.T) {
+	m := newHeatmapModel(nil, &backend.BlockMeta{TotalObjects: 100, Size_: 1000}, common.DefaultSearchOptions(), nil, nil, 5000)
+	m.width, m.height = 120, 30
+	m.recomputeGrid()
+	m.applyCounts([]int64{1}, []int64{2}, []int64{3}, ioStats{Reads: 1, SumSize: 2}, ioStats{Reads: 1, SumSize: 3}, 1)
+	require.Equal(t, int64(3), m.indexGrid.counts[0])
+	require.Equal(t, int64(3), m.indexIOStats.SumSize)
+	headers := m.renderHeaders()
+	require.Contains(t, headers, "FILE I/O (data.parquet)")
+	require.Contains(t, headers, "INDEX I/O (attribute.index)")
+	headerLines := strings.Split(strings.TrimSuffix(headers, "\n"), "\n")
+	require.Len(t, headerLines, 2)
+	require.Contains(t, headerLines[0], "SPAN LOCATIONS")
+	require.Contains(t, headerLines[0], "FILE I/O (data.parquet)")
+	require.Contains(t, headerLines[0], "INDEX I/O (attribute.index)")
+	require.Contains(t, m.renderGrids(), gridGap)
+}
+
+type heatmapTestReader struct{ backend.Reader }
+
+func (r *heatmapTestReader) ReadRange(context.Context, string, uuid.UUID, string, uint64, []byte, *backend.CacheInfo) error {
+	return nil
+}
+
+func TestHeatmapIOTrackingReaderSeparatesIndexReads(t *testing.T) {
+	tracked, dataIO, indexIO := newHeatmapIOTrackingReader(&heatmapTestReader{}, 4, 100)
+	require.NoError(t, tracked.ReadRange(context.Background(), vparquet5.DataFileName, uuid.Nil, "", 50, make([]byte, 30), nil))
+	require.NoError(t, tracked.ReadRange(context.Background(), vparquet5.AttributeIndexFileName, uuid.Nil, "", 250, make([]byte, 20), nil))
+	require.Equal(t, ioStats{Reads: 1, SumSize: 30, MinSize: 30, MaxSize: 30}, dataIO.statsSnapshot())
+	require.Equal(t, ioStats{Reads: 1, SumSize: 20, MinSize: 20, MaxSize: 20}, indexIO.statsSnapshot())
+	require.Equal(t, []int64{30, 0, 0, 0}, dataIO.snapshot())
+	require.Equal(t, []int64{0, 0, 20, 0}, indexIO.snapshot())
+}
 
 func TestTextFieldHandleKey(t *testing.T) {
 	f := newTextField("ab")
