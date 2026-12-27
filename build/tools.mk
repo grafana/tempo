@@ -10,7 +10,7 @@ GO_MOD_OUTDATED  ?= go-mod-outdated
 TOOL_DIR     ?= tools
 
 TOOLS_IMAGE ?= grafana/tempo-ci-tools
-TOOLS_IMAGE_TAG ?= main-4de6c93-20261209-020552
+TOOLS_IMAGE_TAG ?= main-8091582-20261224-082452
 
 # Mount the git common directory to the tools container.
 # This is needed when using git worktrees.
