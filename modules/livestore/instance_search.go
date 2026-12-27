@@ -237,7 +237,10 @@ func (i *instance) Search(ctx context.Context, req *tempopb.SearchRequest) (*tem
 		var err error
 
 		// if the combiner is complete for the block's end time, we can skip searching it
-		if combiner.IsCompleteFor(uint32(blockMeta.EndTime.Unix())) {
+		resultsMtx.Lock()
+		complete := combiner.IsCompleteFor(uint32(blockMeta.EndTime.Unix()))
+		resultsMtx.Unlock()
+		if complete {
 			return errComplete
 		}
 
