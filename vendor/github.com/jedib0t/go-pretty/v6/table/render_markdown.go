@@ -68,9 +68,23 @@ func (t *Table) markdownRenderRow(out *strings.Builder, row rowStr, hint renderH
 }
 
 // markdownEscape escapes the content of a cell so that it does not break the
-// table: "|" is escaped and new-lines are replaced with "<br/>".
+// table: "|" is escaped, the backslashes right before it are doubled, and
+// new-lines are replaced with "<br/>".
 func markdownEscape(str string) string {
-	str = strings.ReplaceAll(str, "|", "\\|")
+	if strings.Contains(str, "|") {
+		var out strings.Builder
+		for idx := strings.IndexByte(str, '|'); idx >= 0; idx = strings.IndexByte(str, '|') {
+			// a backslash right before the "|" would escape the one added
+			// to escape the "|" instead, so double all of them
+			numBackslashes := idx - len(strings.TrimRight(str[:idx], `\`))
+			out.WriteString(str[:idx])
+			out.WriteString(str[idx-numBackslashes : idx])
+			out.WriteString(`\|`)
+			str = str[idx+1:]
+		}
+		out.WriteString(str)
+		str = out.String()
+	}
 	return strings.ReplaceAll(str, "\n", "<br/>")
 }
 

@@ -14,7 +14,10 @@ const (
 	DefaultHTMLCSSClass = "go-pretty-table"
 )
 
-// RenderHTML renders the Table in HTML format. Example:
+// RenderHTML renders the Table in HTML format. When horizontal and vertical
+// auto-merges intersect, the horizontal merge takes precedence.
+//
+// Example:
 //
 //	<table class="go-pretty-table">
 //	  <thead>
@@ -161,7 +164,8 @@ func (t *Table) htmlRenderColumnAutoIndex(out *strings.Builder, hint renderHint)
 	}
 }
 
-func (t *Table) htmlRenderRow(out *strings.Builder, row rowStr, hint renderHint) {
+func (t *Table) htmlRenderRow(out *strings.Builder, rows []rowStr, spanEnds []int, hint renderHint) {
+	row := rows[hint.rowNumber-1]
 	out.WriteString("  <tr>\n")
 	for colIdx := 0; colIdx < t.numColumns; colIdx++ {
 		// auto-index column
@@ -169,7 +173,7 @@ func (t *Table) htmlRenderRow(out *strings.Builder, row rowStr, hint renderHint)
 			t.htmlRenderColumnAutoIndex(out, hint)
 		}
 		// auto-merged columns should be skipped
-		if t.shouldMergeCellsVerticallyAbove(colIdx, hint) {
+		if spanEnds[colIdx] >= hint.rowNumber {
 			continue
 		}
 
@@ -177,11 +181,8 @@ func (t *Table) htmlRenderRow(out *strings.Builder, row rowStr, hint renderHint)
 		rowConfig := t.getRowConfig(hint)
 		extraColumnsRendered := 0
 		if rowConfig.AutoMerge && !hint.isSeparatorRow {
-			// get the real row to consider all lines in each column instead of just
-			// looking at the current "line"
-			rowUnwrapped := t.getRow(hint.rowNumber-1, hint)
-			for idx := colIdx + 1; idx < len(rowUnwrapped); idx++ {
-				if rowUnwrapped[colIdx] != rowUnwrapped[idx] {
+			for idx := colIdx + 1; idx < len(row); idx++ {
+				if row[colIdx] != row[idx] {
 					break
 				}
 				align = rowConfig.getAutoMergeAlign()
@@ -197,7 +198,8 @@ func (t *Table) htmlRenderRow(out *strings.Builder, row rowStr, hint renderHint)
 		if extraColumnsRendered > 0 {
 			out.WriteString(" colspan=")
 			fmt.Fprint(out, extraColumnsRendered+1)
-		} else if rowSpan := t.shouldMergeCellsVerticallyBelow(colIdx, hint); rowSpan > 1 {
+		} else if rowSpan := t.htmlRowSpan(rows, colIdx, hint); rowSpan > 1 {
+			spanEnds[colIdx] = hint.rowNumber + rowSpan - 1
 			out.WriteString(" rowspan=")
 			fmt.Fprint(out, rowSpan)
 		}
@@ -225,6 +227,7 @@ func (t *Table) htmlRenderRows(out *strings.Builder, rows []rowStr, hint renderH
 			rowsTag = "tfoot"
 		}
 
+		spanEnds := make([]int, t.numColumns) // last row covered by each column's rowspan (1-based)
 		var renderedTagOpen, shouldRenderTagClose bool
 		for idx, row := range rows {
 			hint.rowNumber = idx + 1
@@ -235,7 +238,7 @@ func (t *Table) htmlRenderRows(out *strings.Builder, rows []rowStr, hint renderH
 					out.WriteString(">\n")
 					renderedTagOpen = true
 				}
-				t.htmlRenderRow(out, row, hint)
+				t.htmlRenderRow(out, rows, spanEnds, hint)
 				shouldRenderTagClose = true
 			}
 			t.firstRowOfPage = false
@@ -285,4 +288,25 @@ func (t *Table) htmlRenderTitle(out *strings.Builder) {
 		out.WriteString(title)
 		out.WriteString("</caption>\n")
 	}
+}
+
+func (t *Table) htmlRowSpan(rows []rowStr, colIdx int, hint renderHint) int {
+	row := rows[hint.rowNumber-1]
+	if !t.columnConfigMap[colIdx].AutoMerge || colIdx >= len(row) {
+		return 1
+	}
+	span := 1
+	for idx := hint.rowNumber; idx < len(rows); idx++ {
+		next := rows[idx]
+		if colIdx >= len(next) || next[colIdx] != row[colIdx] {
+			break
+		}
+		// Stop before any cell that belongs to a horizontal span.
+		hint.rowNumber = idx + 1
+		if t.getRowConfig(hint).AutoMerge && (next.areEqual(colIdx-1, colIdx) || next.areEqual(colIdx, colIdx+1)) {
+			break
+		}
+		span++
+	}
+	return span
 }

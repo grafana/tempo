@@ -219,8 +219,8 @@ func escSeqToken(str string) (token, rest string, escape bool) {
 		_, size := utf8.DecodeRuneInString(str)
 		return str[:size], str[size:], false
 	}
-	// The parser also resets its state after its size limit. Find actual OSC 8
-	// terminators here so a reset cannot split a URL into visible text.
+	// Find OSC 8 terminators directly so even long URLs are consumed as one
+	// token without buffering their contents in the parser.
 	if strings.HasPrefix(str, escapeStartConcealOSI) {
 		for idx := len(escapeStartConcealOSI); idx < len(str); idx++ {
 			if str[idx] == '\a' {

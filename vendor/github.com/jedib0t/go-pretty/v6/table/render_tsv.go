@@ -58,7 +58,7 @@ func (t *Table) tsvRenderRow(out *strings.Builder, row rowStr, hint renderHint) 
 		if colIdx < len(row) {
 			col = row[colIdx]
 		}
-		if strings.ContainsAny(col, "\t\n\"") || strings.Contains(col, "    ") {
+		if strings.ContainsAny(col, "\t\r\n\"") || strings.Contains(col, "    ") {
 			col = strings.ReplaceAll(col, "\"", "\"\"") // fix double-quotes
 			fmt.Fprintf(out, "\"%s\"", col)
 		} else {

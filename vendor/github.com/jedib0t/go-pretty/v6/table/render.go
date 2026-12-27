@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/jedib0t/go-pretty/v6/text"
 )
@@ -236,9 +235,11 @@ func (t *Table) renderLineContents(out *strings.Builder, row rowStr, hint render
 func (t *Table) renderLineMergeOutputs(out *strings.Builder, outLine *strings.Builder) {
 	outLineStr := outLine.String()
 	if text.StringWidthWithoutEscSequences(outLineStr) > t.style.Size.WidthMax {
-		trimLength := t.style.Size.WidthMax - utf8.RuneCountInString(t.style.Box.UnfinishedRow)
+		trimLength := t.style.Size.WidthMax - text.StringWidthWithoutEscSequences(t.style.Box.UnfinishedRow)
 		if trimLength > 0 {
-			out.WriteString(text.Trim(outLineStr, trimLength))
+			// a wide character that does not fit leaves a column unused; fill it to
+			// keep the unfinished row marker aligned with the other lines
+			out.WriteString(text.Pad(text.Trim(outLineStr, trimLength), trimLength, ' '))
 			out.WriteString(t.style.Box.UnfinishedRow)
 		}
 	} else {
@@ -303,6 +304,15 @@ func (t *Table) renderRow(out *strings.Builder, row rowStr, hint renderHint) {
 		// so that vertical merges are worked out for the new page
 		if t.pendingPageBreak && hint.isRegularRow() {
 			t.renderPageBreak(out)
+		}
+
+		// a row that begins a page cannot merge into the row above on any of
+		// its lines, and not just on the first one; header and footer rows are
+		// left out as a page break in the middle of a row renders them from
+		// within that row
+		if hint.isRegularRow() {
+			t.rowAtPageTop = t.firstRowOfPage
+			defer func() { t.rowAtPageTop = false }()
 		}
 
 		// fit every column into the allowedColumnLength/maxColumnLength limit
@@ -376,7 +386,7 @@ func (t *Table) renderRows(out *strings.Builder, rows []rowStr, hint renderHint)
 		hint.rowGroupSize = groupEnd - rowIdx
 		t.renderRow(out, row, hint)
 
-		if t.shouldSeparateRows(rowIdx, len(rows)) {
+		if t.shouldSeparateRows(rowIdx, len(rows), hint) {
 			hintSep := hint
 			hintSep.isFirstRow = false
 			hintSep.isSeparatorRow = true

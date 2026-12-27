@@ -2,10 +2,7 @@ package table
 
 import (
 	"fmt"
-	"math"
-	"math/big"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
@@ -101,7 +98,7 @@ func (t *Table) parseFilterBy(filterBy []FilterBy) []FilterBy {
 				Name:          filter.Name,
 				Number:        colNum,
 				Operator:      filter.Operator,
-				Value:         filter.Value,
+				Value:         prepareFilterValue(filter),
 				IgnoreCase:    filter.IgnoreCase,
 				CustomFilter:  filter.CustomFilter,
 				compiledRegex: compileFilterRegex(filter),
@@ -109,6 +106,17 @@ func (t *Table) parseFilterBy(filterBy []FilterBy) []FilterBy {
 		}
 	}
 	return resFilterBy
+}
+
+// prepareFilterValue parses each numeric threshold once for all rows.
+func prepareFilterValue(filter FilterBy) interface{} {
+	if filter.CustomFilter == nil {
+		switch filter.Operator {
+		case GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual:
+			return parseFilterNumber(filter.Value)
+		}
+	}
+	return filter.Value
 }
 
 func (t *Table) matchesFiltersRaw(row Row, filters []FilterBy) bool {
@@ -178,50 +186,38 @@ func (t *Table) compareEqual(cellValue string, filterValue interface{}, ignoreCa
 	return cellValue == filterStr
 }
 
+// filterNumber keeps the original text to break float64 ties.
+type filterNumber struct {
+	text  string
+	value float64
+	valid bool
+}
+
+func parseFilterNumber(v interface{}) filterNumber {
+	if n, ok := v.(filterNumber); ok {
+		return n
+	}
+	// Use the same printed form as the cell, including for float32 values.
+	text := fmt.Sprint(v)
+	value, valid := parseNumber(text)
+	return filterNumber{text, value, valid}
+}
+
 func (t *Table) compareNumeric(cellValue string, filterValue interface{}, compareFunc func(float64, float64) bool) bool {
-	cellNum, cellErr := strconv.ParseFloat(cellValue, 64)
-	if cellErr != nil {
+	cellNum, ok := parseNumber(cellValue)
+	if !ok {
 		return false
 	}
-
-	var filterNum float64
-	switch v := filterValue.(type) {
-	case int:
-		filterNum = float64(v)
-	case int64:
-		filterNum = float64(v)
-	case float64:
-		filterNum = v
-	case float32:
-		filterNum = float64(v)
-	case string:
-		var err error
-		filterNum, err = strconv.ParseFloat(v, 64)
-		if err != nil {
-			return false
-		}
-	default:
-		// Try to convert to string and parse
-		filterStr := fmt.Sprint(filterValue)
-		var err error
-		filterNum, err = strconv.ParseFloat(filterStr, 64)
-		if err != nil {
-			return false
-		}
+	threshold := parseFilterNumber(filterValue)
+	if !threshold.valid {
+		return false
 	}
-
-	if math.Abs(cellNum) < 1<<53 && math.Abs(filterNum) < 1<<53 {
-		return compareFunc(cellNum, filterNum)
+	if cellNum != threshold.value || cellValue == threshold.text {
+		return compareFunc(cellNum, threshold.value)
 	}
-
-	cellInt, cellIsInt := new(big.Int).SetString(cellValue, 10)
-	filterInt, filterIsInt := new(big.Int).SetString(fmt.Sprint(filterValue), 10)
-	if cellIsInt && filterIsInt {
-		// Compare integers exactly, then apply the ordering predicate to the sign.
-		return compareFunc(float64(cellInt.Cmp(filterInt)), 0)
-	}
-
-	return compareFunc(cellNum, filterNum)
+	// Resolve float64 ties the same way as numeric sorting.
+	cmp := compareNumbers(cellNum, threshold.value, cellValue, threshold.text)
+	return compareFunc(float64(cmp), 0)
 }
 
 func (t *Table) compareContains(cellValue string, filterValue interface{}, ignoreCase bool) bool {
@@ -249,16 +245,13 @@ func (t *Table) compareEndsWith(cellValue string, filterValue interface{}, ignor
 }
 
 func (t *Table) compareRegexMatch(cellValue string, filter FilterBy) bool {
-	pattern := filter.compiledRegex
-	if pattern == nil {
-		pattern = compileFilterRegex(filter)
-	}
-	if pattern == nil {
-		// If regex compilation fails, fall back to simple string matching
+	// parseFilterBy already tried to compile the pattern. A nil result
+	// means the pattern is invalid, so compare it literally for every row.
+	if filter.compiledRegex == nil {
 		return t.compareEqual(cellValue, filter.Value, filter.IgnoreCase)
 	}
 
-	return pattern.MatchString(cellValue)
+	return filter.compiledRegex.MatchString(cellValue)
 }
 
 // compileFilterRegex compiles the pattern for a RegexMatch/RegexNotMatch

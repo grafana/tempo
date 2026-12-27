@@ -150,11 +150,9 @@ func justifyText(text string, textLength int, maxLength int) string {
 
 	// get the number of spaces to insert into the text
 	numSpacesNeeded := maxLength - textLength + numSpaces
-	if numSpacesNeeded < 0 {
-		// textLength (display-width) exceeds maxLength; this can happen
-		// when the cell contains wide Unicode characters (e.g. CJK) whose
-		// display width is greater than their rune count. Return the text
-		// as-is; truncation is the caller's responsibility.
+	if numSpacesNeeded < len(words)-1 {
+		// Keep at least one space between words. If they cannot fit,
+		// leave truncation to the caller.
 		return text
 	}
 	numSpacesNeededBetweenWords := 0
