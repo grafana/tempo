@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: metrics-generator
+note: Span-metrics dimension mappings now also pick up spans that already carry the target attribute (e.g. `http.response.status_code` when mapping `http.status_code` to `http_response_status_code`).
+issues: []
+subtext:
+user: AT1URI

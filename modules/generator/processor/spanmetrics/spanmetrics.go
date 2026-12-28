@@ -217,6 +217,23 @@ func (p *Processor) aggregateMetricsForSpan(svcName string, jobName string, inst
 				}
 			}
 		}
+		if values == "" {
+			// Fall back to an attribute that already carries the target
+			// name, e.g. mapping http.status_code -> http_response_status_code
+			// should also pick up spans that only have
+			// http.response.status_code.
+			for _, attrs := range [][]*v1_common.KeyValue{rs.Attributes, span.Attributes} {
+				for _, kv := range attrs {
+					if validation.SanitizeLabelName(kv.Key) == p.dimensionMappingLabels[i] {
+						values = tempo_util.StringifyAnyValue(kv.Value)
+						break
+					}
+				}
+				if values != "" {
+					break
+				}
+			}
+		}
 		builder.Add(p.dimensionMappingLabels[i], values)
 	}
 
