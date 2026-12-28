@@ -37,32 +37,32 @@ func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WaveP
 
 	go func() {
 		var (
-			delivery sync.WaitGroup // responses that are being delivered
-			observe  sync.Mutex     // serializes planner calls, except Inspect
-			failure  error          // first error, guarded by observe
-			finished bool           // Done was called, guarded by observe
+			delivery  sync.WaitGroup // responses that are being delivered
+			plannerMu sync.Mutex     // serializes planner calls, except Inspect
+			firstErr  error          // guarded by plannerMu
+			finished  bool           // Done was called, guarded by plannerMu
 		)
 		// fail sends err to the consumer and keeps the first error for Done
 		fail := func(err error) {
 			asyncResp.SendError(err)
-			observe.Lock()
-			defer observe.Unlock()
-			failure = cmp.Or(failure, err)
+			plannerMu.Lock()
+			defer plannerMu.Unlock()
+			firstErr = cmp.Or(firstErr, err)
 		}
 		defer func() {
-			observe.Lock()
+			plannerMu.Lock()
 			finished = true
-			planner.Done(cmp.Or(failure, ctx.Err()))
-			observe.Unlock()
+			planner.Done(cmp.Or(firstErr, ctx.Err()))
+			plannerMu.Unlock()
 
 			delivery.Wait()
 			asyncResp.SendComplete()
 		}()
 
 		for ctx.Err() == nil {
-			observe.Lock()
+			plannerMu.Lock()
 			wave, err := planner.NextWave()
-			observe.Unlock()
+			plannerMu.Unlock()
 			if err != nil {
 				fail(err)
 				return
@@ -71,19 +71,19 @@ func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WaveP
 				return
 			}
 
-			// limits the requests in flight, a request leaves once it is observed
-			observed := newWaitGroup(concurrentReqs)
+			// limits the requests in flight; a slot is freed once its response is observed
+			slots := newWaitGroup(concurrentReqs)
 			for _, req := range wave {
 				if err := req.Context().Err(); err != nil {
 					fail(err)
-					observed.Wait()
+					slots.Wait()
 					return
 				}
 
-				observed.Add(1) // waits for a free slot
+				slots.Add(1) // waits for a free slot
 				if ctx.Err() != nil {
-					observed.Done()
-					observed.Wait()
+					slots.Done()
+					slots.Wait()
 					return
 				}
 
@@ -91,9 +91,9 @@ func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WaveP
 				go func(req Request) {
 					defer delivery.Done()
 
-					// observe before delivery, so a slow consumer doesn't delay the next wave
-					observedDone := sync.OnceFunc(observed.Done)
-					defer observedDone()
+					// released before delivery, so a slow consumer doesn't delay the next wave
+					releaseSlot := sync.OnceFunc(slots.Done)
+					defer releaseSlot()
 
 					resps, err := next.RoundTrip(req)
 					if err != nil {
@@ -111,12 +111,12 @@ func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WaveP
 						if resp != nil {
 							summary := planner.Inspect(req, resp)
 
-							observe.Lock()
+							plannerMu.Lock()
 							if !finished {
 								planner.Observe(summary)
 							}
-							observe.Unlock()
-							observedDone()
+							plannerMu.Unlock()
+							releaseSlot()
 
 							asyncResp.Send(ctx, NewAsyncResponse(resp))
 						}
@@ -128,11 +128,11 @@ func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WaveP
 				}(req)
 			}
 
-			observed.Wait()
+			slots.Wait()
 
-			observe.Lock()
-			stop := failure != nil
-			observe.Unlock()
+			plannerMu.Lock()
+			stop := firstErr != nil
+			plannerMu.Unlock()
 			if stop {
 				return
 			}
