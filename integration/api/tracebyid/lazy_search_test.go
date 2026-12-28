@@ -59,8 +59,8 @@ func TestLazySearch(t *testing.T) {
 			))
 			require.NoError(t, frontend.WaitSumMetricsWithOptions(
 				e2e.GreaterOrEqual(1),
-				[]string{"tempo_query_frontend_trace_by_id_lazy_waves_count"},
-				e2e.WaitMissingMetrics,
+				[]string{"tempo_query_frontend_trace_by_id_lazy_waves"},
+				e2e.WithMetricCount,
 			))
 		})
 	})
