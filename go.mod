@@ -36,7 +36,7 @@ require (
 	github.com/grafana/gomemcache v0.0.0-20261209153048-c4870ffb8c19
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4
 	github.com/jaegertracing/jaeger-idl v0.14.0
-	github.com/jedib0t/go-pretty/v6 v6.9.6
+	github.com/jedib0t/go-pretty/v6 v6.10.0
 	github.com/jsternberg/zap-logfmt v1.3.0
 	github.com/klauspost/compress v1.21.0
 	github.com/mark3labs/mcp-go v1.10.0

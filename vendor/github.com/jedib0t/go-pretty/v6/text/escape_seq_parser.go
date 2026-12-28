@@ -77,9 +77,9 @@ const (
 	escapeStartRunePM  = '^'
 	escapeStartRuneAPC = '_'
 
-	// escSeqMaxLength bounds the accumulated escape sequence; real terminals
-	// cap sequences in the low KBs, and anything longer here is most likely
-	// malformed input that would otherwise grow the buffer without limit
+	// escSeqMaxLength bounds the accumulated escape sequence. Longer OSC 8
+	// URLs are consumed without retaining their full payload; other oversized
+	// sequences are discarded.
 	escSeqMaxLength = 2048
 )
 
@@ -261,13 +261,20 @@ func (s *EscSeqParser) ParseRune(char rune) bool {
 	}
 
 	s.escapeSeq = utf8.AppendRune(s.escapeSeq, char)
-	if len(s.escapeSeq) > escSeqMaxLength {
+	if len(s.escapeSeq) > escSeqMaxLength && !bytes.HasPrefix(s.escapeSeq, []byte(escapeStartConcealOSI)) {
 		// abort on absurdly long (most likely malformed/unterminated)
 		// sequences instead of accumulating them without limit
 		s.Reset()
 	} else if s.isEscapeStopRune(char) {
 		s.parseEscapeSeq()
 		s.Reset()
+	} else if len(s.escapeSeq) > escSeqMaxLength {
+		// Hyperlink URLs may exceed the buffer limit. Their contents carry no
+		// attributes, so retain only the OSC 8 prefix and the last rune: the
+		// prefix identifies the command, and a final ESC may begin its ST.
+		_, lastRuneLen := utf8.DecodeLastRune(s.escapeSeq)
+		lastRune := s.escapeSeq[len(s.escapeSeq)-lastRuneLen:]
+		s.escapeSeq = append(s.escapeSeq[:len(escapeStartConcealOSI)], lastRune...)
 	}
 	return true
 }

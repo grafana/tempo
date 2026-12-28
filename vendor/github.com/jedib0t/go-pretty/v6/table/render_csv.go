@@ -45,7 +45,7 @@ func (t *Table) csvEscapeDoubleQuotes(str string) string {
 // to be read back as-is. A lone empty field is quoted as CSV readers would
 // otherwise skip its record as a blank line.
 func (t *Table) csvNeedsQuotes(str string) bool {
-	return strings.ContainsAny(str, "\",\n") ||
+	return strings.ContainsAny(str, "\",\r\n") ||
 		(str == "" && t.numColumns == 1 && !t.autoIndex)
 }
 
