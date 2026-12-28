@@ -852,22 +852,45 @@ func TestLazyTraceIDPlannerResponseOrder(t *testing.T) {
 }
 
 func TestLazyTraceIDPlannerCapsTrackedSpans(t *testing.T) {
-	run := newPlanRun(t, []*backend.BlockMeta{planBlock("5h", 5*time.Hour, time.Hour), planBlock("700h", 700*time.Hour, time.Hour)}, 5)
+	hit := func(spanIDs [][8]byte) lazySummary {
+		return lazySummary{hit: true, from: planNow.Add(-6 * time.Hour), spanIDs: spanIDs}
+	}
 
-	run.planner.Observe(lazySummary{hit: true, from: planNow.Add(-6 * time.Hour), spanIDs: ids(0, lazyMaxTrackedSpans)})
-	require.False(t, run.planner.unknown)
-	run.planner.Observe(lazySummary{hit: true, from: planNow.Add(-6 * time.Hour), spanIDs: ids(lazyMaxTrackedSpans, 1)})
-	require.True(t, run.planner.unknown)
-	require.True(t, run.planner.hasOrphans())
-	require.Nil(t, run.planner.seen)
-	require.Nil(t, run.planner.pending)
+	tcs := []struct {
+		name        string
+		summaries   []lazySummary
+		wantUnknown bool
+	}{
+		{name: "spans up to the cap", summaries: []lazySummary{hit(ids(0, lazyMaxTrackedSpans))}},
+		{name: "spans found by two jobs count once", summaries: []lazySummary{hit(ids(0, lazyMaxTrackedSpans)), hit(ids(0, lazyMaxTrackedSpans))}},
+		{name: "one span more than the cap", summaries: []lazySummary{hit(ids(0, lazyMaxTrackedSpans)), hit(ids(lazyMaxTrackedSpans, 1))}, wantUnknown: true},
+		{name: "one response with more spans than the cap", summaries: []lazySummary{hit(ids(0, lazyMaxTrackedSpans+1))}, wantUnknown: true},
+	}
 
-	reqs, err := run.planner.NextWave()
-	require.NoError(t, err)
-	require.NotEmpty(t, reqs)
-	reqs, err = run.planner.NextWave()
-	require.NoError(t, err)
-	require.NotEmpty(t, reqs)
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newPlanRun(t, []*backend.BlockMeta{planBlock("5h", 5*time.Hour, time.Hour), planBlock("700h", 700*time.Hour, time.Hour)}, 5)
+			for _, s := range tc.summaries {
+				run.planner.Observe(s)
+			}
+
+			require.Equal(t, tc.wantUnknown, run.planner.unknown)
+			if !tc.wantUnknown {
+				require.Len(t, run.planner.seen, lazyMaxTrackedSpans)
+				return
+			}
+			require.True(t, run.planner.hasOrphans())
+			require.Nil(t, run.planner.seen)
+			require.Nil(t, run.planner.pending)
+
+			reqs, err := run.planner.NextWave()
+			require.NoError(t, err)
+			require.NotEmpty(t, reqs)
+			reqs, err = run.planner.NextWave()
+			require.NoError(t, err)
+			require.NotEmpty(t, reqs)
+		})
+	}
 }
 
 func ids(from, n int) [][8]byte {

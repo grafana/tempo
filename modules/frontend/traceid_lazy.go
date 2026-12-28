@@ -24,7 +24,7 @@ const (
 	// lazyInitialWindowFactor times the safety window is how far back the first wave reaches.
 	lazyInitialWindowFactor = 1.5
 
-	// lazyMaxTrackedSpans caps the span ids tracked per request. Bigger traces are searched in full.
+	// lazyMaxTrackedSpans caps the distinct span ids tracked per query. Bigger traces are searched in full.
 	lazyMaxTrackedSpans = 100_000
 
 	// lazyMaxWindow is the largest window, about 146 years. It covers all blocks.
@@ -224,7 +224,7 @@ func (p *lazyTraceIDPlanner) Observe(s lazySummary) {
 	}
 	p.hit = true
 
-	if s.unknown || len(p.seen)+len(p.pending)+len(s.spanIDs) > lazyMaxTrackedSpans {
+	if s.unknown || len(s.spanIDs) > lazyMaxTrackedSpans {
 		p.setUnknown()
 	}
 	if p.unknown {
@@ -240,6 +240,12 @@ func (p *lazyTraceIDPlanner) Observe(s lazySummary) {
 		if _, ok := p.seen[id]; !ok {
 			p.pending[id] = struct{}{}
 		}
+	}
+
+	// checked after the insert, so spans found by several jobs count once. pending is never larger
+	// than seen.
+	if len(p.seen) > lazyMaxTrackedSpans {
+		p.setUnknown()
 	}
 }
 
