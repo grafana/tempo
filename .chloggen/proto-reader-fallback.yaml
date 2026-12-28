@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: api
+note: Prevent a panic when parsing protobuf requests from readers that return a nil buffer.
+issues: []
+user: loglapa
