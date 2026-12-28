@@ -82,6 +82,58 @@ func TestStringifyAnyValue(t *testing.T) {
 			},
 			expected: "{key:value}",
 		},
+		{
+			name:     "nil any value",
+			v:        nil,
+			expected: "",
+		},
+		{
+			name: "nil inner array",
+			v: &v1common.AnyValue{
+				Value: &v1common.AnyValue_ArrayValue{},
+			},
+			expected: "[]",
+		},
+		{
+			name: "array with nil element",
+			v: &v1common.AnyValue{
+				Value: &v1common.AnyValue_ArrayValue{
+					ArrayValue: &v1common.ArrayValue{
+						Values: []*v1common.AnyValue{nil},
+					},
+				},
+			},
+			expected: "[]",
+		},
+		{
+			name: "nil inner kvlist",
+			v: &v1common.AnyValue{
+				Value: &v1common.AnyValue_KvlistValue{},
+			},
+			expected: "{}",
+		},
+		{
+			name: "kvlist with nil entry",
+			v: &v1common.AnyValue{
+				Value: &v1common.AnyValue_KvlistValue{
+					KvlistValue: &v1common.KeyValueList{
+						Values: []*v1common.KeyValue{nil},
+					},
+				},
+			},
+			expected: "{}",
+		},
+		{
+			name: "kvlist with nil value",
+			v: &v1common.AnyValue{
+				Value: &v1common.AnyValue_KvlistValue{
+					KvlistValue: &v1common.KeyValueList{
+						Values: []*v1common.KeyValue{{Key: "key"}},
+					},
+				},
+			},
+			expected: "{key:}",
+		},
 	}
 
 	for _, tc := range testCases {
