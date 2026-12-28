@@ -1557,6 +1557,50 @@ func TestSpanMetricsDimensionMappingTargetAttribute(t *testing.T) {
 	assert.Equal(t, 2.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls))
 }
 
+func TestSpanMetricsDimensionMappingTargetAttributeIntrinsicCollision(t *testing.T) {
+	testRegistry := registry.NewTestRegistry()
+	filteredSpansCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "filtered", "span-metrics")
+	invalidUTF8SpanLabelsCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "invalid_utf8", "span-metrics")
+
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", nil)
+	cfg.IntrinsicDimensions.SpanKind = false
+	// Mapping name collides with the intrinsic status_code dimension, so
+	// the emitted label is __status_code. The fallback must still match a
+	// span attribute named status_code.
+	cfg.DimensionMappings = []sharedconfig.DimensionMappings{
+		{
+			Name:        "status_code",
+			SourceLabel: []string{"http.status_code"},
+			Join:        "",
+		},
+	}
+
+	p, err := New(cfg, testRegistry, filteredSpansCounter, invalidUTF8SpanLabelsCounter)
+	require.NoError(t, err)
+	defer p.Shutdown(context.Background())
+
+	batch := test.MakeBatch(1, nil)
+	for _, ss := range batch.ScopeSpans {
+		for _, s := range ss.Spans {
+			s.Attributes = append(s.Attributes, &common_v1.KeyValue{
+				Key:   "status_code",
+				Value: &common_v1.AnyValue{Value: &common_v1.AnyValue_IntValue{IntValue: 200}},
+			})
+		}
+	}
+
+	p.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: []*trace_v1.ResourceSpans{batch}})
+
+	lbls := labels.FromMap(map[string]string{
+		"service":       "test-service",
+		"span_name":     "test",
+		"status_code":   "STATUS_CODE_OK",
+		"__status_code": "200",
+	})
+	assert.Equal(t, 1.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls))
+}
+
 func TestSpanMetricsDimensionMappingMissingLabels(t *testing.T) {
 	testRegistry := registry.NewTestRegistry()
 	filteredSpansCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "filtered", "span-metrics")

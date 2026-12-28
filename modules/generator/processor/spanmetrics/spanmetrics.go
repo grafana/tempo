@@ -47,7 +47,10 @@ type Processor struct {
 	targetInfoExcluded     map[string]struct{}
 	dimensionLabels        []string
 	dimensionMappingLabels []string
-	usesSpanMultiplier     bool
+	// Sanitized mapping names without the __ collision prefix, used to
+	// match fallback attributes carrying the target name.
+	dimensionMappingTargets []string
+	usesSpanMultiplier      bool
 
 	// for testing
 	now func() time.Time
@@ -85,22 +88,25 @@ func New(cfg Config, reg registry.Registry, filteredSpansCounter, invalidUTF8Cou
 	}
 
 	dimensionMappingLabels := make([]string, len(cfg.DimensionMappings))
+	dimensionMappingTargets := make([]string, len(cfg.DimensionMappings))
 	for i, m := range cfg.DimensionMappings {
 		dimensionMappingLabels[i] = validation.SanitizeLabelNameWithCollisions(m.Name, validation.SupportedIntrinsicDimensionsSet, c.Get)
+		dimensionMappingTargets[i] = validation.SanitizeLabelName(m.Name)
 	}
 
 	p := &Processor{
-		Cfg:                    cfg,
-		registry:               reg,
-		spanMetricsTargetInfo:  reg.NewGauge(targetInfo),
-		now:                    time.Now,
-		filteredSpansCounter:   filteredSpansCounter,
-		invalidUTF8Counter:     invalidUTF8Counter,
-		sanitizeCache:          c,
-		targetInfoExcluded:     excludedDimensionsSet(cfg.TargetInfoExcludedDimensions),
-		dimensionLabels:        dimensionLabels,
-		dimensionMappingLabels: dimensionMappingLabels,
-		usesSpanMultiplier:     cfg.SpanMultiplierKey != "" || cfg.EnableTraceStateSpanMultiplier,
+		Cfg:                     cfg,
+		registry:                reg,
+		spanMetricsTargetInfo:   reg.NewGauge(targetInfo),
+		now:                     time.Now,
+		filteredSpansCounter:    filteredSpansCounter,
+		invalidUTF8Counter:      invalidUTF8Counter,
+		sanitizeCache:           c,
+		targetInfoExcluded:      excludedDimensionsSet(cfg.TargetInfoExcludedDimensions),
+		dimensionLabels:         dimensionLabels,
+		dimensionMappingLabels:  dimensionMappingLabels,
+		dimensionMappingTargets: dimensionMappingTargets,
+		usesSpanMultiplier:      cfg.SpanMultiplierKey != "" || cfg.EnableTraceStateSpanMultiplier,
 	}
 
 	if cfg.Subprocessors[Latency] {
@@ -224,7 +230,7 @@ func (p *Processor) aggregateMetricsForSpan(svcName string, jobName string, inst
 			// http.response.status_code.
 			for _, attrs := range [][]*v1_common.KeyValue{rs.Attributes, span.Attributes} {
 				for _, kv := range attrs {
-					if validation.SanitizeLabelName(kv.Key) == p.dimensionMappingLabels[i] {
+					if validation.SanitizeLabelName(kv.Key) == p.dimensionMappingTargets[i] {
 						values = tempo_util.StringifyAnyValue(kv.Value)
 						break
 					}
