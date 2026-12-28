@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/tempo/v3/integration/util"
-	tempoUtil "github.com/grafana/tempo/v3/pkg/util"
 	"github.com/grafana/tempo/v3/pkg/util/test"
 )
 
@@ -47,7 +46,7 @@ func TestLazySearch(t *testing.T) {
 
 		t.Run("trace that doesn't exist is not found", func(t *testing.T) {
 			_, err := client.QueryTrace(hex.EncodeToString([]byte{0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00}))
-			require.ErrorIs(t, err, tempoUtil.ErrTraceNotFound)
+			require.ErrorContains(t, err, "response: 404")
 		})
 
 		t.Run("the frontend searched lazily", func(t *testing.T) {
