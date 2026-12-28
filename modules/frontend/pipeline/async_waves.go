@@ -56,6 +56,10 @@ func NewAsyncWaves[S any](ctx context.Context, concurrentReqs int, planner WaveP
 			plannerMu.Unlock()
 
 			delivery.Wait()
+			// a cancelled query can be incomplete without a failed request
+			if err := ctx.Err(); err != nil {
+				asyncResp.SendError(err)
+			}
 			asyncResp.SendComplete()
 		}()
 

@@ -290,3 +290,43 @@ func TestAsyncWavesStopsWhenContextIsCancelledWhileWaitingForASlot(t *testing.T)
 	require.ErrorIs(t, doneErr, context.Canceled)
 	require.Equal(t, int32(1), calls.Load())
 }
+
+func TestAsyncWavesSendsContextErrorWhenCancelledAfterAResponse(t *testing.T) {
+	tests := []struct {
+		name           string
+		waves          []int // requests per wave
+		concurrentReqs int
+	}{
+		{name: "between waves", waves: []int{1, 1}},
+		{name: "while waiting for a slot", waves: []int{2}, concurrentReqs: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			planner := &fakePlanner{inspect: func(Request, combiner.PipelineResponse) { cancel() }}
+			for _, n := range tt.waves {
+				planner.waves = append(planner.waves, newWaveRequests(context.Background(), n))
+			}
+
+			_, err := drain(context.Background(), t, NewAsyncWaves(ctx, tt.concurrentReqs, planner, okRoundTripper("x")))
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
+func TestAsyncWavesSendsContextErrorWhenCancelledDuringDelivery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	planner := &fakePlanner{waves: [][]Request{newWaveRequests(context.Background(), 1)}}
+	resps := NewAsyncWaves(ctx, 0, planner, okRoundTripper("x"))
+
+	_, doneErr := planner.waitDone(t)
+	require.NoError(t, doneErr)
+	cancel()
+
+	_, err := drain(context.Background(), t, resps)
+	require.ErrorIs(t, err, context.Canceled)
+}
