@@ -153,19 +153,12 @@ func (c *NilSyncIterator) next() (RowNumber, *pq.Value, error) {
 		}
 
 		// Read next batch of values if needed
-		if c.currBuf == nil {
-			c.currBuf = syncIteratorPoolGet(c.readSize, 0)
-		}
-
-		if c.currBufN >= len(c.currBuf) || len(c.currBuf) == 0 {
-			c.currBuf = c.currBuf[:cap(c.currBuf)]
-			n, err := c.currValues.ReadValues(c.currBuf)
-			if err != nil && !errors.Is(err, io.EOF) {
+		if c.currBufN >= len(c.currBuf) {
+			ok, err := c.refill()
+			if err != nil {
 				return EmptyRowNumber(), nil, err
 			}
-			c.currBuf = c.currBuf[:n]
-			c.currBufN = 0
-			if n == 0 {
+			if !ok {
 				// This value reader and page are exhausted.
 				c.setPage(nil)
 				continue

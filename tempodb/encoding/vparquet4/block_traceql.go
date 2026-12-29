@@ -1664,7 +1664,7 @@ func (i *mergeSpansetIterator) Close() {
 //                                                            V
 
 func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File, rowGroups []parquet.RowGroup, dc backend.DedicatedColumns) (*spansetIterator, error) {
-	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler)
+	iter, err := createAllIterator(ctx, nil, req.Conditions, req.AllConditions, req.TraceStartTimeUnixNanos, req.TraceEndTimeUnixNanos, rowGroups, pf, dc, false, req.TraceSampler, req.SpanSampler, req.ArrayFetch)
 	if err != nil {
 		return nil, fmt.Errorf("error creating iterator: %w", err)
 	}
@@ -1672,7 +1672,7 @@ func fetch(ctx context.Context, req traceql.FetchSpansRequest, pf *parquet.File,
 	if req.SecondPass != nil {
 		iter = newBridgeIterator(newRebatchIterator(iter), req.SecondPass)
 
-		iter, err = createAllIterator(ctx, iter, req.SecondPassConditions, false, 0, 0, rowGroups, pf, dc, req.SecondPassSelectAll, nil, nil)
+		iter, err = createAllIterator(ctx, iter, req.SecondPassConditions, false, 0, 0, rowGroups, pf, dc, req.SecondPassSelectAll, nil, nil, req.ArrayFetch)
 		if err != nil {
 			return nil, fmt.Errorf("error creating second pass iterator: %w", err)
 		}
@@ -1740,6 +1740,7 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	pf *parquet.File, dc backend.DedicatedColumns, selectAll bool,
 	traceSampler traceql.Sampler,
 	spanSampler traceql.Sampler,
+	arrayFetch bool,
 ) (parquetquery.Iterator, error) {
 	// categorize conditions by scope
 	catConditions, mingledConditions, err := categorizeConditions(conditions)
@@ -1748,6 +1749,9 @@ func createAllIterator(ctx context.Context, primaryIter parquetquery.Iterator, c
 	}
 
 	makeIter := makeIterFunc(ctx, rgs, pf)
+	if arrayFetch {
+		makeIter = makeArrayIterFunc(makeIter)
+	}
 	makeNilIter := makeNilIterFunc(ctx, rgs, pf)
 
 	// Global state

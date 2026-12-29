@@ -127,19 +127,11 @@ func (a *averageOverTimeAggregator) length() int {
 
 func (a *averageOverTimeAggregator) extractConditions(request *FetchSpansRequest) {
 	// For metrics aggregators based on a span attribute we have to include it
-	includeAttribute := a.attr != (Attribute{}) && !request.HasAttribute(a.attr)
-	if includeAttribute {
-		request.SecondPassConditions = append(request.SecondPassConditions, Condition{
-			Attribute: a.attr,
-		})
+	if a.attr != (Attribute{}) {
+		request.fetchForAggregate(a.attr)
 	}
-
 	for _, b := range a.by {
-		if !request.HasAttribute(b) {
-			request.SecondPassConditions = append(request.SecondPassConditions, Condition{
-				Attribute: b,
-			})
-		}
+		request.fetchForAggregate(b)
 	}
 }
 

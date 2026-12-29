@@ -1899,15 +1899,17 @@ func TestQueryRangeCacheName_StableForSameRequest(t *testing.T) {
 		End:   2_000_000_000,
 		Step:  uint64(time.Second),
 	}
-	require.Equal(t, queryRangeCacheName(req), queryRangeCacheName(req))
+	require.Equal(t, queryRangeCacheName(req, false), queryRangeCacheName(req, false))
 
 	other := req
 	other.End = 3_000_000_000
-	require.NotEqual(t, queryRangeCacheName(req), queryRangeCacheName(other))
+	require.NotEqual(t, queryRangeCacheName(req, false), queryRangeCacheName(other, false))
 
 	extrapolated := req
 	extrapolated.Extrapolate = true
-	require.NotEqual(t, queryRangeCacheName(req), queryRangeCacheName(extrapolated))
+	require.NotEqual(t, queryRangeCacheName(req, false), queryRangeCacheName(extrapolated, false))
+
+	require.NotEqual(t, queryRangeCacheName(req, false), queryRangeCacheName(req, true), "array_fetch changes the name")
 }
 
 func findCacheFile(t *testing.T, blockDir string) string {

@@ -168,3 +168,9 @@ func BenchmarkCacheKeyForJob(b *testing.B) {
 		}
 	}
 }
+
+func TestWithArrayFetchSalt(t *testing.T) {
+	require.Equal(t, uint64(42), withArrayFetchSalt(42, false))
+	require.NotEqual(t, uint64(42), withArrayFetchSalt(42, true))
+	require.Zero(t, withArrayFetchSalt(0, true), "0 marks a query as not cacheable")
+}

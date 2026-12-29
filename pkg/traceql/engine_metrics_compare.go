@@ -79,6 +79,13 @@ func (m *MetricsCompare) SetExtrapolate(extrapolate bool) {
 
 func (m *MetricsCompare) extractConditions(request *FetchSpansRequest) {
 	request.SecondPassSelectAll = true
+	// The second pass selects all attributes, but compare() also counts the values fetched by the
+	// first pass, so they must be whole arrays.
+	for i := range request.Conditions {
+		if request.Conditions[i].Attribute.Intrinsic == IntrinsicNone {
+			request.Conditions[i].FetchAllElements = true
+		}
+	}
 	if !request.HasAttribute(IntrinsicSpanStartTimeAttribute) {
 		request.SecondPassConditions = append(request.SecondPassConditions, Condition{Attribute: IntrinsicSpanStartTimeAttribute})
 	}

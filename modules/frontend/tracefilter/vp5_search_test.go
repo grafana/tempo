@@ -30,7 +30,13 @@ import (
 const blockFilterMaxResults = 1_000_000
 
 // buildVp5Block builds and opens an in-memory vparquet5 block from trace. you can query it with searchVp5Block.
-func buildVp5Block(tb testing.TB, trace *tempopb.Trace) common.BackendBlock {
+func buildVp5Block(tb testing.TB, trace *tempopb.Trace, dedicatedColumns ...backend.DedicatedColumn) common.BackendBlock {
+	tb.Helper()
+	return buildBlock(tb, vparquet5.VersionString, trace, dedicatedColumns...)
+}
+
+// buildBlock builds and opens an in-memory block of the given encoding version from trace.
+func buildBlock(tb testing.TB, version string, trace *tempopb.Trace, dedicatedColumns ...backend.DedicatedColumn) common.BackendBlock {
 	tb.Helper()
 	ctx := context.Background()
 
@@ -42,13 +48,14 @@ func buildVp5Block(tb testing.TB, trace *tempopb.Trace) common.BackendBlock {
 	w := backend.NewWriter(be)
 
 	start, end := traceTimeRange(trace)
-	meta := backend.NewBlockMeta("single-tenant", uuid.New(), vparquet5.VersionString)
+	meta := backend.NewBlockMeta("single-tenant", uuid.New(), version)
 	meta.TotalObjects = 1
 	meta.StartTime = start
 	meta.EndTime = end
+	meta.DedicatedColumns = dedicatedColumns
 
 	cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, RowGroupSizeBytes: 100_000_000}
-	enc, err := encoding.FromVersionForWrites(vparquet5.VersionString)
+	enc, err := encoding.FromVersionForWrites(version)
 	require.NoError(tb, err)
 
 	newMeta, err := enc.CreateBlock(ctx, cfg, meta, newSingleTraceIterator(traceID, trace), r, w)

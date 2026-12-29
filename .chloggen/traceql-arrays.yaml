@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: traceql
+note: Fix errors and wrong results of TraceQL queries and tag value lookups on array attributes. Arithmetic on arrays now matches no spans instead of failing.
+issues: []
+subtext: On vParquet5, by() and select() on array attributes in dedicated columns return the whole array instead of single elements. This changes the by() series and compare() values of these attributes, and numeric aggregates skip array values.
+user: stoewer
