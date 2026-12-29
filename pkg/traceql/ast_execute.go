@@ -421,14 +421,12 @@ func (o *BinaryOperation) execute(span Span) (Static, error) {
 	}
 
 	// The attribute has the value of the first fetched event or link, others can still match.
-	if lhsT.isArray() || rhsT.isArray() {
-		match, err := o.matchesAnyEventOrLink(span, lhs, rhs)
-		if err != nil {
-			return NewStaticNil(), err
-		}
-		if match {
-			return StaticTrue, nil
-		}
+	match, err := o.matchesAnyEventOrLink(span, lhs, rhs)
+	if err != nil {
+		return NewStaticNil(), err
+	}
+	if match {
+		return StaticTrue, nil
 	}
 
 	// ensure the resolved types are still valid
@@ -642,9 +640,10 @@ func (o *BinaryOperation) executeOnArrays(lhs, rhs Static) (bool, error) {
 	return matchAll, nil
 }
 
-// matchesAnyEventOrLink returns whether an array attribute of an event or link matches a literal on any event
-// or link of the span. Storage returns whole arrays, so the first one can fail a condition that a later one
-// passes. Each condition is checked on its own, different conditions can match on different events.
+// matchesAnyEventOrLink returns whether an attribute of an event or link matches a literal on any event or
+// link of the span, if at least one of them has an array. The first one can fail a condition that a later one
+// passes. Each condition is checked on its own, different conditions can match on different events. Attributes
+// with only scalars return false, for them only the first value counts.
 func (o *BinaryOperation) matchesAnyEventOrLink(span Span, lhs, rhs Static) (bool, error) {
 	if !o.Op.isBoolean() {
 		return false, nil
@@ -662,18 +661,29 @@ func (o *BinaryOperation) matchesAnyEventOrLink(span Span, lhs, rhs Static) (boo
 	if attr.Scope != AttributeScopeEvent && attr.Scope != AttributeScopeLink {
 		return false, nil
 	}
-	if _, ok := literal.(Static); !ok || !value.Type.isArray() {
+	if _, ok := literal.(Static); !ok {
 		return false, nil
+	}
+	if !value.Type.isArray() {
+		// the caller handles a scalar that matches or fails with an error, no need to look at other values
+		if match, err := o.executeOnArrays(lhs, rhs); match || err != nil {
+			return false, nil
+		}
 	}
 
 	// the closure moves its variables to the heap: copy the operands, so that returning early doesn't allocate
 	var (
 		want, l, r = attr, lhs, rhs
+		anyArray   = value.Type.isArray()
 		match      bool
 		err        error
 	)
 	span.AllAttributesFunc(func(a Attribute, v Static) {
-		if match || err != nil || a != want {
+		if err != nil || a != want {
+			return
+		}
+		anyArray = anyArray || v.Type.isArray()
+		if match {
 			return
 		}
 		if attrOnLeft {
@@ -683,7 +693,7 @@ func (o *BinaryOperation) matchesAnyEventOrLink(span Span, lhs, rhs Static) (boo
 		}
 		match, err = o.executeOnArrays(l, r)
 	})
-	return match, err
+	return match && anyArray, err
 }
 
 // binOpExecuteScalar executes binary operations on scalar values only. This is used for comparing array elements

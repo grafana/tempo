@@ -1326,12 +1326,14 @@ func TestSpansetOperationEvaluateArrayConditions(t *testing.T) {
 }
 
 func TestBinaryOperationScalarInArrayDoesNotAllocate(t *testing.T) {
-	attr := NewAttribute("foo")
-	op := newBinaryOperation(OpIn, attr, NewStaticStringArray([]string{"a", "b"}))
-	span := &mockSpan{attributes: map[Attribute]Static{attr: NewStaticString("b")}}
-	require.Zero(t, testing.AllocsPerRun(100, func() {
-		_, _ = op.execute(span)
-	}))
+	for _, scope := range []AttributeScope{AttributeScopeNone, AttributeScopeEvent} {
+		attr := NewScopedAttribute(scope, false, "foo")
+		op := newBinaryOperation(OpIn, attr, NewStaticStringArray([]string{"a", "b"}))
+		span := &mockSpan{attributes: map[Attribute]Static{attr: NewStaticString("b")}}
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			_, _ = op.execute(span)
+		}))
+	}
 }
 
 func TestScalarFilterEvaluate(t *testing.T) {
