@@ -231,7 +231,16 @@ func TestArrayAttributeMetricsArrayFetch(t *testing.T) {
 // TestArrayAttributeParityMultipleEvents checks that with array_fetch a condition matches if any event or link
 // of the span passes it, no matter in which order they are.
 func TestArrayAttributeParityMultipleEvents(t *testing.T) {
-	trace, names := makeMultiEventArrayTrace()
+	trace, names := makeMultiEventArrayTrace(
+		[][]string{{"a", "b"}, {"c", "d"}},
+		[][]string{{"c", "d"}, {"a", "b"}},
+		[][]string{{"a", "b"}},
+		[][]string{{"a", "b"}, {"a", "c"}},
+		[][]string{{"a", "b"}, {"c"}},
+		[][]string{{"a"}, {"a", "b"}},
+		[][]string{{"a", "b"}, {}, {"a", "d"}, {"b", "d"}},
+		nil,
+	)
 	dedicated := []backend.DedicatedColumn{{
 		Scope: backend.DedicatedColumnScopeEvent, Name: "dtags", Type: backend.DedicatedColumnTypeString,
 		Options: backend.DedicatedColumnOptions{backend.DedicatedColumnOptionArray},
@@ -280,19 +289,58 @@ func TestArrayAttributeParityMultipleEvents(t *testing.T) {
 
 		for _, spanOnly := range []bool{true, false} {
 			t.Run(fmt.Sprintf("metrics/spanonly=%t/%s", spanOnly, query), func(t *testing.T) {
-				start, end := uint64(999*time.Second), uint64(1001*time.Second)
-				req := &tempopb.QueryRangeRequest{Query: query + " | count_over_time() by (name)", Step: uint64(2 * time.Second), Start: start, End: end, MaxSeries: 100}
-				eval, err := traceql.NewEngine().CompileMetricsQueryRange(req, traceql.WithArrayFetch(true), traceql.WithSpanOnlyFetch(spanOnly))
-				require.NoError(t, err)
-				require.NoError(t, eval.Do(t.Context(), arrayParityFetcher(blocks["block"]), start, end, int(req.MaxSeries)))
-
-				var got []string
-				for _, s := range eval.Results() {
-					got = append(got, s.Labels[0].Value.EncodeToString(false))
-				}
-				sort.Strings(got)
-				require.Equal(t, want, strings.Join(got, ","))
+				require.Equal(t, want, arrayParityMetrics(t, blocks["block"], query, spanOnly))
 			})
+		}
+	}
+}
+
+// TestArrayAttributeConditionsOnDifferentEvents checks that with array_fetch each condition can match on a
+// different event or link of a span with arrays, in any order, and that search and metrics agree. The Filter
+// is bound to one event and can't be compared.
+func TestArrayAttributeConditionsOnDifferentEvents(t *testing.T) {
+	trace, names := makeMultiEventArrayTrace(
+		[][]string{{"a", "b"}, {"c", "d"}}, // A
+		[][]string{{"b"}, {"c", "d"}},      // B
+		[][]string{{"c", "d"}, {"b"}},      // C
+		[][]string{{"b", "d"}},             // D
+		[][]string{{"b"}, {"d"}},           // E, only scalars
+		[][]string{{"d"}, {"b"}},           // F, only scalars
+		[][]string{{"a", "b"}, {"c"}},      // G
+	)
+	dedicated := []backend.DedicatedColumn{{
+		Scope: backend.DedicatedColumnScopeEvent, Name: "dtags", Type: backend.DedicatedColumnTypeString,
+		Options: backend.DedicatedColumnOptions{backend.DedicatedColumnOptionArray},
+	}}
+	blocks := map[string]common.BackendBlock{
+		"block":     buildVp5Block(t, trace, dedicated...),
+		"wal":       buildVp5WALBlock(t, trace, dedicated...),
+		"vp4-block": buildBlock(t, vparquet4.VersionString, trace),
+		"vp4-wal":   buildWALBlock(t, vparquet4.VersionString, trace),
+	}
+
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{`{ %[1]s = "b" && %[1]s = "d" }`, "A,B,C,D"},
+		{`{ %[1]s = "a" && %[1]s = "b" && %[1]s = "c" }`, "A,G"},
+		{`{ "b" = %[1]s && "d" = %[1]s }`, "A,B,C,D"},
+		{`{ %[1]s =~ "b.*" && %[1]s =~ "d.*" }`, "A,B,C,D"},
+		// with only scalars, the first value that passes one of the conditions counts
+		{`{ %[1]s != "x" && %[1]s = "d" }`, "A,B,C,D,F"},
+		{`{ (%[1]s = "b" && name = "nope") || %[1]s = "d" }`, "A,B,C,D,F"},
+	} {
+		for _, attr := range []string{"event.tags", "event.dtags", "link.tags"} {
+			query := fmt.Sprintf(tc.query, attr)
+			for kind, block := range blocks {
+				t.Run(fmt.Sprintf("%s/%s", kind, query), func(t *testing.T) {
+					require.Equal(t, tc.want, arrayParitySearch(t, block, names, query, true))
+					for _, spanOnly := range []bool{true, false} {
+						require.Equal(t, tc.want, arrayParityMetrics(t, block, query, spanOnly), "spanonly=%t", spanOnly)
+					}
+				})
+			}
 		}
 	}
 }
@@ -461,24 +509,16 @@ func makeArrayParityTrace() (*tempopb.Trace, map[string]string) {
 	}}, names
 }
 
-// makeMultiEventArrayTrace returns a trace whose spans have the same attributes on several events and links.
-func makeMultiEventArrayTrace() (*tempopb.Trace, map[string]string) {
+// makeMultiEventArrayTrace returns a trace with one span per element of events. The spans are named A, B and
+// so on, and have the given array attributes on their events and links.
+func makeMultiEventArrayTrace(events ...[][]string) (*tempopb.Trace, map[string]string) {
 	traceID := make([]byte, 16)
 	binary.BigEndian.PutUint64(traceID[8:], 0xAC)
 	base := uint64(1000 * time.Second)
 	names := map[string]string{}
 
 	var spans []*tracev1.Span
-	for i, values := range [][][]string{
-		{{"a", "b"}, {"c", "d"}},
-		{{"c", "d"}, {"a", "b"}},
-		{{"a", "b"}},
-		{{"a", "b"}, {"a", "c"}},
-		{{"a", "b"}, {"c"}},
-		{{"a"}, {"a", "b"}},
-		{{"a", "b"}, {}, {"a", "d"}, {"b", "d"}},
-		{},
-	} {
+	for i, values := range events {
 		id := spanID(uint64(i + 1))
 		name := string(rune('A' + i))
 		names[util.SpanIDToHexString(id)] = name
@@ -525,6 +565,23 @@ func arrayParitySearch(t *testing.T, block common.BackendBlock, names map[string
 		}
 	}
 	return spanNames(names, ids)
+}
+
+// arrayParityMetrics runs query as a metrics query with array_fetch and returns the names of the counted spans.
+func arrayParityMetrics(t *testing.T, block common.BackendBlock, query string, spanOnly bool) string {
+	t.Helper()
+	start, end := uint64(999*time.Second), uint64(1001*time.Second)
+	req := &tempopb.QueryRangeRequest{Query: query + " | count_over_time() by (name)", Step: uint64(2 * time.Second), Start: start, End: end, MaxSeries: 100}
+	eval, err := traceql.NewEngine().CompileMetricsQueryRange(req, traceql.WithArrayFetch(true), traceql.WithSpanOnlyFetch(spanOnly))
+	require.NoError(t, err)
+	require.NoError(t, eval.Do(t.Context(), arrayParityFetcher(block), start, end, int(req.MaxSeries)))
+
+	var names []string
+	for _, s := range eval.Results() {
+		names = append(names, s.Labels[0].Value.EncodeToString(false))
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
 }
 
 // arrayParityFilter runs query with the Filter and returns the names of the matched spans.

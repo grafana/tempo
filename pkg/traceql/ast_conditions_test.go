@@ -391,6 +391,9 @@ func TestRootExpr_extractConditionsFetchAllElements(t *testing.T) {
 		`{ !(span.foo = "a" || span.foo = "b") } | rate()`:                   {"span.foo"},
 		`{ !(span.foo =~ "a" || span.foo =~ "b") } | rate()`:                 {"span.foo"},
 		`{ name != "a" } | rate()`:                                           nil,
+		`{ event.foo = "a" } | rate()`:                                       {"event.foo"},
+		`{ link.foo = "a" } | rate()`:                                        {"link.foo"},
+		`{ event:name = "a" } | rate()`:                                      nil,
 	}
 	for q, want := range tests {
 		t.Run(q, func(t *testing.T) {

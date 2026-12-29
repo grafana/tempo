@@ -120,19 +120,21 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 }
 
 // filterCondition returns the condition that compares a with operand, or one that only fetches a if the
-// fetch layer can't build a predicate for the comparison. A negated operator matches an array only if no
-// element matches, so the engine needs all elements to evaluate it.
+// fetch layer can't build a predicate for the comparison. The engine needs all elements of an array to
+// evaluate negated operators, which match only if no element matches, and to recognize arrays on events and
+// links, see matchesAnyEventOrLink.
 func filterCondition(a Attribute, op Operator, operand Static) Condition {
 	if !op.isBoolean() || (operand.Type == TypeBoolean && (op == OpAnd || op == OpOr)) {
 		return Condition{Attribute: a, Op: OpNone}
 	}
 
 	negated := op == OpNotEqual || op == OpNotRegex || op == OpNotIn || op == OpRegexMatchNone
+	eventOrLink := a.Scope == AttributeScopeEvent || a.Scope == AttributeScopeLink
 	return Condition{
 		Attribute:        a,
 		Op:               op,
 		Operands:         []Static{operand},
-		FetchAllElements: negated && a.Intrinsic == IntrinsicNone,
+		FetchAllElements: (negated || eventOrLink) && a.Intrinsic == IntrinsicNone,
 	}
 }
 

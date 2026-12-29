@@ -25,7 +25,7 @@ type Condition struct {
 	Precision time.Duration
 	// FetchAllElements requests whole array values instead of only the elements that match the
 	// condition. The engine sets it when it needs all elements after filtering, e.g. in by(), compare()
-	// or to evaluate negated operators. FetchSpans honors it only with FetchSpansRequest.ArrayFetch.
+	// or to evaluate negated operators and conditions on events and links. FetchSpans honors it only with FetchSpansRequest.ArrayFetch.
 	// Storage that ignores it returns only the matching elements.
 	FetchAllElements bool
 }
