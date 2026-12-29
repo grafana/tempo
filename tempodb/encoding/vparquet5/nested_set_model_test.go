@@ -152,8 +152,8 @@ func TestAssignNestedSetModelBounds(t *testing.T) {
 					{SpanID: []byte("cccccccc"), ParentSpanID: []byte("bbbbbbbb"), NestedSetLeft: 3, NestedSetRight: 4, ParentID: 2, ChildCount: 0},
 					{SpanID: []byte("dddddddd"), ParentSpanID: []byte("bbbbbbbb"), NestedSetLeft: 5, NestedSetRight: 6, ParentID: 2, ChildCount: 0},
 
-					{SpanID: []byte("eeeeeeee"), ParentSpanID: []byte("xxxxxxxx"), ChildCount: 1}, // <- interrupted
-					{SpanID: []byte("ffffffff"), ParentSpanID: []byte("eeeeeeee"), ChildCount: 0},
+					{SpanID: []byte("eeeeeeee"), ParentSpanID: []byte("xxxxxxxx"), NestedSetLeft: 9, NestedSetRight: 12, ChildCount: 1},
+					{SpanID: []byte("ffffffff"), ParentSpanID: []byte("eeeeeeee"), NestedSetLeft: 10, NestedSetRight: 11, ParentID: 9},
 				},
 			},
 			expectedConnected: false,
@@ -248,10 +248,48 @@ func TestAssignNestedSetModelBounds(t *testing.T) {
 			},
 			expected: [][]Span{
 				{
-					{SpanID: []byte("cccccccc"), ParentSpanID: []byte("bbbbbbbb")},
-					{SpanID: []byte("bbbbbbbb"), ParentSpanID: []byte("aaaaaaaa")},
+					{SpanID: []byte("cccccccc"), ParentSpanID: []byte("bbbbbbbb"), NestedSetLeft: 2, NestedSetRight: 3, ParentID: 1},
+					{SpanID: []byte("bbbbbbbb"), ParentSpanID: []byte("aaaaaaaa"), NestedSetLeft: 1, NestedSetRight: 4, ChildCount: 1},
 				},
 			},
+			expectedConnected: false,
+		},
+		{
+			name: "two gaps with overlapping bounds from earlier fragments",
+			trace: [][]Span{{
+				{SpanID: []byte("dddddddd"), ParentSpanID: []byte("cccccccc"), NestedSetLeft: 1, NestedSetRight: 4, ParentID: 3},
+				{SpanID: []byte("eeeeeeee"), ParentSpanID: []byte("dddddddd"), NestedSetLeft: 2, NestedSetRight: 3, ParentID: 1},
+				{SpanID: []byte("aaaaaaaa")},
+				{SpanID: []byte("bbbbbbbb"), ParentSpanID: []byte("aaaaaaaa")},
+				{SpanID: []byte("gggggggg"), ParentSpanID: []byte("ffffffff"), NestedSetLeft: 1, NestedSetRight: 4},
+				{SpanID: []byte("hhhhhhhh"), ParentSpanID: []byte("gggggggg"), NestedSetLeft: 2, NestedSetRight: 3, ParentID: 1},
+			}},
+			expected: [][]Span{{
+				{SpanID: []byte("aaaaaaaa"), NestedSetLeft: 1, NestedSetRight: 4, ParentID: -1, ChildCount: 1},
+				{SpanID: []byte("bbbbbbbb"), ParentSpanID: []byte("aaaaaaaa"), NestedSetLeft: 2, NestedSetRight: 3, ParentID: 1},
+				{SpanID: []byte("dddddddd"), ParentSpanID: []byte("cccccccc"), NestedSetLeft: 5, NestedSetRight: 8, ChildCount: 1},
+				{SpanID: []byte("eeeeeeee"), ParentSpanID: []byte("dddddddd"), NestedSetLeft: 6, NestedSetRight: 7, ParentID: 5},
+				{SpanID: []byte("gggggggg"), ParentSpanID: []byte("ffffffff"), NestedSetLeft: 9, NestedSetRight: 12, ChildCount: 1},
+				{SpanID: []byte("hhhhhhhh"), ParentSpanID: []byte("gggggggg"), NestedSetLeft: 10, NestedSetRight: 11, ParentID: 9},
+			}},
+			expectedConnected: false,
+		},
+		{
+			name: "fragments form a cycle when combined",
+			trace: [][]Span{{
+				{SpanID: []byte("aaaaaaaa")},
+				{SpanID: []byte("dddddddd"), ParentSpanID: []byte("gggggggg"), NestedSetLeft: 1, NestedSetRight: 6, ChildCount: 1},
+				{SpanID: []byte("eeeeeeee"), ParentSpanID: []byte("dddddddd"), NestedSetLeft: 2, NestedSetRight: 5, ParentID: 1, ChildCount: 1},
+				{SpanID: []byte("ffffffff"), ParentSpanID: []byte("eeeeeeee"), NestedSetLeft: 3, NestedSetRight: 4, ParentID: 2},
+				{SpanID: []byte("gggggggg"), ParentSpanID: []byte("dddddddd"), NestedSetLeft: 1, NestedSetRight: 2},
+			}},
+			expected: [][]Span{{
+				{SpanID: []byte("aaaaaaaa"), NestedSetLeft: 1, NestedSetRight: 2, ParentID: -1},
+				{SpanID: []byte("dddddddd"), ParentSpanID: []byte("gggggggg"), ChildCount: 2},
+				{SpanID: []byte("eeeeeeee"), ParentSpanID: []byte("dddddddd"), ChildCount: 1},
+				{SpanID: []byte("ffffffff"), ParentSpanID: []byte("eeeeeeee")},
+				{SpanID: []byte("gggggggg"), ParentSpanID: []byte("dddddddd"), ChildCount: 1},
+			}},
 			expectedConnected: false,
 		},
 	}

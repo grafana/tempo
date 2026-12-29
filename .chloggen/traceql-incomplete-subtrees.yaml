@@ -1,0 +1,6 @@
+change_type: enhancement
+component: traceql
+note: Preserve structural queries within each connected part of a trace when spans are missing.
+issues: []
+subtext: "In newly written blocks, use `{nestedSetParent = 0}` to find spans with an unresolved parent. Those spans can now have nonzero nested set bounds."
+user: adityareddy-dev

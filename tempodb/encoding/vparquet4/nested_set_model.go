@@ -34,10 +34,10 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 
 	// find root spans and map span IDs to tree nodes
 	var (
-		undoAssignment bool
-		allNodes       = make([]spanNode, 0, spanCount)
-		nodesByID      = make(map[uint64][]*spanNode, spanCount)
-		rootNodes      []*spanNode
+		invalidIDs bool
+		allNodes   = make([]spanNode, 0, spanCount)
+		nodesByID  = make(map[uint64][]*spanNode, spanCount)
+		rootNodes  []*spanNode
 	)
 
 	// initialize ServiceStats (spanCount and errorCount per service)
@@ -49,8 +49,15 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 		for _, ss := range rs.ScopeSpans {
 			serviceStats.SpanCount += uint32(len(ss.Spans))
 
-			for i, s := range ss.Spans {
-				allNodes = append(allNodes, spanNode{span: &ss.Spans[i]})
+			for i := range ss.Spans {
+				s := &ss.Spans[i]
+				// Compaction can combine previously numbered fragments. Clear stale
+				// bounds even for spans we won't visit, such as those in a cycle.
+				s.NestedSetLeft = 0
+				s.NestedSetRight = 0
+				s.ParentID = 0
+
+				allNodes = append(allNodes, spanNode{span: s})
 				node := &allNodes[len(allNodes)-1]
 
 				if s.IsRoot() {
@@ -63,7 +70,7 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 					nodes = append(nodes, node)
 					nodesByID[id] = nodes
 					if len(nodes) > 2 {
-						undoAssignment = true
+						invalidIDs = true
 					}
 				} else {
 					nodesByID[id] = []*spanNode{node}
@@ -78,31 +85,22 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 		trace.ServiceStats[rs.Resource.ServiceName] = serviceStats
 	}
 
-	// check preconditions before assignment
-	if len(rootNodes) == 0 {
-		return false
-	}
-	if undoAssignment {
-		for _, nodes := range nodesByID {
-			for _, n := range nodes {
-				n.span.NestedSetLeft = 0
-				n.span.NestedSetRight = 0
-				n.span.ParentID = 0
-			}
-		}
-		// this trace has over 2 spans with the same span id. the data is invalid and therefore we are preferring "false",
-		// but semantically it's different then detecting a disconnected graph
+	if invalidIDs {
 		return false
 	}
 
-	connected := true
+	connected := len(rootNodes) > 0
 	// build the tree
 	for i := range allNodes {
 		node := &allNodes[i]
 		parent := findParentNodeInMap(nodesByID, node)
 		if parent == nil {
-			// if we find a node without a parent that's not root, it's not a connected graph
-			if !node.span.IsRoot() {
+			if node.span.IsRoot() {
+				node.span.ParentID = nestedSetRootParent
+			} else {
+				// Visit orphaned subtrees after real roots to preserve existing
+				// bounds. Leave ParentID zero because the parent is unknown.
+				rootNodes = append(rootNodes, node)
 				connected = false
 			}
 			continue
@@ -113,11 +111,11 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 
 	// traverse the tree depth first. When going down the tree, assign NestedSetLeft
 	// and assign NestedSetRight when going up.
+	visited := 0
 	nestedSetBound := int32(1)
 	for _, root := range rootNodes {
 		node := root
 		node.span.NestedSetLeft = nestedSetBound
-		node.span.ParentID = nestedSetRootParent
 		nestedSetBound++
 
 		for node != nil {
@@ -134,6 +132,7 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 			} else {
 				// all children of the current node were visited: go up
 
+				visited++
 				node.span.NestedSetRight = nestedSetBound
 				nestedSetBound++
 
@@ -142,7 +141,8 @@ func assignNestedSetModelBoundsAndServiceStats(trace *Trace) bool {
 		}
 	}
 
-	return connected
+	// A cycle has no subtree root, so its spans were never visited.
+	return connected && visited == spanCount
 }
 
 // findParentNodeInMap finds the tree node containing the parent span for another node. zipkin traces can
