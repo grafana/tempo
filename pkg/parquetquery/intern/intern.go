@@ -30,7 +30,7 @@ func (i *Interner) UnsafeClone(v *pq.Value) pq.Value {
 		// This is unsafe but validated by tests. Copy the whole value, so it keeps its levels and
 		// column index, and replace only the data pointer.
 		out := *v
-		a := (*pqValue)(unsafe.Pointer(&out))
+		a := (*pqValue)(unsafe.Pointer(&out)) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 		a.ptr = addressOfBytes(i.internBytes(a.byteArray()))
 		return out
 	default:
