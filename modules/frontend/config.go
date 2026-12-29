@@ -1,7 +1,10 @@
 package frontend
 
 import (
+	"errors"
 	"flag"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/go-kit/log"
@@ -13,6 +16,9 @@ import (
 	"github.com/grafana/tempo/v3/pkg/usagestats"
 	"github.com/grafana/tempo/v3/pkg/util"
 )
+
+// minLazyWindowGrowthFactor is the smallest allowed window growth factor.
+const minLazyWindowGrowthFactor = 1.1
 
 var statVersion = usagestats.NewString("frontend_version")
 
@@ -85,11 +91,42 @@ type TraceByIDConfig struct {
 	SLO              SLOConfig `yaml:",inline"`
 	ExternalEnabled  bool      `yaml:"external_enabled,omitempty"`
 
+	// EXPERIMENTAL: config and behavior may change.
+	LazySearch LazySearchConfig `yaml:"lazy_search,omitempty"`
+
 	// SpanPruningEnabledByDefault makes span pruning default to enabled for trace-by-id v2
 	// requests that don't set their own span_pruning param. An explicit span_pruning value in
 	// the request, true or false, always takes precedence over this default.
 	// EXPERIMENTAL: span pruning is not yet a stable feature; config and behavior may change.
 	SpanPruningEnabledByDefault bool `yaml:"span_pruning_enabled_by_default,omitempty"`
+}
+
+// LazySearchConfig configures the lazy search of trace by id requests without start and end, see
+// lazyTraceIDPlanner.
+type LazySearchConfig struct {
+	Enabled bool `yaml:"enabled,omitempty"`
+	// SafetyWindow is how far before the oldest part of the trace found the search continues.
+	SafetyWindow time.Duration `yaml:"safety_window,omitempty"`
+	// WindowGrowthFactor is how many times further back a wave reaches than the previous one.
+	WindowGrowthFactor float64 `yaml:"window_growth_factor,omitempty"`
+}
+
+// Validate checks the config if lazy search is enabled. blocksPerShard is trace_by_id.blocks_per_shard.
+func (c LazySearchConfig) Validate(blocksPerShard uint) error {
+	if !c.Enabled {
+		return nil
+	}
+	if c.SafetyWindow <= 0 {
+		return errors.New("lazy_search.safety_window must be greater than 0")
+	}
+	// a factor close to 1 gives a huge number of tiny waves
+	if !(c.WindowGrowthFactor >= minLazyWindowGrowthFactor) || math.IsInf(c.WindowGrowthFactor, 0) { // also rejects NaN
+		return fmt.Errorf("lazy_search.window_growth_factor must be at least %v", minLazyWindowGrowthFactor)
+	}
+	if blocksPerShard == 0 {
+		return errors.New("lazy_search requires trace_by_id.blocks_per_shard to be greater than 0")
+	}
+	return nil
 }
 
 type MetricsConfig struct {
@@ -133,6 +170,10 @@ func (cfg *Config) RegisterFlagsAndApplyDefaults(prefix string, f *flag.FlagSet)
 		QueryShards:    50,
 		BlocksPerShard: 30, // This is a good default for most workloads, found by surveying production deployments.
 		SLO:            slo,
+		LazySearch: LazySearchConfig{
+			SafetyWindow:       24 * time.Hour,
+			WindowGrowthFactor: 4,
+		},
 	}
 	cfg.Metrics = MetricsConfig{
 		Sharder: QueryRangeSharderConfig{

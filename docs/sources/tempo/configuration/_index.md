@@ -1230,6 +1230,22 @@ query_frontend:
         # EXPERIMENTAL
         [span_pruning_enabled_by_default: <bool> | default = false]
 
+        # Search the blocks of trace-by-ID requests without `start` and `end` newest first, and stop
+        # once the remaining blocks are older than `safety_window` before the oldest span found.
+        # Older spans can be missing, unless they are linked to a found span by parent span ids.
+        # Upgrade the queriers first (grafana/tempo#8003).
+        # EXPERIMENTAL
+        lazy_search:
+            [enabled: <bool> | default = false]
+
+            # How far before the oldest span found the search continues. Keep it well above twice
+            # `ingestion_time_range_slack` of the block-builder WAL (2h by default).
+            [safety_window: <duration> | default = 24h]
+
+            # How many times further back each search wave reaches than the previous one. The first
+            # wave reaches back 1.5 times `safety_window`.
+            [window_growth_factor: <float> | default = 4]
+
         # If set to a non-zero value, it's value will be used to decide if metadata query is within SLO or not.
         # Query is within SLO if it returned 200 within duration_slo seconds OR processed throughput_slo bytes/s data.
         # NOTE: Requires `duration_slo` AND `throughput_bytes_slo` to be configured.

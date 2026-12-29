@@ -119,6 +119,16 @@ func TestFrontendBadConfigFails(t *testing.T) {
 	f, err = New(Config{
 		TraceByID: TraceByIDConfig{
 			QueryShards: maxQueryShards,
+			LazySearch:  LazySearchConfig{Enabled: true},
+			SLO:         testSLOcfg,
+		},
+	}, nil, nil, nil, nil, "", fakeHTTPAuthMiddleware, nil, log.NewNopLogger(), nil)
+	assert.EqualError(t, err, "frontend trace by id: lazy_search.safety_window must be greater than 0")
+	assert.Nil(t, f)
+
+	f, err = New(Config{
+		TraceByID: TraceByIDConfig{
+			QueryShards: maxQueryShards,
 			SLO:         testSLOcfg,
 		},
 		Search: SearchConfig{

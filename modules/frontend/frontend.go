@@ -95,6 +95,10 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 		return nil, fmt.Errorf("frontend query shards should be between %d and %d (both inclusive)", minQueryShards, maxQueryShards)
 	}
 
+	if err := cfg.TraceByID.LazySearch.Validate(cfg.TraceByID.BlocksPerShard); err != nil {
+		return nil, fmt.Errorf("frontend trace by id: %w", err)
+	}
+
 	if cfg.Search.Sharder.ConcurrentRequests <= 0 {
 		return nil, fmt.Errorf("frontend search concurrent requests should be greater than 0")
 	}
@@ -183,7 +187,7 @@ func New(cfg Config, next pipeline.RoundTripper, o overrides.Interface, reader t
 			newQueryBudgetAdmitWare(budget, jobcost.OpTraceByID, cfg.MultiTenantQueriesEnabled),
 			multiTenantMiddleware(cfg, logger),
 			tenantValidatorWare,
-			newAsyncTraceIDSharder(&cfg.TraceByID, cfg.Config.MaxOutstandingPerTenant, reader, jobsPerQuery, estimator, logger),
+			newAsyncTraceIDSharder(&cfg.TraceByID, cfg.Config.MaxOutstandingPerTenant, reader, jobsPerQuery, newLazyMetrics(registerer), estimator, logger),
 		},
 		[]pipeline.Middleware{traceIDStatusCodeWare, retryWare, queryBudgetChargeWare},
 		next,

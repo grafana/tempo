@@ -17,13 +17,7 @@ type waitGroup interface {
 // NewAsyncSharderFunc creates a new AsyncResponse that shards requests to the next AsyncRoundTripper[combiner.PipelineResponse]. It creates one
 // goroutine per concurrent request.
 func NewAsyncSharderFunc(ctx context.Context, concurrentReqs, totalReqs int, reqFn func(i int) Request, next AsyncRoundTripper[combiner.PipelineResponse]) Responses[combiner.PipelineResponse] {
-	var wg waitGroup
-	if concurrentReqs <= 0 {
-		wg = &sync.WaitGroup{}
-	} else {
-		bwg := boundedwaitgroup.New(uint(concurrentReqs))
-		wg = &bwg
-	}
+	wg := newWaitGroup(concurrentReqs)
 	asyncResp := newAsyncResponse()
 
 	go func() {
@@ -102,4 +96,13 @@ func NewAsyncSharderChan(ctx context.Context, concurrentReqs int, reqs <-chan Re
 	}()
 
 	return asyncResp
+}
+
+// newWaitGroup returns a wait group that allows up to concurrentReqs members, unbounded if it is 0 or less.
+func newWaitGroup(concurrentReqs int) waitGroup {
+	if concurrentReqs <= 0 {
+		return &sync.WaitGroup{}
+	}
+	bwg := boundedwaitgroup.New(uint(concurrentReqs))
+	return &bwg
 }

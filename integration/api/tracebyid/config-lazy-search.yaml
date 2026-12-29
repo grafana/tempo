@@ -1,0 +1,4 @@
+query_frontend:
+  trace_by_id:
+    lazy_search:
+      enabled: true
