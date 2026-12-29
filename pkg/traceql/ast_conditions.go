@@ -143,7 +143,7 @@ func (o *BinaryOperation) extractConditions(request *FetchSpansRequest) {
 			default:
 				request.appendCondition(Condition{
 					Attribute: r,
-					Op:        o.Op,
+					Op:        getFlippedOp(o.Op), // the condition is attribute first, so 2s < duration becomes duration > 2s
 					Operands:  []Static{l},
 				})
 			}
