@@ -1098,6 +1098,125 @@ func TestInstanceSearchDoesNotRace(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestInstanceSearchConcurrentBlocks(t *testing.T) {
+	const (
+		totalBlocks    = 4
+		tracesPerBlock = 5
+		limit          = 2
+		iterations     = 20
+	)
+
+	i, ls := defaultInstanceAndTmpDir(t)
+	defer func() {
+		err := services.StopAndAwaitTerminated(t.Context(), ls)
+		require.NoError(t, err)
+	}()
+	i.Cfg.QueryBlockConcurrency = totalBlocks
+
+	ctx := user.InjectOrgID(t.Context(), testTenantID)
+	base := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	// Give every block a common EndTime after all trace start times so an older
+	// block cannot return errComplete early and cancel a newer block mid-search.
+	commonEnd := base.Add(time.Minute)
+
+	for blk := range totalBlocks {
+		for trIdx := range tracesPerBlock {
+			id := make([]byte, 16)
+			_, err := crand.Read(id)
+			require.NoError(t, err)
+
+			ts := base.Add(time.Duration(blk*tracesPerBlock+trIdx) * time.Second)
+			endTS := ts.Add(time.Millisecond)
+			if trIdx == 0 {
+				endTS = commonEnd
+			}
+			tt := test.MakeTraceWithTimeRange(1, id, uint64(ts.UnixNano()), uint64(endTS.UnixNano()))
+			trace.SortTrace(tt)
+			traceBytes, err := tt.Marshal()
+			require.NoError(t, err)
+
+			i.pushBytes(ctx, ts, &tempopb.PushBytesRequest{
+				Traces: []tempopb.PreallocBytes{{Slice: traceBytes}},
+				Ids:    [][]byte{id},
+			})
+		}
+
+		drained, err := i.cutIdleTraces(ctx, true)
+		require.NoError(t, err)
+		require.True(t, drained, "should drain live traces in one iteration")
+
+		blockID, err := i.cutBlocks(ctx, true)
+		require.NoError(t, err)
+		require.NotEqual(t, uuid.Nil, blockID)
+
+		// Complete half the blocks so Search exercises concurrent walBlocks and completeBlocks.
+		if blk < totalBlocks/2 {
+			_, err = i.completeBlock(ctx, blockID)
+			require.NoError(t, err)
+		}
+	}
+
+	snap := i.blocks.Load()
+	require.Len(t, snap.completeBlocks, totalBlocks/2)
+	require.Len(t, snap.walBlocks, totalBlocks-totalBlocks/2)
+	for _, b := range snap.completeBlocks {
+		require.Equal(t, commonEnd.Unix(), b.BlockMeta().EndTime.Unix())
+	}
+	for _, b := range snap.walBlocks {
+		require.Equal(t, commonEnd.Unix(), b.BlockMeta().EndTime.Unix())
+	}
+
+	const totalTraces = totalBlocks * tracesPerBlock
+	wantMostRecentTimes := make([]uint64, limit)
+	for idx := range limit {
+		ts := base.Add(time.Duration(totalTraces-1-idx) * time.Second)
+		wantMostRecentTimes[idx] = uint64(ts.UnixNano())
+	}
+
+	tests := []struct {
+		name       string
+		query      string
+		mostRecent bool
+	}{
+		{
+			name:  "default combiner",
+			query: `{ .service.name = "test-service" }`,
+		},
+		{
+			name:       "most recent combiner",
+			query:      `{ .service.name = "test-service" } with(most_recent=true)`,
+			mostRecent: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &tempopb.SearchRequest{
+				Query:           tc.query,
+				Limit:           limit,
+				SpansPerSpanSet: 1,
+			}
+
+			for range iterations {
+				resp, err := i.Search(ctx, req)
+				require.NoError(t, err)
+				require.Len(t, resp.Traces, limit)
+
+				for idx := 1; idx < len(resp.Traces); idx++ {
+					require.GreaterOrEqual(t, resp.Traces[idx-1].StartTimeUnixNano, resp.Traces[idx].StartTimeUnixNano)
+				}
+				if tc.mostRecent {
+					gotTimes := make([]uint64, len(resp.Traces))
+					for idx, tr := range resp.Traces {
+						gotTimes[idx] = tr.StartTimeUnixNano
+					}
+					require.Equal(t, wantMostRecentTimes, gotTimes)
+				}
+			}
+		})
+	}
+}
+
 func TestInstanceSearchMetrics(t *testing.T) {
 	t.Parallel()
 	i, ls := defaultInstance(t)
