@@ -67,11 +67,11 @@ func TestHTTPS(t *testing.T) {
 		defaultTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 		apiClient.WithTransport(defaultTransport)
 
-		util.QueryAndAssertTrace(t, apiClient, info)
-
 		// wait for the traces to be queryable
 		require.True(t, scrapeMetrics(t, h.Services[util.ServiceLiveStoreZoneA], tempoPort, "tempo_live_store_traces_created_total{tenant=\"single-tenant\"} 1"))
 		require.True(t, scrapeMetrics(t, h.Services[util.ServiceLiveStoreZoneB], tempoPort, "tempo_live_store_traces_created_total{tenant=\"single-tenant\"} 1"))
+
+		util.QueryAndAssertTrace(t, apiClient, info)
 
 		util.SearchTraceQLAndAssertTrace(t, apiClient, info)
 
