@@ -24,6 +24,9 @@ To use the metrics generated from traces, you need to:
 - Configure a Tempo data source in Grafana or Grafana Cloud ([documentation](/docs/grafana/<GRAFANA_VERSION>/datasources/tempo/configure-tempo-data-source/))
 - Access Grafana Cloud or Grafana version 10.4 or later
 
+A live store is required to enable TraceQL metrics. Live store is active by default starting from tempo 3.0 or later.
+For earlier versions, a `local-blocks` processor has to be configured. See [note](/docs/tempo/<TEMPO_VERSION>/metrics-from-traces/metrics-generator/#architecture) in Architecture.
+
 ## Evaluate query timeouts
 
 Because of their expensive nature, these queries can take a long time to run.
