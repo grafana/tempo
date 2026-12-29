@@ -65,6 +65,10 @@ func New(cfg *Config, o Overrides, tenant string, reg prometheus.Registerer, _ l
 		return nil, errors.New("tenant cannot be empty")
 	}
 
+	if cfg.Mode == ModeDirect {
+		return newDirectStorage(cfg, o, tenant, reg)
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		AddSource: true,
 	})).With("tenant", tenant)

@@ -355,3 +355,41 @@ func BenchmarkCollect(b *testing.B) {
 	runtime.ReadMemStats(&mem)
 	b.ReportMetric(float64(mem.HeapInuse), "heap_in_use")
 }
+
+func TestNew_storageMode(t *testing.T) {
+	tests := []struct {
+		name string
+		mode string
+		path bool
+		err  error
+	}{
+		{name: "wal with path", mode: storage.ModeWAL, path: true},
+		{name: "wal without path", mode: storage.ModeWAL, err: ErrUnconfigured},
+		{name: "direct with path", mode: storage.ModeDirect, path: true},
+		// Direct mode never touches the disk, so it is configured without a path.
+		{name: "direct without path", mode: storage.ModeDirect},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{}
+			cfg.RegisterFlagsAndApplyDefaults("", &flag.FlagSet{})
+			cfg.Ring.KVStore.Store = "inmemory"
+			cfg.Storage.Mode = tt.mode
+
+			dir := filepath.Join(t.TempDir(), "generator")
+			if tt.path {
+				cfg.Storage.Path = dir
+			}
+
+			_, err := New(cfg, &mockOverrides{}, prometheus.NewRegistry(), nil, newTestLogger(t))
+			require.ErrorIs(t, err, tt.err)
+
+			_, statErr := os.Stat(dir)
+			if tt.mode == storage.ModeWAL && tt.path {
+				require.NoError(t, statErr)
+			} else {
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+			}
+		})
+	}
+}

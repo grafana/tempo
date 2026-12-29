@@ -81,7 +81,10 @@ type Generator struct {
 
 // New makes a new Generator.
 func New(cfg *Config, overrides metricsGeneratorOverrides, reg prometheus.Registerer, partitionRing ring.PartitionRingReader, logger log.Logger) (*Generator, error) {
-	if cfg.Storage.Path == "" {
+	// Direct storage mode never touches the disk, so it does not need a path.
+	directStorage := cfg.Storage.Mode == storage.ModeDirect
+
+	if cfg.Storage.Path == "" && !directStorage {
 		return nil, ErrUnconfigured
 	}
 
@@ -89,9 +92,11 @@ func New(cfg *Config, overrides metricsGeneratorOverrides, reg prometheus.Regist
 		return nil, err
 	}
 
-	err := os.MkdirAll(cfg.Storage.Path, 0o700)
-	if err != nil {
-		return nil, fmt.Errorf("failed to mkdir on %s: %w", cfg.Storage.Path, err)
+	if !directStorage {
+		err := os.MkdirAll(cfg.Storage.Path, 0o700)
+		if err != nil {
+			return nil, fmt.Errorf("failed to mkdir on %s: %w", cfg.Storage.Path, err)
+		}
 	}
 
 	g := &Generator{

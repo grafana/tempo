@@ -141,8 +141,8 @@ func (c *counter) collectMetrics(appender storage.Appender, timeMs int64) error 
 		// to first insert a 0 value to allow Prometheus to start from a non-null
 		// value.
 		if s.isNew() {
-			// We set the timestamp of the init serie at the end of the previous minute, that way we ensure it ends in a
-			// different aggregation interval to avoid be downsampled.
+			// We set the timestamp of the initial sample to the end of the previous minute, so that it lands in a
+			// different aggregation interval and is not downsampled away.
 			endOfLastMinuteMs := getEndOfLastMinuteMs(timeMs)
 			_, err := appender.Append(0, s.labels, endOfLastMinuteMs, 0)
 			// Out-of-order errors occur when a series is deleted from our registry due to staleness cleanup,
