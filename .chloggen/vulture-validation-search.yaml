@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: tempo-vulture
+note: Fix validation mode failing on healthy clusters because it searched for attributes that were never written.
+issues: []
+subtext:
+user: woodfairy
