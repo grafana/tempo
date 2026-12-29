@@ -46,15 +46,11 @@ func (s *protoSpan) AttributeFor(a traceql.Attribute) (traceql.Static, bool) {
 	case traceql.AttributeScopeInstrumentation:
 		return findKV(s.instrumentation.GetAttributes(), a.Name)
 	case traceql.AttributeScopeNone:
-		// unscoped .x resolves against span, resource, then instrumentation - not event/link, mirroring a
-		// real search's handling of an unscoped attribute.
+		// unscoped .x resolves against span then resource only, mirroring vp5 categorizeConditions.
 		if v, ok := findKV(s.span.Attributes, a.Name); ok {
 			return v, true
 		}
 		if v, ok := findKV(s.resource.GetAttributes(), a.Name); ok {
-			return v, true
-		}
-		if v, ok := findKV(s.instrumentation.GetAttributes(), a.Name); ok {
 			return v, true
 		}
 	}
