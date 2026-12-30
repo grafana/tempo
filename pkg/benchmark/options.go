@@ -41,6 +41,11 @@ type RunOptions struct {
 
 	ReadBufferSize int `json:"readBufferSize,omitempty"`
 
+	// AttributeIndex enables the experimental vParquet5 metadata index.
+	AttributeIndex bool `json:"attributeIndex,omitempty"`
+	// AttributeIndexSize is discovered from the local sidecar before execution.
+	AttributeIndexSize uint64 `json:"-"`
+
 	// BackendLatency and BackendBandwidth, in bytes per second, charge every
 	// backend request as an object store would. Zero leaves local reads as is.
 	BackendLatency   time.Duration `json:"backendLatencyNs,omitempty"`
@@ -66,5 +71,6 @@ func (opts RunOptions) searchOptions() common.SearchOptions {
 	if opts.ReadBufferSize > 0 {
 		readOpts.ReadBufferSize = opts.ReadBufferSize
 	}
+	readOpts.AttributeIndexSize = opts.AttributeIndexSize
 	return readOpts
 }

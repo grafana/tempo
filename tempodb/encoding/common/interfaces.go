@@ -46,6 +46,10 @@ type SearchOptions struct {
 
 	// TraceByIDReadBufferSize overrides ReadBufferSize for trace-by-ID lookups. <= 0 keeps ReadBufferSize.
 	TraceByIDReadBufferSize int
+
+	// AttributeIndexSize enables the experimental vParquet5 attribute index and records its object size.
+	// This is intended for offline benchmarking; production discovery is not implemented.
+	AttributeIndexSize uint64
 }
 
 // DefaultSearchOptions is used in a lot of places such as local ingester searches. It is important

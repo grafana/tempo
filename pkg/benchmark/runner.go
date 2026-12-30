@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
 // Run executes the benchmark cases against the block at blockPath, using the
@@ -29,10 +31,17 @@ func Run(ctx context.Context, blockPath string, prof *profile.BlockProfile, opts
 	if err := checkProfileMatchesBlock(prof, meta); err != nil {
 		return nil, err
 	}
+	if opts.AttributeIndex {
+		stat, err := os.Stat(filepath.Join(blockPath, vparquet5.AttributeIndexFileName))
+		if err != nil {
+			return nil, fmt.Errorf("attribute index was explicitly enabled: %w", err)
+		}
+		opts.AttributeIndexSize = uint64(stat.Size())
+	}
 	if prof.TraceIDs.Mode == profile.TraceIDModeAll {
 		return nil, errors.New(`profile was built with --trace-ids=all, which embeds no IDs; rebuild it with a count`)
 	}
-	if err := warmBlock(ctx, raw, meta); err != nil {
+	if err := warmBlock(ctx, raw, meta, opts.AttributeIndex); err != nil {
 		return nil, err
 	}
 

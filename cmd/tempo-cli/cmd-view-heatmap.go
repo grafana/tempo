@@ -28,8 +28,9 @@ const (
 type heatmapCmd struct {
 	backendOptions
 
-	TenantID string `arg:"" optional:"" help:"tenant-id within the bucket, defaults to $VP5_BENCH_TENANTID (or \"1\")"`
-	BlockID  string `arg:"" optional:"" help:"block ID to visualize, defaults to $VP5_BENCH_BLOCKID"`
+	AttributeIndex bool   `help:"use and visualize the experimental attribute.index for unfiltered metadata queries"`
+	TenantID       string `arg:"" optional:"" help:"tenant-id within the bucket, defaults to $VP5_BENCH_TENANTID (or \"1\")"`
+	BlockID        string `arg:"" optional:"" help:"block ID to visualize, defaults to $VP5_BENCH_BLOCKID"`
 }
 
 func (cmd *heatmapCmd) Run(ctx *globalOptions) error {
@@ -65,14 +66,27 @@ func (cmd *heatmapCmd) Run(ctx *globalOptions) error {
 		return fmt.Errorf("failed to read row group boundaries: %w", err)
 	}
 
+	var attributeIndexSize uint64
+	if cmd.AttributeIndex {
+		stream, size, err := r.StreamReader(context.Background(), vparquet5.AttributeIndexFileName, blockID, cmd.TenantID)
+		if err != nil {
+			return fmt.Errorf("attribute index was explicitly enabled: %w", err)
+		}
+		if err := stream.Close(); err != nil {
+			return fmt.Errorf("closing attribute index discovery stream: %w", err)
+		}
+		attributeIndexSize = uint64(size)
+	}
+
 	searchOpts := common.SearchOptions{}
 	tempodb.SearchConfig{}.ApplyToOptions(&searchOpts)
+	searchOpts.AttributeIndexSize = attributeIndexSize
 
 	// The block itself is (re)opened fresh per query in runHeatmapFetch, wrapping r in an
 	// ioTrackingReader so each fetch's file reads can be attributed to that fetch alone.
 	// AltScreen and mouse mode are set on the tea.View returned from View() in bubbletea v2,
 	// not as NewProgram options.
-	m := newHeatmapModel(r, meta, searchOpts, rowGroupEnds, rowGroupByteEnds)
+	m := newHeatmapModel(r, meta, searchOpts, rowGroupEnds, rowGroupByteEnds, attributeIndexSize)
 	p := tea.NewProgram(m)
 	m.program = p
 

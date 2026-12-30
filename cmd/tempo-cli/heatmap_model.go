@@ -20,6 +20,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 )
 
 const debounceDelay = 200 * time.Millisecond
@@ -111,9 +112,12 @@ type heatmapModel struct {
 	width, height int
 	ready         bool
 
-	spanGrid heatGrid
-	ioGrid   heatGrid
-	ioStats  ioStats
+	spanGrid        heatGrid
+	ioGrid          heatGrid
+	indexGrid       heatGrid
+	ioStats         ioStats
+	indexIOStats    ioStats
+	indexObjectSize uint64
 
 	// rowGroupEnds/rowGroupByteEnds are the cumulative row count and cumulative file byte
 	// offset through the end of each row group, from rowGroupBoundaries. boundaryCells and
@@ -133,11 +137,12 @@ type heatmapModel struct {
 	// drawn as a tooltip right next to that cell rather than in a status line that might be
 	// on the opposite side of the screen. hoverActive is false when the mouse is outside
 	// both grids.
-	hoverActive     bool
-	hoverOnSpanGrid bool
-	hoverRow        int
-	hoverCol        int
-	hoverText       string
+	hoverActive      bool
+	hoverOnSpanGrid  bool
+	hoverOnIndexGrid bool
+	hoverRow         int
+	hoverCol         int
+	hoverText        string
 
 	inputGen int // bumped on every keystroke, invalidates pending debounce timers
 	fetchGen int // bumped on every fetch that actually starts, tags in-flight results
@@ -148,8 +153,9 @@ type heatmapModel struct {
 // immediately rather than starting blank.
 const defaultQuery = `{resource.service.name="tempo-querier"}`
 
-func newHeatmapModel(reader backend.Reader, meta *backend.BlockMeta, opts common.SearchOptions, rowGroupEnds, rowGroupByteEnds []int64) *heatmapModel {
+func newHeatmapModel(reader backend.Reader, meta *backend.BlockMeta, opts common.SearchOptions, rowGroupEnds, rowGroupByteEnds []int64, indexObjectSize uint64) *heatmapModel {
 	return &heatmapModel{
+		indexObjectSize:  indexObjectSize,
 		reader:           reader,
 		meta:             meta,
 		searchOpts:       opts,
@@ -169,20 +175,24 @@ func (m *heatmapModel) Init() tea.Cmd {
 type debounceMsg struct{ gen int }
 
 type fetchProgressMsg struct {
-	gen      int
-	counts   []int64
-	ioCounts []int64
-	ioStats  ioStats
-	matched  int64
+	gen         int
+	counts      []int64
+	ioCounts    []int64
+	ioStats     ioStats
+	indexCounts []int64
+	indexStats  ioStats
+	matched     int64
 }
 
 type fetchDoneMsg struct {
-	gen      int
-	counts   []int64
-	ioCounts []int64
-	ioStats  ioStats
-	matched  int64
-	err      error
+	gen         int
+	counts      []int64
+	ioCounts    []int64
+	ioStats     ioStats
+	matched     int64
+	indexCounts []int64
+	indexStats  ioStats
+	err         error
 }
 
 func (m *heatmapModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -210,7 +220,7 @@ func (m *heatmapModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen != m.fetchGen {
 			return m, nil // a slower, now-abandoned fetch; ignore it
 		}
-		m.applyCounts(msg.counts, msg.ioCounts, msg.ioStats, msg.matched)
+		m.applyCounts(msg.counts, msg.ioCounts, msg.indexCounts, msg.ioStats, msg.indexStats, msg.matched)
 		return m, nil
 
 	case fetchDoneMsg:
@@ -227,7 +237,7 @@ func (m *heatmapModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		m.applyCounts(msg.counts, msg.ioCounts, msg.ioStats, msg.matched)
+		m.applyCounts(msg.counts, msg.ioCounts, msg.indexCounts, msg.ioStats, msg.indexStats, msg.matched)
 		return m, nil
 	}
 
@@ -286,8 +296,10 @@ func (m *heatmapModel) handleMouse(ev tea.MouseMsg) {
 	row := mouse.Y - linesBeforeGrid
 	leftWidth := m.spanGrid.cols * cellWidth
 	rightStart := leftWidth + gapChars
+	indexStart := rightStart + m.ioGrid.cols*cellWidth + gapChars
 
 	m.hoverActive = false
+	m.hoverOnIndexGrid = false
 
 	switch {
 	case row < 0:
@@ -310,7 +322,7 @@ func (m *heatmapModel) handleMouse(ev tea.MouseMsg) {
 			}
 		}
 
-	case mouse.X >= rightStart:
+	case mouse.X >= rightStart && (!m.attributeIndexEnabled() || mouse.X < indexStart):
 		col := (mouse.X - rightStart) / cellWidth
 		if idx, ok := cellIndex(&m.ioGrid, row, col); ok {
 			switch {
@@ -325,6 +337,15 @@ func (m *heatmapModel) handleMouse(ev tea.MouseMsg) {
 				m.hoverRow, m.hoverCol = row, col
 				m.hoverText = humanize.Bytes(uint64(m.ioGrid.counts[idx])) + " read"
 			}
+		}
+
+	case m.attributeIndexEnabled() && mouse.X >= indexStart:
+		col := (mouse.X - indexStart) / cellWidth
+		if idx, ok := cellIndex(&m.indexGrid, row, col); ok && m.indexGrid.counts[idx] > 0 {
+			m.hoverActive = true
+			m.hoverOnIndexGrid = true
+			m.hoverRow, m.hoverCol = row, col
+			m.hoverText = humanize.Bytes(uint64(m.indexGrid.counts[idx])) + " read"
 		}
 	}
 }
@@ -352,17 +373,28 @@ func (m *heatmapModel) recomputeGrid() {
 		rows = 1
 	}
 
-	usableChars := m.width - gapChars
-	if usableChars < cellWidth*2 {
-		usableChars = cellWidth * 2
+	columns := 2
+	if m.attributeIndexEnabled() {
+		columns = 3
 	}
-	leftChars := usableChars / 2
-	rightChars := usableChars - leftChars
+	usableChars := m.width - gapChars*(columns-1)
+	if usableChars < cellWidth*columns {
+		usableChars = cellWidth * columns
+	}
+	leftChars := usableChars / columns
+	rightChars := leftChars
+	if columns == 2 {
+		rightChars = usableChars - leftChars
+	}
 
 	m.spanGrid = newHeatGrid(leftChars/cellWidth, rows, m.meta.TotalObjects)
 	m.ioGrid = newHeatGrid(rightChars/cellWidth, rows, int64(m.meta.Size_))
 	m.boundaryCells = boundaryCellsFor(m.rowGroupEnds, m.meta.TotalObjects, m.spanGrid.unitsPerCell, int64(len(m.spanGrid.counts)))
 	m.ioBoundaryCells = boundaryCellsFor(m.rowGroupByteEnds, int64(m.meta.Size_), m.ioGrid.unitsPerCell, int64(len(m.ioGrid.counts)))
+	if m.attributeIndexEnabled() {
+		indexChars := usableChars - leftChars - rightChars
+		m.indexGrid = newHeatGrid(indexChars/cellWidth, rows, int64(m.indexObjectSize))
+	}
 	m.matched = 0
 }
 
@@ -402,12 +434,18 @@ func needsFullTraceQuery(expr *traceql.RootExpr) bool {
 	return ok && traceql.NeedsFullTrace(pipeline)
 }
 
-func (m *heatmapModel) applyCounts(spanCounts, ioCounts []int64, stats ioStats, matched int64) {
+func (m *heatmapModel) applyCounts(spanCounts, ioCounts, indexCounts []int64, stats, indexStats ioStats, matched int64) {
 	m.matched = matched
 	m.spanGrid.apply(spanCounts)
 	m.ioGrid.apply(ioCounts)
 	m.ioStats = stats
+	if m.attributeIndexEnabled() {
+		m.indexGrid.apply(indexCounts)
+		m.indexIOStats = indexStats
+	}
 }
+
+func (m *heatmapModel) attributeIndexEnabled() bool { return m.indexObjectSize > 0 }
 
 // triggerFetch parses the current query and, if valid, cancels any in-flight fetch and starts
 // a new one. An unparsable query (which is the normal state of things while typing) leaves
@@ -441,6 +479,10 @@ func (m *heatmapModel) triggerFetch() tea.Cmd {
 		m.spanGrid.reset()
 		m.ioGrid.reset()
 		m.ioStats = ioStats{}
+		m.indexIOStats = ioStats{}
+		if m.attributeIndexEnabled() {
+			m.indexGrid.reset()
+		}
 		return nil
 	}
 
@@ -504,8 +546,7 @@ func runHeatmapFetch(
 	reader backend.Reader, meta *backend.BlockMeta, req traceql.FetchSpansRequest, opts common.SearchOptions,
 	spanCells, spanUnitsPerCell, ioCells, ioUnitsPerCell int64,
 ) {
-	io := newIOTracker(ioCells, ioUnitsPerCell)
-	tracked := &ioTrackingReader{Reader: reader, onRead: io.record}
+	tracked, io, indexIO := newHeatmapIOTrackingReader(reader, ioCells, ioUnitsPerCell)
 
 	block, err := encoding.OpenBlock(meta, tracked)
 	if err != nil {
@@ -520,7 +561,7 @@ func runHeatmapFetch(
 	}
 	defer resp.Results.Close()
 
-	rec := newSpanRecorder(prog, gen, io, spanCells, spanUnitsPerCell)
+	rec := newSpanRecorder(prog, gen, io, indexIO, spanCells, spanUnitsPerCell)
 
 	for {
 		sp, err := resp.Results.Next(ctx)
@@ -549,8 +590,7 @@ func runHeatmapMetricsFetch(
 	reader backend.Reader, meta *backend.BlockMeta, query string, opts common.SearchOptions,
 	spanCells, spanUnitsPerCell, ioCells, ioUnitsPerCell int64,
 ) {
-	io := newIOTracker(ioCells, ioUnitsPerCell)
-	tracked := &ioTrackingReader{Reader: reader, onRead: io.record}
+	tracked, io, indexIO := newHeatmapIOTrackingReader(reader, ioCells, ioUnitsPerCell)
 
 	block, err := encoding.OpenBlock(meta, tracked)
 	if err != nil {
@@ -558,7 +598,7 @@ func runHeatmapMetricsFetch(
 		return
 	}
 
-	rec := newSpanRecorder(prog, gen, io, spanCells, spanUnitsPerCell)
+	rec := newSpanRecorder(prog, gen, io, indexIO, spanCells, spanUnitsPerCell)
 	watcher := &rowWatcher{onSpan: rec.record}
 
 	// The metrics engine requires a nonzero [start,end) window and drops any span outside
@@ -604,6 +644,7 @@ type spanRecorder struct {
 	prog             *tea.Program
 	gen              int
 	io               *ioTracker
+	indexIO          *ioTracker
 	spanCounts       []int64
 	spanUnitsPerCell int64
 	spanCells        int64
@@ -611,11 +652,12 @@ type spanRecorder struct {
 	lastSent         time.Time
 }
 
-func newSpanRecorder(prog *tea.Program, gen int, io *ioTracker, spanCells, spanUnitsPerCell int64) *spanRecorder {
+func newSpanRecorder(prog *tea.Program, gen int, io, indexIO *ioTracker, spanCells, spanUnitsPerCell int64) *spanRecorder {
 	return &spanRecorder{
 		prog:             prog,
 		gen:              gen,
 		io:               io,
+		indexIO:          indexIO,
 		spanCounts:       make([]int64, spanCells),
 		spanUnitsPerCell: spanUnitsPerCell,
 		spanCells:        spanCells,
@@ -632,7 +674,7 @@ func (r *spanRecorder) record(sp traceql.Span) {
 	}
 
 	if r.matched%2000 == 0 && time.Since(r.lastSent) > 80*time.Millisecond {
-		r.prog.Send(fetchProgressMsg{gen: r.gen, counts: append([]int64(nil), r.spanCounts...), ioCounts: r.io.snapshot(), ioStats: r.io.statsSnapshot(), matched: r.matched})
+		r.prog.Send(fetchProgressMsg{gen: r.gen, counts: append([]int64(nil), r.spanCounts...), ioCounts: r.io.snapshot(), ioStats: r.io.statsSnapshot(), indexCounts: r.indexIO.snapshot(), indexStats: r.indexIO.statsSnapshot(), matched: r.matched})
 		r.lastSent = time.Now()
 	}
 }
@@ -642,7 +684,7 @@ func (r *spanRecorder) done(err error) {
 		r.prog.Send(fetchDoneMsg{gen: r.gen, err: err})
 		return
 	}
-	r.prog.Send(fetchDoneMsg{gen: r.gen, counts: r.spanCounts, ioCounts: r.io.snapshot(), ioStats: r.io.statsSnapshot(), matched: r.matched})
+	r.prog.Send(fetchDoneMsg{gen: r.gen, counts: r.spanCounts, ioCounts: r.io.snapshot(), ioStats: r.io.statsSnapshot(), indexCounts: r.indexIO.snapshot(), indexStats: r.indexIO.statsSnapshot(), matched: r.matched})
 }
 
 // rowWatcher is a traceql.SpanWatcher that forwards every span the metrics engine matches to
@@ -775,13 +817,26 @@ func (t *ioTracker) statsSnapshot() ioStats {
 // tenants, reading other files, ...) just delegates straight through unchanged.
 type ioTrackingReader struct {
 	backend.Reader
-	onRead func(offset uint64, length int)
+	onRead func(name string, offset uint64, length int)
+}
+
+func newHeatmapIOTrackingReader(reader backend.Reader, cells, unitsPerCell int64) (*ioTrackingReader, *ioTracker, *ioTracker) {
+	dataIO := newIOTracker(cells, unitsPerCell)
+	indexIO := newIOTracker(cells, unitsPerCell)
+	tracked := &ioTrackingReader{Reader: reader, onRead: func(name string, offset uint64, length int) {
+		if name == vparquet5.AttributeIndexFileName {
+			indexIO.record(offset, length)
+			return
+		}
+		dataIO.record(offset, length)
+	}}
+	return tracked, dataIO, indexIO
 }
 
 func (r *ioTrackingReader) ReadRange(ctx context.Context, name string, blockID uuid.UUID, tenantID string, offset uint64, buffer []byte, cacheInfo *backend.CacheInfo) error {
 	err := r.Reader.ReadRange(ctx, name, blockID, tenantID, offset, buffer, cacheInfo)
 	if err == nil {
-		r.onRead(offset, len(buffer))
+		r.onRead(name, offset, len(buffer))
 	}
 	return err
 }
@@ -819,6 +874,9 @@ func (m *heatmapModel) View() tea.View {
 		"tempo-cli view heatmap  block=%s  tenant=%s  size=%s  traces=%d  row groups=%d",
 		m.meta.BlockID.String(), m.meta.TenantID, humanize.Bytes(m.meta.Size_), m.meta.TotalObjects, len(m.rowGroupEnds),
 	)
+	if m.attributeIndexEnabled() {
+		title += "  index=" + humanize.Bytes(m.indexObjectSize)
+	}
 
 	metricsNote := ""
 	if m.metricsMode {
@@ -866,7 +924,9 @@ var gridGap = strings.Repeat(" ", gapChars)
 
 // fileIOPrefix starts the FILE I/O line; the second line is indented to match its width so
 // the simulated-latency readout lines up under the read stats rather than under the label.
-const fileIOPrefix = "FILE I/O: "
+const fileIOPrefix = "FILE I/O (data.parquet): "
+
+const indexIOPrefix = "INDEX I/O (attribute.index): "
 
 // renderHeaders packs each column's label and stats into two lines - a column header costing
 // a fixed two lines no matter what there is to report, so the rest of the screen stays free
@@ -882,6 +942,16 @@ func (m *heatmapModel) renderHeaders() string {
 
 	right1 := fileIOPrefix + "no reads yet"
 	right2 := ""
+	index1 := ""
+	index2 := ""
+	if m.attributeIndexEnabled() {
+		index1 = indexIOPrefix + "no reads yet"
+		index2 = "attribute.index"
+		if m.indexIOStats.Reads > 0 {
+			index1 = indexIOPrefix + fmt.Sprintf("%s reads, %s", humanize.Comma(m.indexIOStats.Reads), humanize.Bytes(uint64(m.indexIOStats.SumSize)))
+			index2 = fmt.Sprintf("min %s  avg %s  max %s", humanize.Bytes(uint64(m.indexIOStats.MinSize)), humanize.Bytes(uint64(m.indexIOStats.avgSize())), humanize.Bytes(uint64(m.indexIOStats.MaxSize)))
+		}
+	}
 	if m.ioStats.Reads > 0 {
 		right1 = fileIOPrefix + fmt.Sprintf(
 			"%s reads, %s  |  min %s  avg %s  max %s",
@@ -895,18 +965,26 @@ func (m *heatmapModel) renderHeaders() string {
 	}
 
 	line1 := fmt.Sprintf(
-		"%s%s%s\n",
+		"%s%s%s",
 		headerStyle.Render(fmt.Sprintf("%-*s", leftWidth, truncate(left, leftWidth))),
 		gridGap,
 		headerStyle.Render(fmt.Sprintf("%-*s", rightWidth, truncate(right1, rightWidth))),
 	)
+	if m.attributeIndexEnabled() {
+		indexWidth := m.indexGrid.cols * cellWidth
+		line1 += gridGap + headerStyle.Render(fmt.Sprintf("%-*s", indexWidth, truncate(index1, indexWidth)))
+	}
 	line2 := fmt.Sprintf(
-		"%s%s%s\n",
+		"%s%s%s",
 		headerStyle.Render(fmt.Sprintf("%-*s", leftWidth, "")),
 		gridGap,
 		headerStyle.Render(fmt.Sprintf("%-*s", rightWidth, truncate(right2, rightWidth))),
 	)
-	return line1 + line2
+	if m.attributeIndexEnabled() {
+		indexWidth := m.indexGrid.cols * cellWidth
+		line2 += gridGap + headerStyle.Render(fmt.Sprintf("%-*s", indexWidth, truncate(index2, indexWidth)))
+	}
+	return line1 + "\n" + line2 + "\n"
 }
 
 // simBaseLatencyMs and simPerMBMs model a rough object-storage read cost: a fixed per-request
@@ -953,10 +1031,18 @@ func (m *heatmapModel) renderGrids() string {
 		leftCells := gridRowCells(&m.spanGrid, row, m.boundaryCells)
 		rightCells := gridRowCells(&m.ioGrid, row, m.ioBoundaryCells)
 
+		var indexCells []string
+		if m.attributeIndexEnabled() {
+			indexCells = gridRowCells(&m.indexGrid, row, nil)
+		}
+
 		if m.hoverActive && m.hoverRow == row {
-			if m.hoverOnSpanGrid {
+			switch {
+			case m.hoverOnSpanGrid:
 				overlayTooltip(leftCells, m.hoverCol, m.hoverText)
-			} else {
+			case m.hoverOnIndexGrid:
+				overlayTooltip(indexCells, m.hoverCol, m.hoverText)
+			default:
 				overlayTooltip(rightCells, m.hoverCol, m.hoverText)
 			}
 		}
@@ -964,6 +1050,10 @@ func (m *heatmapModel) renderGrids() string {
 		b.WriteString(strings.Join(leftCells, ""))
 		b.WriteString(gridGap)
 		b.WriteString(strings.Join(rightCells, ""))
+		if m.attributeIndexEnabled() {
+			b.WriteString(gridGap)
+			b.WriteString(strings.Join(indexCells, ""))
+		}
 		b.WriteString("\n")
 	}
 	return b.String()
@@ -1343,8 +1433,7 @@ func runHeatmapTagFetch(
 	reader backend.Reader, meta *backend.BlockMeta, opts common.SearchOptions, run tagLookup,
 	spanCells, ioCells, ioUnitsPerCell int64,
 ) {
-	io := newIOTracker(ioCells, ioUnitsPerCell)
-	tracked := &ioTrackingReader{Reader: reader, onRead: io.record}
+	tracked, io, indexIO := newHeatmapIOTrackingReader(reader, ioCells, ioUnitsPerCell)
 
 	block, err := encoding.OpenBlock(meta, tracked)
 	if err != nil {
@@ -1358,7 +1447,7 @@ func runHeatmapTagFetch(
 		return
 	}
 
-	prog.Send(fetchDoneMsg{gen: gen, counts: make([]int64, spanCells), ioCounts: io.snapshot(), ioStats: io.statsSnapshot(), matched: distinct})
+	prog.Send(fetchDoneMsg{gen: gen, counts: make([]int64, spanCells), ioCounts: io.snapshot(), ioStats: io.statsSnapshot(), indexCounts: indexIO.snapshot(), indexStats: indexIO.statsSnapshot(), matched: distinct})
 }
 
 // handleModalKey drives the mode picker popup. Picking a different mode re-runs immediately,
