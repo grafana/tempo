@@ -646,8 +646,8 @@ func ClampDateRangeReq(req *http.Request, defStart, endBuffer time.Duration) (st
 	maxEnd := now.Add(-endBuffer)
 	if maxEnd.Before(end) {
 		end = maxEnd
-		if start.After(end) {
-			start = now.Add(-defStart) // It can be possible that after clamping the end the start time would be greater.
+		if !start.Truncate(time.Second).Before(end.Truncate(time.Second)) {
+			start = now.Add(-defStart) // After clamping, start can be at or after end once both are truncated to seconds.
 		}
 	}
 
