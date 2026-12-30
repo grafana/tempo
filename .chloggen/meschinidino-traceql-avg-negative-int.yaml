@@ -1,0 +1,11 @@
+change_type: bug_fix
+
+component: traceql
+
+note: Return the correct average for integer attributes whose values sum to a negative number, instead of a large positive value.
+
+issues: []
+
+subtext:
+
+user: meschinidino
