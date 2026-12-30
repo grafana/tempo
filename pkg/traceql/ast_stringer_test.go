@@ -83,6 +83,19 @@ func TestStringerAttributeNameWithQuote(t *testing.T) {
 		"{ .\"foo\vbar\" = \"v\" }",
 		"{ .\"foo\fbar\" = \"v\" }",
 		"{ .\" x\" = \"v\" }", // NBSP
+		// a scoped empty name has no runes, so nothing triggered quoting and
+		// the name disappeared from the output
+		`{ span."" = "v" }`,
+		`{ resource."" = "v" }`,
+		`{ parent."" = "v" }`,
+		// an unscoped name starting with a digit is read back as a number:
+		// .404 is the float 0.404
+		`{ ."404" = "v" }`,
+		`{ ."0" }`,
+		`{ ."1s" = "v" }`,
+		`{ ."2xx" = "v" }`,
+		`{ .a } | by(."404")`,
+		`{ .a } | select(."1s")`,
 	}
 
 	for _, q := range queries {
