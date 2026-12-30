@@ -13,44 +13,6 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
 
-// blockTimeGranularity is the resolution of BlockMeta.StartTime/EndTime: ObjectAdded builds them from
-// uint32 epoch SECONDS, so real data can extend up to a second past the recorded EndTime. Selection pads
-// by this much so a window opening inside that final second still picks the block up, matching
-// traceql.TrimToBlockOverlap.
-const blockTimeGranularity = time.Second
-
-// blockOverlapsWindow reports whether a block's data range overlaps [startNano, endNano], and whether
-// that answer had to be assumed. A zero bound is unbounded on that side, so 0/0 matches every block.
-//
-// Doubt resolves toward inclusion: for a query redaction the per-block scan bound decides what is
-// actually deleted, so an extra block costs I/O while a missing one silently leaves data the operator
-// asked to delete. A block whose recorded range is unusable is therefore included and reported as
-// indeterminate so the caller can count it.
-func blockOverlapsWindow(meta *backend.BlockMeta, startNano, endNano int64) (overlaps, indeterminate bool) {
-	if startNano == 0 && endNano == 0 {
-		return true, false // no window: every block is in scope, and the range is never consulted
-	}
-
-	// Unusable recorded range: no times at all (what a replayed WAL produces), or an inverted one, which
-	// describes no interval. Both are included and reported rather than compared, because the padded
-	// comparisons below would exclude an inverted range outright.
-	if meta.StartTime.IsZero() || meta.EndTime.IsZero() || meta.StartTime.After(meta.EndTime) {
-		return true, true
-	}
-
-	// Pad outward: the recorded range is truncated to whole seconds, so it understates the real end.
-	blockStart := meta.StartTime.Add(-blockTimeGranularity)
-	blockEnd := meta.EndTime.Add(blockTimeGranularity)
-
-	if endNano != 0 && blockStart.After(time.Unix(0, endNano)) {
-		return false, false // block begins after the window ends
-	}
-	if startNano != 0 && blockEnd.Before(time.Unix(0, startNano)) {
-		return false, false // block ends before the window begins
-	}
-	return true, false
-}
-
 // coveredRange reports the span of data the selected blocks actually hold — the honest blast radius for
 // an operation with no undo — with a flag per bound saying whether any block supplied it.
 //
