@@ -126,32 +126,14 @@ func (s *Store) len() int {
 	return len(s.m)
 }
 
-// tryEvictHead checks if the oldest item (head of list) can be evicted and will delete it if so.
-// Returns true if the head was evicted.
+// detachEdge removes an edge from the map and list and releases its max_items
+// slot. A detached edge can't be reached from the store, so the caller owns
+// it and may use it without the lock.
 //
 // Must be called holding lock.
-func (s *Store) tryEvictHead() bool {
-	if s.head == nil {
-		// list is empty
-		return false
-	}
-
-	if !s.head.isExpired() {
-		return false
-	}
-
-	s.onExpire(s.head)
-	s.deleteEdge(s.head)
-
-	return true
-}
-
-// deleteEdge removes an edge from the map/list and returns it to the pool.
-// Must be called holding lock.
-func (s *Store) deleteEdge(edge *Edge) {
+func (s *Store) detachEdge(edge *Edge) {
 	delete(s.m, edge.key)
 	s.removeEdge(edge)
-	s.returnEdge(edge)
 	s.items.Add(-1)
 }
 
@@ -164,6 +146,18 @@ func (s *Store) UpsertEdgeFromBytes(traceID, spanID []byte, side Side, update Ca
 }
 
 func (s *Store) upsertEdge(key edgeKey, side Side, update Callback) (isNew bool, err error) {
+	completed, isNew, err := s.applyUpsert(key, side, update)
+	if completed != nil {
+		s.onComplete(completed)
+		s.returnEdge(completed)
+	}
+	return isNew, err
+}
+
+// applyUpsert applies update to key's edge under the lock. If that completes
+// the edge, applyUpsert detaches it and returns it, so the caller can pass it
+// to onComplete after the lock is released.
+func (s *Store) applyUpsert(key edgeKey, side Side, update Callback) (completed *Edge, isNew bool, err error) {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
@@ -171,37 +165,35 @@ func (s *Store) upsertEdge(key edgeKey, side Side, update Callback) (isNew bool,
 		update(edge)
 
 		if edge.isComplete() {
-			s.onComplete(edge)
-			s.deleteEdge(edge)
+			s.detachEdge(edge)
+			return edge, false, nil
 		}
 
-		return false, nil
+		return nil, false, nil
 	}
 
 	if s.hasDroppedCounterpart(key, side) {
-		return true, ErrDroppedSpanSide
+		return nil, true, ErrDroppedSpanSide
 	}
 
 	edge := s.grabEdge(key)
 	update(edge)
 
 	if edge.isComplete() {
-		s.onComplete(edge)
-		s.returnEdge(edge)
-		return true, nil
+		return edge, true, nil
 	}
 
 	// Check we can add new edges
 	if !tryReserve(s.items, s.maxItems) {
 		// todo: try to evict expired items
 		s.returnEdge(edge)
-		return false, ErrTooManyItems
+		return nil, false, ErrTooManyItems
 	}
 
 	s.pushBack(edge)
 	s.m[key] = edge
 
-	return true, nil
+	return nil, true, nil
 }
 
 func (s *Store) pushBack(edge *Edge) {
@@ -243,15 +235,41 @@ func encodeKey(k1, k2 []byte) string {
 	return string(buf)
 }
 
-// Expire evicts all expired items in the store.
+// Expire evicts the expired edges and dropped span sides. It detaches the
+// expired edges under the lock and passes them to onExpire after the lock is
+// released.
 func (s *Store) Expire() {
 	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	for s.tryEvictHead() {
-	}
-
+	expired := s.detachExpired(time.Now().Unix())
 	s.expireDroppedSpanSides()
+	s.mtx.Unlock()
+
+	for e := expired; e != nil; {
+		next := e.next
+		e.next = nil
+		s.onExpire(e)
+		s.returnEdge(e)
+		e = next
+	}
+}
+
+// detachExpired detaches the edges expired at now from the head of the list,
+// oldest first, and returns them linked through next.
+//
+// Must be called holding lock.
+func (s *Store) detachExpired(now int64) (expired *Edge) {
+	var last *Edge
+	for s.head != nil && s.head.isExpiredAt(now) {
+		e := s.head
+		s.detachEdge(e)
+		if last == nil {
+			expired = e
+		} else {
+			last.next = e
+		}
+		last = e
+	}
+	return expired
 }
 
 // AddDroppedSpanSideFromBytes records a filtered edge side using trace/span ID bytes.
@@ -268,7 +286,8 @@ func (s *Store) addDroppedSpanSide(key edgeKey, side Side) bool {
 		// If a counterpart edge is already buffered, drop it immediately instead of
 		// waiting for TTL expiration.
 		if !edge.isComplete() && getEdgeSide(edge) != side {
-			s.deleteEdge(edge)
+			s.detachEdge(edge)
+			s.returnEdge(edge)
 			droppedCounterpartEdge = true
 		}
 	}
