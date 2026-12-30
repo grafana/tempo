@@ -310,7 +310,7 @@ func createTraceIterators(
 			}
 			switch intrins {
 			case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
-				required = append(required, rootname.NewIterator(makeIter, entry.columnPath, columnPathSpanParentSpanID, nil, entry.columnPath))
+				required = append(required, rootname.NewIterator(makeIter, entry.columnPath, rootNameColumns, nil, entry.columnPath))
 				continue
 			// These intrinsics aren't included in select all because they are not
 			// useful for filtering or grouping.

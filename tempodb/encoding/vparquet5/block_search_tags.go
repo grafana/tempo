@@ -454,7 +454,7 @@ func searchSpecialTagValues(ctx context.Context, column string, pf *parquet.File
 	}
 
 	if checkEmpty && !pred.stop {
-		empty := rootname.NewIterator(makeIter, column, columnPathSpanParentSpanID, pq.NewStringEqualPredicate(""), "")
+		empty := rootname.NewIterator(makeIter, column, rootNameColumns, pq.NewStringEqualPredicate(""), "")
 		defer empty.Close()
 		match, err := empty.Next()
 		if err != nil {

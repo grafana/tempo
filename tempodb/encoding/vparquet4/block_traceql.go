@@ -2574,12 +2574,21 @@ func createServiceStatsIterator(makeIter makeIterFn) parquetquery.Iterator {
 	return parquetquery.NewJoinIterator(DefinitionLevelServiceStats, serviceStatsIters, &serviceStatsCollector{})
 }
 
+var rootNameColumns = rootname.Columns{
+	ParentSpanID: columnPathSpanParentSpanID,
+	TraceID:      columnPathTraceID,
+	LinkTraceID:  columnPathLinkTraceID,
+	LinkKey:      columnPathLinkAttrKey,
+	LinkString:   columnPathLinkAttrString,
+	LinkIsArray:  "rs.list.element.ss.list.element.Spans.list.element.Links.list.element.Attrs.list.element.IsArray",
+}
+
 func createRootNameIterator(makeIter makeIterFn, cond traceql.Condition, path, selectAs string) (parquetquery.Iterator, error) {
 	pred, err := createStringPredicate(cond.Op, cond.Operands)
 	if err != nil {
 		return nil, err
 	}
-	return rootname.NewIterator(makeIter, path, columnPathSpanParentSpanID, pred, selectAs), nil
+	return rootname.NewIterator(makeIter, path, rootNameColumns, pred, selectAs), nil
 }
 
 func createTraceIterator(makeIter makeIterFn, resourceIter parquetquery.Iterator, conds []traceql.Condition, start, end uint64, allConditions bool, selectAll bool,
@@ -2595,7 +2604,7 @@ func createTraceIterator(makeIter makeIterFn, resourceIter parquetquery.Iterator
 			}
 			switch intrins {
 			case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
-				iters = append(iters, rootname.NewIterator(makeIter, entry.columnPath, columnPathSpanParentSpanID, nil, entry.columnPath))
+				iters = append(iters, rootname.NewIterator(makeIter, entry.columnPath, rootNameColumns, nil, entry.columnPath))
 				continue
 			// These intrinsics aren't included in select all because they are not
 			// useful for filtering or grouping.
