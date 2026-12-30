@@ -1,0 +1,42 @@
+name: Bot PR approvals
+
+# Enforced via a repository ruleset in grafana/tempo (Settings -> Rules ->
+# Rulesets) with:
+#   - Target branches: ~DEFAULT_BRANCH, refs/heads/main-*, refs/heads/release-*,
+#     and refs/heads/r*
+#   - Rule: "Require workflows to pass before merging" ->
+#     .github/workflows/bot-pr-approvals.yml at refs/heads/main
+#
+# Pinning the workflow to refs/heads/main ensures it runs on all existing and
+# future release/backport branches without backporting the workflow file.
+#
+# PRs authored by any bot except Renovate and Tempo CI require two distinct
+# human approvals (write access or higher) of the current head commit, so a
+# single user cannot prompt a bot/agent to open a PR and approve/merge it alone.
+# Human PRs and excluded bots skip the job.
+#
+# Ruleset-required workflows only run on pull_request, pull_request_target, and
+# merge_group, not on pull_request_review. The companion workflow
+# .github/workflows/refresh-bot-pr-approvals.yml re-runs this check when
+# reviews are submitted or dismissed on same-repo PRs.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  approvals:
+    # Match all bots except:
+    # - 219655108: renovate-sh-app[bot]
+    # - 209701675: tempo-ci-app[bot]
+    uses: grafana/security-github-actions/.github/workflows/org-required-assistant-approvals.yml@330c2040b84c053a217775042429801717646fd7 # main
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      bot-ids: "*"
+      exempt-bot-ids: "[219655108, 209701675]"
+      required-approvals: 2
