@@ -48,6 +48,11 @@
       live_store_partition_lag_warning_seconds: 200,  // 3.3 minutes
       live_store_partition_lag_critical_seconds: 1200,  // 20 minutes
       live_store_all_members_lag_seconds: 300,  // all zones lagging simultaneously indicates a partial read outage
+      // Fraction of query-frontend queries a cell may reject through the per-tenant
+      // query budget before the alert fires. Only real rejections count. Dry-run
+      // would-rejections are visible on the Tempo / Reads dashboard.
+      query_budget_rejected_ratio_warning: 0.001,  // 0.1% of queries
+      query_budget_rejected_ratio_critical: 0.01,  // 1% of queries
     },
 
     // Prefix of the HPA objects created for each autoscaled component. KEDA

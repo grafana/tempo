@@ -530,6 +530,60 @@
               runbook_url: 'https://github.com/grafana/tempo/tree/main/operations/tempo-mixin/runbook.md#TempoMetricsGeneratorCollectionsFailing',
             },
           },
+          {
+            alert: 'TempoQueryBudgetRejectingQueries',
+            expr: |||
+              sum by (%s) (rate(tempo_query_frontend_query_budget_rejected_queries_total{namespace=~"%s", mode="enabled"}[5m]))
+              /
+              sum by (%s) (rate(tempo_query_frontend_queries_total{namespace=~"%s"}[5m]))
+              > %s
+              and
+              sum by (%s) (rate(tempo_query_frontend_queries_total{namespace=~"%s"}[5m])) > 0
+            ||| % [
+              $._config.group_by_cluster,
+              $._config.namespace,
+              $._config.group_by_cluster,
+              $._config.namespace,
+              $._config.alerts.query_budget_rejected_ratio_warning,
+              $._config.group_by_cluster,
+              $._config.namespace,
+            ],
+            'for': '15m',
+            labels: {
+              severity: 'warning',
+            },
+            annotations: {
+              message: '{{ $value | humanizePercentage }} of query-frontend queries are rejected by the per-tenant query budget in {{ $labels.%s }}/{{ $labels.namespace }}.' % $._config.per_cluster_label,
+              runbook_url: 'https://github.com/grafana/tempo/tree/main/operations/tempo-mixin/runbook.md#TempoQueryBudgetRejectingQueries',
+            },
+          },
+          {
+            alert: 'TempoQueryBudgetRejectingQueriesCritical',
+            expr: |||
+              sum by (%s) (rate(tempo_query_frontend_query_budget_rejected_queries_total{namespace=~"%s", mode="enabled"}[5m]))
+              /
+              sum by (%s) (rate(tempo_query_frontend_queries_total{namespace=~"%s"}[5m]))
+              > %s
+              and
+              sum by (%s) (rate(tempo_query_frontend_queries_total{namespace=~"%s"}[5m])) > 0
+            ||| % [
+              $._config.group_by_cluster,
+              $._config.namespace,
+              $._config.group_by_cluster,
+              $._config.namespace,
+              $._config.alerts.query_budget_rejected_ratio_critical,
+              $._config.group_by_cluster,
+              $._config.namespace,
+            ],
+            'for': '15m',
+            labels: {
+              severity: 'critical',
+            },
+            annotations: {
+              message: '{{ $value | humanizePercentage }} of query-frontend queries are rejected by the per-tenant query budget in {{ $labels.%s }}/{{ $labels.namespace }}.' % $._config.per_cluster_label,
+              runbook_url: 'https://github.com/grafana/tempo/tree/main/operations/tempo-mixin/runbook.md#TempoQueryBudgetRejectingQueries',
+            },
+          },
         ],
       },
     ],
