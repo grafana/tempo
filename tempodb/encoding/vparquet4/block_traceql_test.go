@@ -30,6 +30,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/internal/encodingtest"
 )
 
 func TestCreateIntPredicateFromFloat(t *testing.T) {
@@ -822,6 +823,52 @@ func TestBackendBlockSearchTraceQLDedicatedColumnOtherType(t *testing.T) {
 			checkQuery(t, nil, id, tr, tc.query, tc.match, tc.want)
 		})
 	}
+}
+
+func TestTraceQLEmptyRootNames(t *testing.T) {
+	const second = uint64(time.Second)
+	encode := func(id byte, service string, spans ...*v1.Span) *Trace {
+		for _, s := range spans {
+			s.StartTimeUnixNano = second + 1
+			s.EndTimeUnixNano = second + 2
+			s.Attributes = []*v1_common.KeyValue{test.MakeAttribute("foo", "bar")}
+		}
+		tr, _ := traceToParquet(&backend.BlockMeta{}, test.ValidTraceID([]byte{id}), &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{
+			Resource:   &v1_resource.Resource{Attributes: []*v1_common.KeyValue{test.MakeAttribute(LabelServiceName, service)}},
+			ScopeSpans: []*v1.ScopeSpans{{Spans: spans}},
+		}}}, nil)
+		return tr
+	}
+	root := &v1.Span{SpanId: []byte{1, 0, 0, 0, 0, 0, 0, 0}}
+	child := &v1.Span{SpanId: []byte{2, 0, 0, 0, 0, 0, 0, 0}, ParentSpanId: root.SpanId, Name: "child"}
+	orphan := &v1.Span{SpanId: []byte{3, 0, 0, 0, 0, 0, 0, 0}, ParentSpanId: root.SpanId, Name: "orphan"}
+	named := &v1.Span{SpanId: []byte{4, 0, 0, 0, 0, 0, 0, 0}, Name: "cleared"}
+	dup := &v1.Span{SpanId: []byte{5, 0, 0, 0, 0, 0, 0, 0}, ParentSpanId: named.SpanId, Name: "dup"}
+
+	// Three spans with the same ID cause the nested-set assignment to be undone.
+	missing := encode(1, "orphan-svc", orphan)
+	empty := encode(2, "", child, root)
+	unnumbered := encode(3, "cleared-svc", named, dup, dup, dup)
+	require.Zero(t, unnumbered.ResourceSpans[0].ScopeSpans[0].Spans[0].ParentID)
+	require.Equal(t, "cleared", unnumbered.RootSpanName)
+	b := makeBackendBlockWithTraces(t, []*Trace{missing, empty, unnumbered})
+	orphanOnly := makeBackendBlockWithTraces(t, []*Trace{missing})
+	encodingtest.CheckTraceQLRootNames(t, b, orphanOnly, missing.TraceID, empty.TraceID, unnumbered.TraceID)
+
+	opts := common.DefaultSearchOptions()
+	t.Run("empty root without nested-set numbering", func(t *testing.T) {
+		tr := encode(4, "", root, child, child, child)
+		require.Zero(t, tr.ResourceSpans[0].ScopeSpans[0].Spans[0].ParentID)
+		block := makeBackendBlockWithTraces(t, []*Trace{tr})
+		req := traceql.MustExtractFetchSpansRequestWithMetadata(`{ rootName = "" && rootServiceName = "" }`)
+		res, err := block.Fetch(t.Context(), req, opts)
+		require.NoError(t, err)
+		defer res.Results.Close()
+		ss, err := res.Results.Next(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, ss)
+		require.Len(t, ss.Spans, 4)
+	})
 }
 
 func TestBackendBlockSearchTraceQL(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/util"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/internal/rootname"
 )
 
 var (
@@ -2573,6 +2574,14 @@ func createServiceStatsIterator(makeIter makeIterFn) parquetquery.Iterator {
 	return parquetquery.NewJoinIterator(DefinitionLevelServiceStats, serviceStatsIters, &serviceStatsCollector{})
 }
 
+func createRootNameIterator(makeIter makeIterFn, cond traceql.Condition, path, selectAs string) (parquetquery.Iterator, error) {
+	pred, err := createStringPredicate(cond.Op, cond.Operands)
+	if err != nil {
+		return nil, err
+	}
+	return rootname.NewIterator(makeIter, path, columnPathSpanParentSpanID, pred, selectAs), nil
+}
+
 func createTraceIterator(makeIter makeIterFn, resourceIter parquetquery.Iterator, conds []traceql.Condition, start, end uint64, allConditions bool, selectAll bool,
 	sampler traceql.Sampler,
 ) (parquetquery.Iterator, error) {
@@ -2584,9 +2593,12 @@ func createTraceIterator(makeIter makeIterFn, resourceIter parquetquery.Iterator
 			if entry.scope != intrinsicScopeTrace {
 				continue
 			}
+			switch intrins {
+			case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
+				iters = append(iters, rootname.NewIterator(makeIter, entry.columnPath, columnPathSpanParentSpanID, nil, entry.columnPath))
+				continue
 			// These intrinsics aren't included in select all because they are not
 			// useful for filtering or grouping.
-			switch intrins {
 			case traceql.IntrinsicTraceStartTime,
 				traceql.IntrinsicServiceStats:
 				continue
@@ -2619,18 +2631,13 @@ func createTraceIterator(makeIter makeIterFn, resourceIter parquetquery.Iterator
 				if start == 0 && end == 0 {
 					iters = append(iters, makeIter(columnPathStartTimeUnixNano, nil, columnPathStartTimeUnixNano))
 				}
-			case traceql.IntrinsicTraceRootSpan:
-				pred, err := createStringPredicate(cond.Op, cond.Operands)
+			case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
+				path := intrinsicColumnLookups[cond.Attribute.Intrinsic].columnPath
+				iter, err := createRootNameIterator(makeIter, cond, path, path)
 				if err != nil {
 					return nil, err
 				}
-				iters = append(iters, makeIter(columnPathRootSpanName, pred, columnPathRootSpanName))
-			case traceql.IntrinsicTraceRootService:
-				pred, err := createStringPredicate(cond.Op, cond.Operands)
-				if err != nil {
-					return nil, err
-				}
-				iters = append(iters, makeIter(columnPathRootServiceName, pred, columnPathRootServiceName))
+				iters = append(iters, iter)
 			case traceql.IntrinsicServiceStats:
 				iters = append(iters, createServiceStatsIterator(makeIter))
 			}
@@ -3713,6 +3720,9 @@ func (c *traceCollector) KeepGroup(res *parquetquery.IteratorResult) bool {
 	c.traceAttrs = c.traceAttrs[:0]
 
 	for _, e := range res.Entries {
+		if e.Value.IsNull() {
+			continue
+		}
 		switch e.Key {
 		case columnPathTraceID:
 			finalSpanset.TraceID = e.Value.ByteArray()

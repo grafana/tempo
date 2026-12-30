@@ -12,6 +12,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/util"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/internal/rootname"
 	"github.com/parquet-go/parquet-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -266,18 +267,13 @@ func createTraceIterators(
 				}
 				optional = append(optional, makeIter(columnPathTraceID, pred, columnPathTraceID))
 			}
-		case traceql.IntrinsicTraceRootService:
-			pred, err := createStringPredicate(cond.Op, cond.Operands)
+		case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
+			path := intrinsicColumnLookups[cond.Attribute.Intrinsic].columnPath
+			iter, err := createRootNameIterator(makeIter, cond, path, path)
 			if err != nil {
 				return nil, nil, err
 			}
-			optional = append(optional, makeIter(columnPathRootServiceName, pred, columnPathRootServiceName))
-		case traceql.IntrinsicTraceRootSpan:
-			pred, err := createStringPredicate(cond.Op, cond.Operands)
-			if err != nil {
-				return nil, nil, err
-			}
-			optional = append(optional, makeIter(columnPathRootSpanName, pred, columnPathRootSpanName))
+			optional = append(optional, iter)
 		case traceql.IntrinsicTraceDuration:
 			pred, err := createDurationPredicate(cond.Op, cond.Operands)
 			if err != nil {
@@ -312,9 +308,12 @@ func createTraceIterators(
 			if entry.scope != intrinsicScopeTrace {
 				continue
 			}
+			switch intrins {
+			case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
+				required = append(required, rootname.NewIterator(makeIter, entry.columnPath, columnPathSpanParentSpanID, nil, entry.columnPath))
+				continue
 			// These intrinsics aren't included in select all because they are not
 			// useful for filtering or grouping.
-			switch intrins {
 			case traceql.IntrinsicTraceStartTime,
 				traceql.IntrinsicServiceStats:
 				continue
@@ -1549,10 +1548,18 @@ func (c *spanCollector2) Collect(res *parquetquery.IteratorResult, param any) {
 		// --------------------
 		// Trace-level columns:
 		// --------------------
-		case columnPathRootSpanName:
-			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceRootSpanAttribute, s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
-		case columnPathRootServiceName:
-			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceRootServiceAttribute, s: traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))})
+		case columnPathRootSpanName, columnPathRootServiceName:
+			attr := traceql.IntrinsicTraceRootSpanAttribute
+			if kv.Key == columnPathRootServiceName {
+				attr = traceql.IntrinsicTraceRootServiceAttribute
+			}
+			// Count a requested projection towards minAttributes while keeping
+			// a missing root absent from AttributeFor.
+			value := traceql.StaticNil
+			if !kv.Value.IsNull() {
+				value = traceql.NewStaticString(unsafeToString(kv.Value.Bytes()))
+			}
+			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: attr, s: value})
 		case columnPathTraceID:
 			sp.traceAttrs = append(sp.traceAttrs, attrVal{a: traceql.IntrinsicTraceIDAttribute, s: traceql.NewStaticString(util.TraceIDToHexString(kv.Value.ByteArray()))})
 		case columnPathDurationNanos:
