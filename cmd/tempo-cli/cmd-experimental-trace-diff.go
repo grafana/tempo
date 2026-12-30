@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"github.com/gogo/protobuf/jsonpb"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/grafana/tempo/v3/pkg/model/tracediff"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
@@ -22,18 +25,18 @@ type experimentalTraceDiffCmd struct {
 }
 
 func (cmd *experimentalTraceDiffCmd) Run(_ *globalOptions) error {
-	base, warningsA, err := readTraceJSONFileWithWarnings(cmd.TraceA, "trace-a")
+	base, warningsA, err := readTraceJSONFile(cmd.TraceA, "trace-a")
 	if err != nil {
 		return fmt.Errorf("read trace-a: %w", err)
 	}
-	compare, warningsB, err := readTraceJSONFileWithWarnings(cmd.TraceB, "trace-b")
+	compare, warningsB, err := readTraceJSONFile(cmd.TraceB, "trace-b")
 	if err != nil {
 		return fmt.Errorf("read trace-b: %w", err)
 	}
 	warnings := warningsA
 	warnings = append(warnings, warningsB...)
 
-	result, err := buildTraceDiffOutput(base, compare, cmd.Format, warnings)
+	result, err := buildTraceDiffOutput(base.Trace, compare.Trace, cmd.Format, warnings)
 	if err != nil {
 		return err
 	}
@@ -83,25 +86,141 @@ func buildTraceDiffOutput(base, compare *tempopb.Trace, format string, warnings 
 	}
 }
 
-func readTraceJSONFileWithWarnings(path string, label string) (*tempopb.Trace, []tracediff.Warning, error) {
-	bytes, err := os.ReadFile(path)
+// readTraceJSONFile reads the trace in the JSON file at path: a
+// TraceByIDResponse, a trace in OTLP JSON, or a trace in the protobuf JSON
+// that Tempo writes. The file must hold one JSON value with no null array
+// elements. The returned response's Trace is never nil, and its Status and
+// Message are set only for a TraceByIDResponse. The warnings say if the trace
+// is partial; label names the file in them.
+func readTraceJSONFile(path string, label string) (*tempopb.TraceByIDResponse, []tracediff.Warning, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, hexIDs, err := normalizeTraceJSON(data)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if resp, ok := unmarshalTraceByIDResponseFull(bytes); ok {
+	if resp, ok := unmarshalTraceByIDResponseFull(data); ok {
 		var warnings []tracediff.Warning
 		if resp.GetStatus() == tempopb.PartialStatus_PARTIAL {
 			warnings = append(warnings, partialTraceWarning(label, path, resp.GetMessage()))
 		}
-		return resp.Trace, warnings, nil
+		return resp, warnings, nil
 	}
 
-	trace := &tempopb.Trace{}
-	if err := tempopb.UnmarshalFromJSONV1(bytes, trace); err != nil {
+	tr, err := unmarshalTraceJSON(data, hexIDs)
+	if err != nil {
 		return nil, nil, err
 	}
-	return trace, nil, nil
+	return &tempopb.TraceByIDResponse{Trace: tr}, nil, nil
+}
+
+// normalizeTraceJSON checks that data is one JSON value with no null array
+// elements, and returns it without its null fields: OTLP JSON allows them for
+// unset fields, but the OTLP parser rejects some. hexIDs reports whether the
+// trace and span IDs are hex, as in OTLP JSON, rather than base64, as in
+// Tempo's JSON. For hex IDs it also renames a top-level batches, the older
+// name of resourceSpans that Tempo's JSON still uses, because the OTLP parser
+// reads only resourceSpans.
+func normalizeTraceJSON(data []byte) (normalized []byte, hexIDs bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, false, err
+	}
+	if len(bytes.TrimSpace(data[dec.InputOffset():])) > 0 {
+		return nil, false, errors.New("the file holds more than one JSON value: pass a file with one trace")
+	}
+	var walk func(v any) error
+	walk = func(v any) error {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, e := range v {
+				if e == nil {
+					delete(v, key)
+					continue
+				}
+				if s, ok := e.(string); ok && !hexIDs && isHexID(key, s) {
+					hexIDs = true
+				}
+				if err := walk(e); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, e := range v {
+				if e == nil {
+					return errors.New("the file has a null array element")
+				}
+				if err := walk(e); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(doc); err != nil {
+		return nil, false, err
+	}
+	if root, ok := doc.(map[string]any); ok && hexIDs {
+		_, hasResourceSpans := root["resourceSpans"]
+		_, hasSnakeCase := root["resource_spans"]
+		if batches, ok := root["batches"]; ok && !hasResourceSpans && !hasSnakeCase {
+			delete(root, "batches")
+			root["resourceSpans"] = batches
+		}
+	}
+	normalized, err = json.Marshal(doc)
+	return normalized, hexIDs, err
+}
+
+// isHexID reports whether the JSON field key with value s is a trace or span
+// ID in hex. The base64 of a 16-byte trace ID or an 8-byte span ID is shorter
+// than its hex, so the length tells the two encodings apart.
+func isHexID(key, s string) bool {
+	var size int
+	switch key {
+	case "traceId", "trace_id":
+		size = 16
+	case "spanId", "span_id", "parentSpanId", "parent_span_id":
+		size = 8
+	default:
+		return false
+	}
+	if len(s) != hex.EncodedLen(size) {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// unmarshalTraceJSON parses a trace in OTLP JSON if hexIDs is set, and in
+// Tempo's protobuf JSON otherwise. Both reject unknown fields, so a file that
+// isn't a trace, such as OTLP logs, fails instead of reading as an empty
+// trace.
+func unmarshalTraceJSON(data []byte, hexIDs bool) (*tempopb.Trace, error) {
+	tr := &tempopb.Trace{}
+	if !hexIDs {
+		if err := tempopb.UnmarshalFromJSONV1(data, tr); err != nil {
+			return nil, err
+		}
+		return tr, nil
+	}
+	td, err := (&ptrace.JSONUnmarshaler{DisallowUnknownFields: true}).UnmarshalTraces(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing OTLP JSON: %w", err)
+	}
+	wire, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(td)
+	if err != nil {
+		return nil, err
+	}
+	if err := tr.Unmarshal(wire); err != nil {
+		return nil, err
+	}
+	return tr, nil
 }
 
 // unmarshalTraceByIDResponseFull parses a v2 TraceByIDResponse wrapper, returning

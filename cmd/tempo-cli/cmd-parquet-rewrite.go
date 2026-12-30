@@ -248,6 +248,12 @@ func (c *countingIterator) Next(ctx context.Context) (common.ID, *tempopb.Trace,
 // block. For example, meta.deleted.json marks it for deletion.
 var reservedFileNames = []string{backend.MetaName, backend.CompactedMetaName, backend.DeletedMetaName, backend.NoCompactFileName}
 
+// isReservedFileName reports whether name is one of reservedFileNames, in any
+// case, since a case-insensitive file system treats them as the same file.
+func isReservedFileName(name string) bool {
+	return slices.ContainsFunc(reservedFileNames, func(reserved string) bool { return strings.EqualFold(reserved, name) })
+}
+
 // checkReport fails before the rewrite if --fingerprint-report cannot be
 // used: the report reads the output with the vParquet5 schema, and its file
 // must not be named like a file that changes how Tempo treats a block.
@@ -259,7 +265,7 @@ func (cmd *parquetRewrite) checkReport(meta *backend.BlockMeta) error {
 		return fmt.Errorf("--fingerprint-report needs a %s block, got %s", vparquet5.VersionString, meta.Version)
 	}
 	name := filepath.Base(cmd.FingerprintReport)
-	if slices.ContainsFunc(reservedFileNames, func(reserved string) bool { return strings.EqualFold(reserved, name) }) {
+	if isReservedFileName(name) {
 		return fmt.Errorf("--fingerprint-report cannot be named %s, a block file that Tempo acts on", name)
 	}
 	return nil

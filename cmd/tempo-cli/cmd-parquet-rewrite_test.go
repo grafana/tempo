@@ -12,10 +12,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 
@@ -23,7 +21,6 @@ import (
 	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/pkg/util/test"
 	"github.com/grafana/tempo/v3/tempodb/backend"
-	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet4"
@@ -592,42 +589,13 @@ func TestParquetRewriteInputColumns(t *testing.T) {
 	require.ErrorContains(t, cmd.Run(), "but the block meta describes", "fingerprints the meta omits are not dropped silently")
 
 	relabel(t, signed, "v9")
-	corruptSimilarityPages(t, signed)
+	corruptColumns(t, signed, isSimilarityColumn)
 	for _, fingerprint := range []string{"none", "v1"} {
 		_, got := rewrite(t, signed, fingerprint)
 		require.Equal(t, 2, got.Traces)
 		require.Zero(t, got.StoredMismatches)
 		require.Equal(t, want.Shingles, got.Shingles, "the traces survive the rewrite")
 	}
-}
-
-// corruptSimilarityPages overwrites the Similarity column chunks of the
-// single-row-group block in dir with bytes that do not decode, leaving the
-// other columns intact.
-func corruptSimilarityPages(t *testing.T, dir string) {
-	t.Helper()
-	path := filepath.Join(dir, vparquet5.DataFileName)
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	pf, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
-	require.NoError(t, err)
-	require.Len(t, pf.Metadata().RowGroups, 1)
-	corrupted := 0
-	for _, col := range pf.Metadata().RowGroups[0].Columns {
-		if !isSimilarityColumn(col.MetaData.PathInSchema) {
-			continue
-		}
-		start := col.MetaData.DataPageOffset
-		if d := col.MetaData.DictionaryPageOffset; d > 0 && d < start {
-			start = d
-		}
-		for i := start; i < start+col.MetaData.TotalCompressedSize; i++ {
-			data[i] = 0xff
-		}
-		corrupted++
-	}
-	require.Positive(t, corrupted)
-	require.NoError(t, os.WriteFile(path, data, 0o600))
 }
 
 type failingIterator struct {
@@ -687,26 +655,15 @@ func TestMeasureAccuracy(t *testing.T) {
 	require.Equal(t, 1.0, acc.ByExactSimilarity[4].Max)
 }
 
-// writeRewriteInputBlock writes traces as an unsigned vParquet5 block and
-// returns the block directory.
+// writeRewriteInputBlock writes traces, with random trace IDs, as an
+// unsigned vParquet5 block and returns the block directory.
 func writeRewriteInputBlock(t *testing.T, traces []*tempopb.Trace) string {
 	t.Helper()
-	root := t.TempDir()
-	rawR, rawW, _, err := local.New(&local.Config{Path: root})
-	require.NoError(t, err)
-
-	sorted := make([]testTrace, 0, len(traces))
+	withIDs := make([]testTrace, 0, len(traces))
 	for _, tr := range traces {
-		sorted = append(sorted, testTrace{traceID: test.ValidTraceID(nil), trace: tr})
+		withIDs = append(withIDs, testTrace{traceID: test.ValidTraceID(nil), trace: tr})
 	}
-	slices.SortFunc(sorted, func(a, b testTrace) int { return bytes.Compare(a.traceID, b.traceID) })
-
-	meta := backend.NewBlockMeta("tenant", uuid.New(), vparquet5.VersionString)
-	meta.TotalObjects = int64(len(traces))
-	cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, RowGroupSizeBytes: 1 << 20}
-	_, err = vparquet5.CreateBlock(context.Background(), cfg, meta, &testIterator{traces: sorted}, backend.NewReader(rawR), backend.NewWriter(rawW))
-	require.NoError(t, err)
-	return filepath.Join(root, meta.TenantID, meta.BlockID.String())
+	return writeTestBlock(t, withIDs, fpBlockOptions{unsigned: true})
 }
 
 // corruptFingerprints rewrites the data file of the signed block in dir so

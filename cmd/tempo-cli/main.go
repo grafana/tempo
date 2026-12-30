@@ -138,7 +138,11 @@ var cli struct {
 	} `cmd:""`
 
 	Experimental struct {
-		TracesDiff experimentalTraceDiffCmd `cmd:"" help:"Compare two local trace JSON files and emit an experimental trace-aware diff or summary"`
+		TracesDiff   experimentalTraceDiffCmd `cmd:"" help:"Compare two local trace JSON files and emit an experimental trace-aware diff or summary"`
+		Fingerprints struct {
+			Inspect fingerprintsInspectCmd `cmd:"" help:"Show the trace fingerprints stored in local vParquet5 blocks"`
+			Similar fingerprintsSimilarCmd `cmd:"" help:"Find the traces in local vParquet5 blocks whose fingerprints are most similar to a given trace"`
+		} `cmd:""`
 	} `cmd:""`
 
 	Redact redactCmd `cmd:"" help:"Submit a redaction request to the backend scheduler"`
