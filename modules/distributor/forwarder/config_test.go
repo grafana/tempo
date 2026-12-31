@@ -3,9 +3,10 @@ package forwarder
 import (
 	"testing"
 
+	"github.com/grafana/dskit/flagext"
 	"github.com/stretchr/testify/require"
 
-	"github.com/grafana/tempo/v3/modules/distributor/forwarder/otlpgrpc"
+	"github.com/grafana/tempo/modules/distributor/forwarder/otlpgrpc"
 )
 
 func TestConfig_Validate(t *testing.T) {
@@ -20,12 +21,12 @@ func TestConfig_Validate(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "ReturnsNoErrorWithValidArguments",
+			name: "ReturnsNoErrorForValidConfig",
 			fields: fields{
 				Name:    "test",
 				Backend: OTLPGRPCBackend,
 				OTLPGRPC: otlpgrpc.Config{
-					Endpoints: nil,
+					Endpoints: flagext.StringSlice{"localhost:4317"},
 					TLS: otlpgrpc.TLSConfig{
 						Insecure: true,
 					},
