@@ -416,7 +416,7 @@ func descendantOfUnion(lhs, rhs []traceql.Span, invert bool, buffer []traceql.Sp
 		return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft)
 	}
 	slices.SortFunc(lhs, sortByLeft)
-	if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) || len(lhs) != len(rhs) {
+	if &lhs[0] != &rhs[0] || len(lhs) != len(rhs) {
 		slices.SortFunc(rhs, sortByLeft)
 	}
 
