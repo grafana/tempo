@@ -10,13 +10,10 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"regexp"
+	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/mostynb/go-grpc-compression/nonclobbering/snappy"
-	"github.com/mostynb/go-grpc-compression/nonclobbering/zstd"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
@@ -32,201 +29,25 @@ import (
 
 	"go.opentelemetry.io/collector/client"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configauth"
 	"go.opentelemetry.io/collector/config/configcompression"
+	"go.opentelemetry.io/collector/config/configgrpc/internal/grpccompression/snappy"
+	"go.opentelemetry.io/collector/config/configgrpc/internal/grpccompression/zstd"
 	"go.opentelemetry.io/collector/config/configmiddleware"
-	"go.opentelemetry.io/collector/config/confignet"
-	"go.opentelemetry.io/collector/config/configopaque"
-	"go.opentelemetry.io/collector/config/configoptional"
-	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/extension/extensionauth"
 )
 
+// DefaultBalancerName is the name of the default load balancer.
+const DefaultBalancerName = "round_robin"
+
 var errMetadataNotFound = errors.New("no request metadata found")
 
-// KeepaliveClientConfig exposes the keepalive.ClientParameters to be used by the exporter.
-// Refer to the original data-structure for the meaning of each parameter:
-// https://godoc.org/google.golang.org/grpc/keepalive#ClientParameters
-type KeepaliveClientConfig struct {
-	Time                time.Duration `mapstructure:"time"`
-	Timeout             time.Duration `mapstructure:"timeout"`
-	PermitWithoutStream bool          `mapstructure:"permit_without_stream,omitempty"`
-	// prevent unkeyed literal initialization
-	_ struct{}
-}
+var (
+	_ confmap.Validator = (*ClientConfig)(nil)
+	_ confmap.Validator = (*ServerConfig)(nil)
+)
 
-// NewDefaultKeepaliveClientConfig returns a new instance of KeepaliveClientConfig with default values.
-func NewDefaultKeepaliveClientConfig() KeepaliveClientConfig {
-	return KeepaliveClientConfig{
-		Time:    time.Second * 10,
-		Timeout: time.Second * 10,
-	}
-}
-
-// BalancerName returns a string with default load balancer value
-func BalancerName() string {
-	return "round_robin"
-}
-
-// ClientConfig defines common settings for a gRPC client configuration.
-type ClientConfig struct {
-	// The target to which the exporter is going to send traces or metrics,
-	// using the gRPC protocol. The valid syntax is described at
-	// https://github.com/grpc/grpc/blob/master/doc/naming.md.
-	Endpoint string `mapstructure:"endpoint,omitempty"`
-
-	// The compression key for supported compression types within collector.
-	Compression configcompression.Type `mapstructure:"compression,omitempty"`
-
-	// TLS struct exposes TLS client configuration.
-	TLS configtls.ClientConfig `mapstructure:"tls,omitempty"`
-
-	// The keepalive parameters for gRPC client. See grpc.WithKeepaliveParams.
-	// (https://godoc.org/google.golang.org/grpc#WithKeepaliveParams).
-	Keepalive configoptional.Optional[KeepaliveClientConfig] `mapstructure:"keepalive,omitempty"`
-
-	// ReadBufferSize for gRPC client. See grpc.WithReadBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#WithReadBufferSize).
-	ReadBufferSize int `mapstructure:"read_buffer_size,omitempty"`
-
-	// WriteBufferSize for gRPC gRPC. See grpc.WithWriteBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#WithWriteBufferSize).
-	WriteBufferSize int `mapstructure:"write_buffer_size,omitempty"`
-
-	// WaitForReady parameter configures client to wait for ready state before sending data.
-	// (https://github.com/grpc/grpc/blob/master/doc/wait-for-ready.md)
-	WaitForReady bool `mapstructure:"wait_for_ready,omitempty"`
-
-	// The headers associated with gRPC requests.
-	Headers configopaque.MapList `mapstructure:"headers,omitempty"`
-
-	// Sets the balancer in grpclb_policy to discover the servers. Default is pick_first.
-	// https://github.com/grpc/grpc-go/blob/master/examples/features/load_balancing/README.md
-	BalancerName string `mapstructure:"balancer_name"`
-
-	// WithAuthority parameter configures client to rewrite ":authority" header
-	// (godoc.org/google.golang.org/grpc#WithAuthority)
-	Authority string `mapstructure:"authority,omitempty"`
-
-	// Auth configuration for outgoing RPCs.
-	Auth configoptional.Optional[configauth.Config] `mapstructure:"auth,omitempty"`
-
-	// Middlewares for the gRPC client.
-	Middlewares []configmiddleware.Config `mapstructure:"middlewares,omitempty"`
-}
-
-// NewDefaultClientConfig returns a new instance of ClientConfig with default values.
-func NewDefaultClientConfig() ClientConfig {
-	return ClientConfig{
-		TLS:          configtls.NewDefaultClientConfig(),
-		Keepalive:    configoptional.Some(NewDefaultKeepaliveClientConfig()),
-		BalancerName: BalancerName(),
-	}
-}
-
-// KeepaliveServerConfig is the configuration for keepalive.
-type KeepaliveServerConfig struct {
-	ServerParameters  configoptional.Optional[KeepaliveServerParameters]  `mapstructure:"server_parameters,omitempty"`
-	EnforcementPolicy configoptional.Optional[KeepaliveEnforcementPolicy] `mapstructure:"enforcement_policy,omitempty"`
-	// prevent unkeyed literal initialization
-	_ struct{}
-}
-
-// NewDefaultKeepaliveServerConfig returns a new instance of KeepaliveServerConfig with default values.
-func NewDefaultKeepaliveServerConfig() KeepaliveServerConfig {
-	return KeepaliveServerConfig{
-		ServerParameters:  configoptional.Some(NewDefaultKeepaliveServerParameters()),
-		EnforcementPolicy: configoptional.Some(NewDefaultKeepaliveEnforcementPolicy()),
-	}
-}
-
-// KeepaliveServerParameters allow configuration of the keepalive.ServerParameters.
-// The same default values as keepalive.ServerParameters are applicable and get applied by the server.
-// See https://godoc.org/google.golang.org/grpc/keepalive#ServerParameters for details.
-type KeepaliveServerParameters struct {
-	MaxConnectionIdle     time.Duration `mapstructure:"max_connection_idle,omitempty"`
-	MaxConnectionAge      time.Duration `mapstructure:"max_connection_age,omitempty"`
-	MaxConnectionAgeGrace time.Duration `mapstructure:"max_connection_age_grace,omitempty"`
-	Time                  time.Duration `mapstructure:"time,omitempty"`
-	Timeout               time.Duration `mapstructure:"timeout,omitempty"`
-	// prevent unkeyed literal initialization
-	_ struct{}
-}
-
-// NewDefaultKeepaliveServerParameters creates and returns a new instance of KeepaliveServerParameters with default settings.
-func NewDefaultKeepaliveServerParameters() KeepaliveServerParameters {
-	return KeepaliveServerParameters{}
-}
-
-// KeepaliveEnforcementPolicy allow configuration of the keepalive.EnforcementPolicy.
-// The same default values as keepalive.EnforcementPolicy are applicable and get applied by the server.
-// See https://godoc.org/google.golang.org/grpc/keepalive#EnforcementPolicy for details.
-type KeepaliveEnforcementPolicy struct {
-	MinTime             time.Duration `mapstructure:"min_time,omitempty"`
-	PermitWithoutStream bool          `mapstructure:"permit_without_stream,omitempty"`
-	// prevent unkeyed literal initialization
-	_ struct{}
-}
-
-// NewDefaultKeepaliveEnforcementPolicy creates and returns a new instance of KeepaliveEnforcementPolicy with default settings.
-func NewDefaultKeepaliveEnforcementPolicy() KeepaliveEnforcementPolicy {
-	return KeepaliveEnforcementPolicy{}
-}
-
-// ServerConfig defines common settings for a gRPC server configuration.
-type ServerConfig struct {
-	// Server net.Addr config. For transport only "tcp" and "unix" are valid options.
-	NetAddr confignet.AddrConfig `mapstructure:",squash"`
-
-	// Configures the protocol to use TLS.
-	// The default value is nil, which will cause the protocol to not use TLS.
-	TLS configoptional.Optional[configtls.ServerConfig] `mapstructure:"tls,omitempty"`
-
-	// MaxRecvMsgSizeMiB sets the maximum size (in MiB) of messages accepted by the server.
-	MaxRecvMsgSizeMiB int `mapstructure:"max_recv_msg_size_mib,omitempty"`
-
-	// MaxConcurrentStreams sets the limit on the number of concurrent streams to each ServerTransport.
-	// It has effect only for streaming RPCs.
-	MaxConcurrentStreams uint32 `mapstructure:"max_concurrent_streams,omitempty,omitempty"`
-
-	// ReadBufferSize for gRPC server. See grpc.ReadBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#ReadBufferSize).
-	ReadBufferSize int `mapstructure:"read_buffer_size,omitempty"`
-
-	// WriteBufferSize for gRPC server. See grpc.WriteBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#WriteBufferSize).
-	WriteBufferSize int `mapstructure:"write_buffer_size,omitempty"`
-
-	// Keepalive anchor for all the settings related to keepalive.
-	Keepalive configoptional.Optional[KeepaliveServerConfig] `mapstructure:"keepalive,omitempty"`
-
-	// Auth for this receiver
-	Auth configoptional.Optional[configauth.Config] `mapstructure:"auth,omitempty"`
-
-	// Include propagates the incoming connection's metadata to downstream consumers.
-	IncludeMetadata bool `mapstructure:"include_metadata,omitempty"`
-
-	// Middlewares for the gRPC server.
-	Middlewares []configmiddleware.Config `mapstructure:"middlewares,omitempty"`
-
-	// prevent unkeyed literal initialization
-	_ struct{}
-}
-
-// NewDefaultServerConfig returns a new instance of ServerConfig with default values.
-func NewDefaultServerConfig() ServerConfig {
-	netAddr := confignet.NewDefaultAddrConfig()
-
-	// We typically want to create a TCP server and listen over a network.
-	netAddr.Transport = confignet.TransportTypeTCP
-
-	return ServerConfig{
-		Keepalive: configoptional.Some(NewDefaultKeepaliveServerConfig()),
-		NetAddr:   netAddr,
-	}
-}
-
-func (cc *ClientConfig) Validate() error {
+func validateClientConfig(cc *ClientConfig) error {
 	if after, ok := strings.CutPrefix(cc.Endpoint, "unix://"); ok {
 		if after == "" {
 			return errors.New("unix socket path cannot be empty")
@@ -251,19 +72,51 @@ func (cc *ClientConfig) Validate() error {
 		}
 	}
 
+	if cc.DialerMiddleware.HasValue() && !configmiddleware.IsCustomTCPRoutingEnabled() {
+		return errors.New("use of the dialer_middleware feature requires to enable the feature gate 'pkg.configmiddleware.CustomTCPRouting'")
+	}
+
 	return nil
 }
 
-// sanitizedEndpoint strips the prefix of either http:// or https:// from configgrpc.ClientConfig.Endpoint.
+// sanitizedEndpoint strips the URI scheme and authority from the endpoint to
+// extract the host:port for validation. It handles http://, https://, and any
+// gRPC resolver scheme URI (e.g. dns:///host:port, passthrough:///host:port).
+// For gRPC URIs of the form "scheme://[authority]/endpoint", the authority is
+// also stripped, matching the parsing behavior of grpc-go's url.Parse approach.
 func (cc *ClientConfig) sanitizedEndpoint() string {
 	switch {
 	case cc.isSchemeHTTP():
 		return strings.TrimPrefix(cc.Endpoint, "http://")
 	case cc.isSchemeHTTPS():
 		return strings.TrimPrefix(cc.Endpoint, "https://")
-	case strings.HasPrefix(cc.Endpoint, "dns://"):
-		r := regexp.MustCompile(`^dns:///?`)
-		return r.ReplaceAllString(cc.Endpoint, "")
+	default:
+		// Only attempt URI parsing if the endpoint contains "://", which
+		// distinguishes a scheme URI (e.g. "dns:///host:port") from a bare
+		// host:port. Without this check, url.Parse("host:port") would
+		// misinterpret "host" as the scheme.
+		if !strings.Contains(cc.Endpoint, "://") {
+			return cc.Endpoint
+		}
+		// Parse as a URI to strip scheme and authority, matching how grpc-go
+		// parses target URIs via url.Parse in grpc.NewClient.
+		u, err := url.Parse(cc.Endpoint)
+		if err != nil {
+			return cc.Endpoint
+		}
+		return strings.TrimPrefix(u.Path, "/")
+	}
+}
+
+// grpcDialTarget returns the target string to pass to grpc.NewClient.
+// For http:// and https:// prefixes (which are not gRPC resolver schemes),
+// the prefix is stripped. For all other endpoints, the value is passed through
+// to grpc.NewClient as-is, allowing any gRPC resolver scheme (e.g. dns:///,
+// passthrough:///, xds:///) to be used directly.
+func (cc *ClientConfig) grpcDialTarget() string {
+	switch {
+	case cc.isSchemeHTTP(), cc.isSchemeHTTPS():
+		return cc.sanitizedEndpoint()
 	default:
 		return cc.Endpoint
 	}
@@ -310,7 +163,16 @@ func (cc *ClientConfig) ToClientConn(
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient(cc.sanitizedEndpoint(), grpcOpts...)
+	if cc.DialerMiddleware.HasValue() {
+		fn, rerr := cc.DialerMiddleware.Get().GetDialer(ctx, extensions)
+		if rerr != nil {
+			return nil, rerr
+		}
+		grpcOpts = append(grpcOpts, grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+			return fn(ctx, "tcp", address)
+		}))
+	}
+	conn, err := grpc.NewClient(cc.grpcDialTarget(), grpcOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -340,13 +202,16 @@ func (cc *ClientConfig) getGrpcDialOptions(
 	extraOpts []ToClientConnOption,
 ) ([]grpc.DialOption, error) {
 	var opts []grpc.DialOption
+	var callOpts []grpc.CallOption
+	callOpts = append(callOpts, grpc.WaitForReady(cc.WaitForReady))
 	if cc.Compression.IsCompressed() {
 		cp, err := getGRPCCompressionName(cc.Compression)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, grpc.WithDefaultCallOptions(grpc.UseCompressor(cp)))
+		callOpts = append(callOpts, grpc.UseCompressor(cp))
 	}
+	opts = append(opts, grpc.WithDefaultCallOptions(callOpts...))
 
 	tlsCfg, err := cc.TLS.LoadTLSConfig(ctx)
 	if err != nil {
@@ -390,7 +255,7 @@ func (cc *ClientConfig) getGrpcDialOptions(
 
 		perRPCCredentials, perr := grpcAuthenticator.PerRPCCredentials()
 		if perr != nil {
-			return nil, err
+			return nil, perr
 		}
 		opts = append(opts, grpc.WithPerRPCCredentials(perRPCCredentials))
 	}
@@ -441,22 +306,17 @@ func (cc *ClientConfig) getGrpcDialOptions(
 		}
 	}
 
+	if cc.UserAgent != "" {
+		opts = append(opts, grpc.WithUserAgent(cc.UserAgent))
+	}
+
 	return opts, nil
 }
 
-func (sc *ServerConfig) Validate() error {
-	if sc.MaxRecvMsgSizeMiB*1024*1024 < 0 {
-		return fmt.Errorf("invalid max_recv_msg_size_mib value, must be between 1 and %d: %d", math.MaxInt/1024/1024, sc.MaxRecvMsgSizeMiB)
+func validateMaxRecvMsgSizeMiB(maxRecvMsgSizeMiB int) error {
+	if maxRecvMsgSizeMiB*1024*1024 < 0 {
+		return fmt.Errorf("invalid max_recv_msg_size_mib value, must be between 1 and %d: %d", math.MaxInt/1024/1024, maxRecvMsgSizeMiB)
 	}
-
-	if sc.ReadBufferSize < 0 {
-		return fmt.Errorf("invalid read_buffer_size value: %d", sc.ReadBufferSize)
-	}
-
-	if sc.WriteBufferSize < 0 {
-		return fmt.Errorf("invalid write_buffer_size value: %d", sc.WriteBufferSize)
-	}
-
 	return nil
 }
 
@@ -511,6 +371,10 @@ func (sc *ServerConfig) getGrpcServerOptions(
 
 	if sc.MaxRecvMsgSizeMiB > 0 && sc.MaxRecvMsgSizeMiB*1024*1024 > 0 {
 		opts = append(opts, grpc.MaxRecvMsgSize(sc.MaxRecvMsgSizeMiB*1024*1024))
+		// The zstd decoder allocates a window as large as the frame declares
+		// before it produces any output, so it has to know what this server
+		// accepts.
+		zstd.SetMaxRecvMsgSize(sc.MaxRecvMsgSizeMiB * 1024 * 1024)
 	}
 
 	if sc.MaxConcurrentStreams > 0 {
