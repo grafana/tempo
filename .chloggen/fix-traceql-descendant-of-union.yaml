@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: traceql
+note: Fix missing spans in `&>>` and `&<<` union descendant/ancestor queries when traces have branching trees or leading unmatched spans.
+issues: []
+subtext:
+user: baijl9924

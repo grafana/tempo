@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -2270,21 +2271,21 @@ func TestDescendantOf(t *testing.T) {
 			name:     "&descendant: basic",
 			lhs:      []traceql.Span{ancestor1},
 			rhs:      []traceql.Span{descendant1a, descendant1b, descendant2a, descendant2b},
-			expected: []traceql.Span{descendant1a, ancestor1, descendant1b},
+			expected: []traceql.Span{descendant1a, descendant1b, ancestor1},
 			union:    true,
 		},
 		{
 			name:     "&descendant: multiple matching trees",
 			lhs:      []traceql.Span{ancestor1, ancestor2},
 			rhs:      []traceql.Span{descendant1a, descendant1b, descendant2a, descendant2b},
-			expected: []traceql.Span{descendant1a, ancestor1, descendant1b, descendant2a, ancestor2, descendant2b},
+			expected: []traceql.Span{descendant1a, descendant1b, descendant2a, descendant2b, ancestor1, ancestor2},
 			union:    true,
 		},
 		{
 			name:     "&descendant: all",
 			lhs:      []traceql.Span{ancestor1, ancestor2, descendant1a, descendant1b, descendant2a, descendant2b, descendant2bb},
 			rhs:      []traceql.Span{ancestor1, ancestor2, descendant1a, descendant1b, descendant2a, descendant2b, descendant2bb},
-			expected: []traceql.Span{descendant1a, ancestor1, descendant1b, descendant2a, ancestor2, descendant2b, descendant2bb},
+			expected: []traceql.Span{descendant1a, descendant1b, descendant2a, descendant2b, descendant2bb, ancestor1, ancestor2},
 			union:    true,
 		},
 		{
@@ -2308,7 +2309,7 @@ func TestDescendantOf(t *testing.T) {
 			rhs:      []traceql.Span{ancestor1},
 			invert:   true,
 			union:    true,
-			expected: []traceql.Span{descendant1a, ancestor1, descendant1b},
+			expected: []traceql.Span{descendant1a, descendant1b, ancestor1},
 		},
 		{
 			name:     "&ancestor: multiple matching trees",
@@ -2316,7 +2317,7 @@ func TestDescendantOf(t *testing.T) {
 			rhs:      []traceql.Span{ancestor1, ancestor2},
 			invert:   true,
 			union:    true,
-			expected: []traceql.Span{descendant1a, ancestor1, descendant1b, descendant2a, ancestor2, descendant2b},
+			expected: []traceql.Span{descendant1a, descendant1b, descendant2a, descendant2b, ancestor1, ancestor2},
 		},
 		{
 			name:     "&ancestor: multi-tier",
@@ -2332,7 +2333,7 @@ func TestDescendantOf(t *testing.T) {
 			rhs:      []traceql.Span{ancestor1, ancestor2, descendant1a, descendant1b, descendant2a, descendant2b, descendant2bb},
 			invert:   true,
 			union:    true,
-			expected: []traceql.Span{descendant1a, ancestor1, descendant1b, descendant2a, ancestor2, descendant2b, descendant2bb},
+			expected: []traceql.Span{descendant1a, descendant1b, descendant2a, descendant2b, descendant2bb, ancestor1, ancestor2},
 		},
 		{
 			name:     "&ancestor: don't match self",
@@ -2348,7 +2349,9 @@ func TestDescendantOf(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &span{}
 
-			actual := s.DescendantOf(tc.lhs, tc.rhs, tc.falseForAll, tc.invert, tc.union, nil)
+			lhs := slices.Clone(tc.lhs)
+			rhs := slices.Clone(tc.rhs)
+			actual := s.DescendantOf(lhs, rhs, tc.falseForAll, tc.invert, tc.union, nil)
 			require.Equal(t, tc.expected, actual)
 		})
 
@@ -2357,16 +2360,132 @@ func TestDescendantOf(t *testing.T) {
 			t.Run(tc.name+"-disconnected", func(t *testing.T) {
 				s := &span{}
 
-				lhs := tc.lhs
-				rhs := tc.rhs
-				lhs = append(lhs, allDisconnected...)
-				rhs = append(rhs, allDisconnected...)
+				lhs := append(slices.Clone(tc.lhs), allDisconnected...)
+				rhs := append(slices.Clone(tc.rhs), allDisconnected...)
+
+				actual := s.DescendantOf(lhs, rhs, tc.falseForAll, tc.invert, tc.union, nil)
+				require.Equal(t, tc.expected, actual)
+			})
+
+			t.Run(tc.name+"-disconnected-lhs", func(t *testing.T) {
+				s := &span{}
+
+				lhs := append(slices.Clone(tc.lhs), allDisconnected...)
+				rhs := slices.Clone(tc.rhs)
+
+				actual := s.DescendantOf(lhs, rhs, tc.falseForAll, tc.invert, tc.union, nil)
+				require.Equal(t, tc.expected, actual)
+			})
+
+			t.Run(tc.name+"-disconnected-rhs", func(t *testing.T) {
+				s := &span{}
+
+				lhs := slices.Clone(tc.lhs)
+				rhs := append(slices.Clone(tc.rhs), allDisconnected...)
 
 				actual := s.DescendantOf(lhs, rhs, tc.falseForAll, tc.invert, tc.union, nil)
 				require.Equal(t, tc.expected, actual)
 			})
 		}
 	}
+}
+
+func TestDescendantOfUnionEdgeCases(t *testing.T) {
+	// Branching tree: root(1,8) -> mid(2,5) -> leaf1(3,4) and root(1,8) -> leaf2(6,7)
+	root := &span{nestedSetLeft: 1, nestedSetRight: 8}
+	mid := &span{nestedSetLeft: 2, nestedSetRight: 5}
+	leaf1 := &span{nestedSetLeft: 3, nestedSetRight: 4}
+	leaf2 := &span{nestedSetLeft: 6, nestedSetRight: 7}
+
+	orphan := &span{nestedSetLeft: 0, nestedSetRight: 0}
+	leadingUnmatched := &span{nestedSetLeft: 1, nestedSetRight: 2}
+	parent := &span{nestedSetLeft: 3, nestedSetRight: 6}
+	child := &span{nestedSetLeft: 4, nestedSetRight: 5}
+
+	// Wide unmatched RHS wrapper around a nested matched pair: outer(1,10), l1(2,5), l2(6,9) -> r2(7,8)
+	outer := &span{nestedSetLeft: 1, nestedSetRight: 10}
+	l1 := &span{nestedSetLeft: 2, nestedSetRight: 5}
+	l2 := &span{nestedSetLeft: 6, nestedSetRight: 9}
+	r2 := &span{nestedSetLeft: 7, nestedSetRight: 8}
+
+	tcs := []struct {
+		name     string
+		lhs      []traceql.Span
+		rhs      []traceql.Span
+		invert   bool
+		expected []traceql.Span
+	}{
+		{
+			name:     "&>> branching tree preserves intermediate ancestor",
+			lhs:      []traceql.Span{root, mid},
+			rhs:      []traceql.Span{leaf1, leaf2},
+			expected: []traceql.Span{leaf1, leaf2, root, mid},
+		},
+		{
+			name:     "&<< branching tree preserves intermediate ancestor",
+			lhs:      []traceql.Span{leaf1, leaf2},
+			rhs:      []traceql.Span{root, mid},
+			invert:   true,
+			expected: []traceql.Span{leaf1, leaf2, root, mid},
+		},
+		{
+			name:     "&>> leading unmatched lhs span preserves rhs descendant",
+			lhs:      []traceql.Span{leadingUnmatched, parent},
+			rhs:      []traceql.Span{child},
+			expected: []traceql.Span{child, parent},
+		},
+		{
+			name:     "&>> orphan span in lhs preserves rhs descendant",
+			lhs:      []traceql.Span{orphan, parent},
+			rhs:      []traceql.Span{child},
+			expected: []traceql.Span{child, parent},
+		},
+		{
+			name:     "&>> orphan span in rhs is ignored",
+			lhs:      []traceql.Span{parent},
+			rhs:      []traceql.Span{orphan, child},
+			expected: []traceql.Span{child, parent},
+		},
+		{
+			name:     "&<< orphan span in rhs preserves lhs descendant",
+			lhs:      []traceql.Span{child},
+			rhs:      []traceql.Span{orphan, parent},
+			invert:   true,
+			expected: []traceql.Span{child, parent},
+		},
+		{
+			name:     "&>> wide unmatched rhs span does not skip inner rhs match",
+			lhs:      []traceql.Span{l1, l2},
+			rhs:      []traceql.Span{outer, r2},
+			expected: []traceql.Span{r2, l2},
+		},
+		{
+			name:     "&>> empty rhs returns nil",
+			lhs:      []traceql.Span{parent},
+			rhs:      []traceql.Span{},
+			expected: nil,
+		},
+		{
+			name:     "&>> empty lhs returns nil",
+			lhs:      []traceql.Span{},
+			rhs:      []traceql.Span{child},
+			expected: nil,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &span{}
+			actual := s.DescendantOf(slices.Clone(tc.lhs), slices.Clone(tc.rhs), false, tc.invert, true, nil)
+			require.Equal(t, tc.expected, actual)
+		})
+	}
+
+	t.Run("same slice aliasing", func(t *testing.T) {
+		all := []traceql.Span{leaf2, root, leaf1, mid}
+		actual := root.DescendantOf(all, all, false, false, true, nil)
+		require.Equal(t, []traceql.Span{mid, leaf1, leaf2, root}, actual)
+	})
 }
 
 func TestChildOf(t *testing.T) {
