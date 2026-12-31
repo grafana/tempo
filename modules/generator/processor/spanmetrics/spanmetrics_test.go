@@ -1557,6 +1557,54 @@ func TestSpanMetricsDimensionMappingTargetAttribute(t *testing.T) {
 	assert.Equal(t, 2.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls))
 }
 
+func TestSpanMetricsDimensionMappingEmptySourceFallsBackToTargetAttribute(t *testing.T) {
+	testRegistry := registry.NewTestRegistry()
+	filteredSpansCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "filtered", "span-metrics")
+	invalidUTF8SpanLabelsCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "invalid_utf8", "span-metrics")
+
+	cfg := Config{}
+	cfg.RegisterFlagsAndApplyDefaults("", nil)
+	cfg.IntrinsicDimensions.SpanKind = false
+	cfg.DimensionMappings = []sharedconfig.DimensionMappings{
+		{
+			Name:        "http_response_status_code",
+			SourceLabel: []string{"http.status_code"},
+			Join:        "",
+		},
+	}
+
+	p, err := New(cfg, testRegistry, filteredSpansCounter, invalidUTF8SpanLabelsCounter)
+	require.NoError(t, err)
+	defer p.Shutdown(context.Background())
+
+	batch := test.MakeBatch(1, nil)
+	for _, ss := range batch.ScopeSpans {
+		for _, s := range ss.Spans {
+			// A present-but-empty source is treated like a missing source,
+			// consistent with the existing mapping logic, so the target
+			// attribute still provides the value.
+			s.Attributes = append(s.Attributes, &common_v1.KeyValue{
+				Key:   "http.status_code",
+				Value: &common_v1.AnyValue{Value: &common_v1.AnyValue_StringValue{StringValue: ""}},
+			})
+			s.Attributes = append(s.Attributes, &common_v1.KeyValue{
+				Key:   "http.response.status_code",
+				Value: &common_v1.AnyValue{Value: &common_v1.AnyValue_IntValue{IntValue: 200}},
+			})
+		}
+	}
+
+	p.PushSpans(context.Background(), &tempopb.PushSpansRequest{Batches: []*trace_v1.ResourceSpans{batch}})
+
+	lbls := labels.FromMap(map[string]string{
+		"service":                   "test-service",
+		"span_name":                 "test",
+		"status_code":               "STATUS_CODE_OK",
+		"http_response_status_code": "200",
+	})
+	assert.Equal(t, 1.0, testRegistry.Query("traces_spanmetrics_calls_total", lbls))
+}
+
 func TestSpanMetricsDimensionMappingTargetAttributeIntrinsicCollision(t *testing.T) {
 	testRegistry := registry.NewTestRegistry()
 	filteredSpansCounter := metricSpansDiscarded.WithLabelValues("test-tenant", "filtered", "span-metrics")
