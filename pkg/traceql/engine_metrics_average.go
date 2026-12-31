@@ -147,6 +147,17 @@ func (a *averageOverTimeAggregator) validate() error {
 	if len(a.by) >= maxGroupBys {
 		return newUnsupportedError(fmt.Sprintf("metrics group by %v values", len(a.by)))
 	}
+
+	if err := a.attr.validate(); err != nil {
+		return err
+	}
+
+	for _, b := range a.by {
+		if err := b.validate(); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
