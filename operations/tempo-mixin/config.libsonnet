@@ -58,29 +58,35 @@
     // dashboards. Off by default; hpa_name is a regex matched against the HPA name.
     // keda_triggers: false skips the KEDA desired-replicas and failures panels for
     // components that only use native HPA resource (cpu) triggers, which KEDA doesn't expose.
+    // title names the component in its row, "<title> - autoscaling".
     autoscaling: {
       gateway: {
         enabled: false,
+        title: 'Gateway',
         keda_triggers: true,
         hpa_name: $._config.autoscaling_hpa_prefix + 'cortex-gw(-internal)?',
       },
       distributor: {
         enabled: false,
+        title: 'Distributor',
         keda_triggers: false,
         hpa_name: $._config.autoscaling_hpa_prefix + 'distributor',
       },
       metrics_generator: {
         enabled: false,
+        title: 'Metrics-generator',
         keda_triggers: true,
         hpa_name: $._config.autoscaling_hpa_prefix + 'metrics-generator',
       },
       query_frontend: {
         enabled: false,
+        title: 'Query Frontend',
         keda_triggers: true,
         hpa_name: $._config.autoscaling_hpa_prefix + 'query-frontend',
       },
       querier: {
         enabled: false,
+        title: 'Querier',
         keda_triggers: true,
         hpa_name: $._config.autoscaling_hpa_prefix + 'querier',
       },
