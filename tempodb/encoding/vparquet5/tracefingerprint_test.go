@@ -266,10 +266,8 @@ func TestTraceFingerprintFromParquetTrace(t *testing.T) {
 	}
 }
 
-// TestCreateBlockWritesFingerprints checks that CreateBlock, asked to compute
-// fingerprints, fills the Similarity columns with the fingerprint of each
-// trace as it is read back and flags the block nocompact. It covers a trace
-// with no spans and a block that stores service.name in a dedicated column.
+// TestCreateBlockWritesFingerprints checks that the stored fingerprints match
+// the traces as read back and that computing them doesn't prevent compaction.
 func TestCreateBlockWritesFingerprints(t *testing.T) {
 	serviceNameColumn := backend.DedicatedColumn{Scope: backend.DedicatedColumnScopeResource, Name: LabelServiceName, Type: backend.DedicatedColumnTypeString}
 	for _, tc := range []struct {
@@ -302,7 +300,7 @@ func TestCreateBlockWritesFingerprints(t *testing.T) {
 			require.Equal(t, TraceSignatureVersionV1, outMeta.Options[TraceSignatureVersionOption])
 			noCompact, err := backend.NewReader(rawR).HasNoCompactFlag(context.Background(), uuid.UUID(outMeta.BlockID), outMeta.TenantID)
 			require.NoError(t, err)
-			require.True(t, noCompact, "compaction would keep one fragment's fingerprint for a merged trace")
+			require.False(t, noCompact, "computing fingerprints alone must not prevent compaction")
 
 			data, err := backend.NewReader(rawR).Read(context.Background(), DataFileName, uuid.UUID(outMeta.BlockID), outMeta.TenantID, nil)
 			require.NoError(t, err)
@@ -338,13 +336,15 @@ func TestCreateBlockFingerprintRequest(t *testing.T) {
 		return iter
 	}
 	for _, tc := range []struct {
-		name    string
-		options map[string]string
-		compute bool
-		iter    common.Iterator
-		wantErr string
+		name      string
+		options   map[string]string
+		compute   bool
+		noCompact bool
+		iter      common.Iterator
+		wantErr   string
 	}{
 		{name: "v1 label alone stores no fingerprints", options: v1Options, iter: protoTraces()},
+		{name: "explicit nocompact without fingerprints", noCompact: true, iter: protoTraces()},
 		{name: "request without the v1 label", compute: true, iter: protoTraces(), wantErr: "needs the block option minhash=v1"},
 		{name: "request with stored rows", options: v1Options, compute: true, iter: &commonIterator{}, wantErr: "only be computed from protobuf traces"},
 	} {
@@ -354,7 +354,13 @@ func TestCreateBlockFingerprintRequest(t *testing.T) {
 			meta := backend.NewBlockMeta("fake", uuid.New(), VersionString)
 			meta.TotalObjects = 1
 			meta.Options = tc.options
-			cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, RowGroupSizeBytes: 1 << 30, ComputeTraceFingerprints: tc.compute}
+			cfg := &common.BlockConfig{
+				BloomFP:                  0.01,
+				BloomShardSizeBytes:      100 * 1024,
+				RowGroupSizeBytes:        1 << 30,
+				ComputeTraceFingerprints: tc.compute,
+				CreateWithNoCompactFlag:  tc.noCompact,
+			}
 
 			outMeta, err := CreateBlock(context.Background(), cfg, meta, tc.iter, backend.NewReader(rawR), backend.NewWriter(rawW))
 			if tc.wantErr != "" {
@@ -366,7 +372,7 @@ func TestCreateBlockFingerprintRequest(t *testing.T) {
 			require.NoError(t, err)
 			noCompact, err := backend.NewReader(rawR).HasNoCompactFlag(context.Background(), uuid.UUID(outMeta.BlockID), outMeta.TenantID)
 			require.NoError(t, err)
-			require.False(t, noCompact)
+			require.Equal(t, tc.noCompact, noCompact)
 
 			data, err := backend.NewReader(rawR).Read(context.Background(), DataFileName, uuid.UUID(outMeta.BlockID), outMeta.TenantID, nil)
 			require.NoError(t, err)

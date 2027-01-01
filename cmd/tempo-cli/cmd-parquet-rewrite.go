@@ -46,7 +46,7 @@ type parquetRewrite struct {
 	BloomFP             float64 `help:"Bloom filter false positive rate. Unset inherits the input block's rate." optional:""`
 	BloomShardSizeBytes int     `help:"Bloom filter shard size in bytes. Unset inherits the input block's shard size." optional:""`
 
-	Fingerprint       string `help:"Trace fingerprints to write: v1 computes them from the traces, none writes none. Required when the input block has fingerprints, which are never copied. A block written with fingerprints is flagged nocompact, because compaction does not recompute them when it merges traces." optional:""`
+	Fingerprint       string `help:"Trace fingerprints to write: v1 computes them from the traces, none omits them. Required when the input block has fingerprints, which are never copied. Only import v1 output into clusters where all compactors recompute fingerprints when merging traces." optional:""`
 	FingerprintReport string `help:"After rewriting, read the vParquet5 output block back and write a JSON report of fingerprint measurements to this new file. Works with or without fingerprints, so two rewrites can be compared." optional:""`
 }
 
@@ -108,9 +108,6 @@ func (cmd *parquetRewrite) writeBlock(enc encoding.VersionedEncoding, meta *back
 		return err
 	}
 	blockCfg.ComputeTraceFingerprints = options[vparquet5.TraceSignatureVersionOption] == vparquet5.TraceSignatureVersionV1
-	if blockCfg.ComputeTraceFingerprints {
-		fmt.Println("Flagging the block nocompact: compaction does not recompute trace fingerprints")
-	}
 
 	newMeta := *meta
 	newMeta.Version = enc.Version()
