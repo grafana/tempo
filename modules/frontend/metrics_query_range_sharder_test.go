@@ -616,3 +616,24 @@ func TestQueryRangeRequestsCost(t *testing.T) {
 		require.Equal(t, jobcost.Cost{Kind: jobcost.KindLiveStore, Estimate: 1000}, req.Cost())
 	})
 }
+
+func TestHashForQueryRangeRequestCompareParameters(t *testing.T) {
+	distinctPairs := [][2]string{
+		{`{ } | compare({ .a = 1 }, 5)`, `{ } | compare({ .a = 1 }, 20)`},
+		{`{ } | compare({ .a = 1 })`, `{ } | compare({ .a = 1 }, 10, 1700000000000000000, 1700000060000000000)`},
+		{`{ } | compare({ .a = 1 }, 10, 1700000000000000000, 1700000060000000000)`, `{ } | compare({ .a = 1 }, 10, 1700000060000000000, 1700000120000000000)`},
+		{`{ } | compare({ .a = 1 }, 5, 1700000000000000000, 1700000060000000000)`, `{ } | compare({ .a = 1 }, 20, 1700000000000000000, 1700000060000000000)`},
+	}
+
+	for _, pair := range distinctPairs {
+		hA := hashForQueryRangeRequest(&tempopb.QueryRangeRequest{Query: pair[0], Step: 60})
+		hB := hashForQueryRangeRequest(&tempopb.QueryRangeRequest{Query: pair[1], Step: 60})
+		require.NotZero(t, hA)
+		require.NotZero(t, hB)
+		require.NotEqual(t, hA, hB, "expected distinct cache hashes for %q and %q", pair[0], pair[1])
+	}
+
+	hImplicit := hashForQueryRangeRequest(&tempopb.QueryRangeRequest{Query: `{ } | compare({ .a = 1 })`, Step: 60})
+	hExplicit := hashForQueryRangeRequest(&tempopb.QueryRangeRequest{Query: `{ } | compare({ .a = 1 }, 10)`, Step: 60})
+	require.Equal(t, hImplicit, hExplicit)
+}

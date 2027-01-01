@@ -309,3 +309,44 @@ func TestCompareTopNValidation(t *testing.T) {
 	_, err = e.CompileMetricsQueryRangeNonRaw(mkReq(`{ } | compare({ .service="x" })`), AggregateModeFinal)
 	require.NoError(t, err)
 }
+
+func TestMetricsCompareStringRoundTrip(t *testing.T) {
+	cases := []struct {
+		name      string
+		query     string
+		canonical string
+	}{
+		{
+			name:      "default topN",
+			query:     `{ .service.name = "api" } | compare({ status = error })`,
+			canonical: "{ .service.name = `api` } | compare({ status = error })",
+		},
+		{
+			name:      "explicit default topN canonicalizes to 1-arg form",
+			query:     `{ } | compare({ .a = 1 }, 10)`,
+			canonical: `{ true } | compare({ .a = 1 })`,
+		},
+		{
+			name:      "custom topN",
+			query:     `{ } | compare({ .a = 1 }, 20)`,
+			canonical: `{ true } | compare({ .a = 1 }, 20)`,
+		},
+		{
+			name:      "selection window",
+			query:     `{ } | compare({ .a = 1 }, 10, 1700000000000000000, 1700000060000000000)`,
+			canonical: `{ true } | compare({ .a = 1 }, 10, 1700000000000000000, 1700000060000000000)`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ast, err := ParseNoOptimizations(tc.query)
+			require.NoError(t, err)
+			require.Equal(t, tc.canonical, ast.String())
+
+			reparsed, err := ParseNoOptimizations(ast.String())
+			require.NoError(t, err)
+			require.Equal(t, ast.String(), reparsed.String())
+		})
+	}
+}
