@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: live-store
+note: fail readiness and service health when the Kafka partition reader stops.
+issues: [8701]
+subtext:
+user: hippi345

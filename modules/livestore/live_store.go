@@ -422,6 +422,7 @@ func (s *LiveStore) startKafkaIngestPath(ctx context.Context) error {
 	if err := services.StartAndAwaitRunning(ctx, s.reader); err != nil {
 		return fmt.Errorf("failed to start partition reader: %w", err)
 	}
+	s.subservicesWatcher.WatchService(s.reader)
 
 	lagCtx, cncl := context.WithCancel(s.ctx)
 	s.lagCancel = cncl
@@ -443,6 +444,7 @@ func (s *LiveStore) running(ctx context.Context) error {
 	case <-ctx.Done():
 		return nil
 	case err := <-s.subservicesWatcher.Chan():
+		metricReady.Set(0)
 		return fmt.Errorf("live-store subservice failed: %w", err)
 	}
 }
@@ -789,6 +791,11 @@ func (s *LiveStore) cutOneInstanceToWal(ctx context.Context, inst *instance, imm
 func (s *LiveStore) CheckReady(_ context.Context) error {
 	if err := s.readyErr.Load(); err != nil {
 		return *err
+	}
+	if s.reader != nil {
+		if failure := s.reader.FailureCase(); failure != nil {
+			return failure
+		}
 	}
 	return nil
 }
