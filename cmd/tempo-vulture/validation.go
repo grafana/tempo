@@ -268,11 +268,9 @@ func (vs *ValidationService) writeValidationTrace(
 	_ context.Context,
 	writer TraceWriter,
 ) (*util.TraceInfo, *tempopb.Trace, error) {
-	traceInfo := util.NewTraceInfoWithMaxLongWrites(
-		vs.clock.Now(),
-		0,
-		vs.config.TempoOrgID,
-	)
+	// Don't limit the long writes: ConstructTraceFromEpoch rebuilds the trace from its
+	// timestamp alone and would return a different trace than the one written.
+	traceInfo := util.NewTraceInfo(vs.clock.Now(), vs.config.TempoOrgID)
 
 	// Construct the trace structure BEFORE writing
 	traceStructure, err := traceInfo.ConstructTraceFromEpoch()

@@ -7,9 +7,12 @@ import (
 	"time"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	v1common "github.com/grafana/tempo/v3/pkg/tempopb/common/v1"
 	v1 "github.com/grafana/tempo/v3/pkg/tempopb/trace/v1"
 	"github.com/grafana/tempo/v3/pkg/util"
+	thrift "github.com/jaegertracing/jaeger-idl/thrift-gen/jaeger"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
@@ -73,6 +76,66 @@ func TestWriteValidationTrace(t *testing.T) {
 				// Verify batches were actually emitted
 				emittedBatches := mockReporter.GetEmittedBatches()
 				assert.NotEmpty(t, emittedBatches, "should have emitted some batches")
+			}
+		})
+	}
+}
+
+// The search validation looks for a random string attribute of the returned trace,
+// so each of them must have been written.
+func TestWriteValidationTraceReturnsWrittenTrace(t *testing.T) {
+	type attribute struct{ key, value string }
+
+	start := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// The timestamp is the seed of the trace, including its number of long writes.
+	for i := range 10 {
+		now := start.Add(time.Duration(i) * time.Second)
+
+		t.Run(now.Format(time.TimeOnly), func(t *testing.T) {
+			mockReporter := &MockReporter{}
+			vs := &ValidationService{
+				config: ValidationConfig{TempoOrgID: "test-org"},
+				clock:  &MockClock{now: now},
+				logger: zap.NewNop(),
+			}
+
+			_, actualTrace, err := vs.writeValidationTrace(context.Background(), mockReporter)
+			require.NoError(t, err)
+
+			written := map[attribute]struct{}{}
+			addWritten := func(tags []*thrift.Tag) {
+				for _, tag := range tags {
+					written[attribute{tag.Key, tag.GetVStr()}] = struct{}{}
+				}
+			}
+			batches := mockReporter.GetEmittedBatches()
+			for _, batch := range batches {
+				written[attribute{"service.name", batch.Process.ServiceName}] = struct{}{}
+				addWritten(batch.Process.Tags)
+				for _, span := range batch.Spans {
+					addWritten(span.Tags)
+				}
+			}
+
+			requireWritten := func(attrs []*v1common.KeyValue) {
+				for _, attr := range attrs {
+					if _, ok := attr.Value.Value.(*v1common.AnyValue_StringValue); !ok {
+						continue
+					}
+					want := attribute{attr.Key, attr.Value.GetStringValue()}
+					_, ok := written[want]
+					require.True(t, ok, "attribute was never written: %+v", want)
+				}
+			}
+			require.Len(t, actualTrace.ResourceSpans, len(batches))
+			for _, resourceSpans := range actualTrace.ResourceSpans {
+				requireWritten(resourceSpans.Resource.Attributes)
+				for _, scopeSpans := range resourceSpans.ScopeSpans {
+					for _, span := range scopeSpans.Spans {
+						requireWritten(span.Attributes)
+					}
+				}
 			}
 		})
 	}
