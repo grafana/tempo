@@ -22,16 +22,10 @@ spec:
       containers:
       - args:
         - -kubernetes.namespace=tracing
-        - -leader-election.enabled=false
         - -server-tls.enabled=true
         - -use-zone-tracker=true
         - -zone-tracker.config-map-name=rollout-operator-zone-tracker
-        env:
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        image: grafana/rollout-operator:v0.42.0
+        image: grafana/rollout-operator:v0.43.0
         imagePullPolicy: IfNotPresent
         name: rollout-operator
         ports:

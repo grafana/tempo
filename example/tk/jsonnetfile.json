@@ -80,7 +80,7 @@
           "subdir": "operations/rollout-operator"
         }
       },
-      "version": "v0.33.0"
+      "version": "v0.43.0"
     },
     {
       "source": {
