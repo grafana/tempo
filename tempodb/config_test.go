@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
@@ -187,6 +188,39 @@ func TestDeprecatedVersions(t *testing.T) {
 		if test.expectedConfig != nil {
 			require.Equal(t, test.expectedConfig, test.cfg)
 		}
+	}
+}
+
+func TestValidateConfigTraceFingerprintVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		version string
+		wantErr string
+	}{
+		{name: "omitted", version: ""},
+		{name: "none", version: common.TraceFingerprintVersionNone},
+		{name: "v1", version: tracefingerprint.Version},
+		{name: "invalid", version: "v2", wantErr: `block config validation failed: unsupported trace_fingerprint_version "v2", supported: v1, none`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{
+				WAL: &wal.Config{},
+				Block: &common.BlockConfig{
+					BloomFP:                 0.01,
+					BloomShardSizeBytes:     1,
+					Version:                 vparquet5.VersionString,
+					TraceFingerprintVersion: tt.version,
+				},
+			}
+			err := validateConfig(cfg)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
 	}
 }
 

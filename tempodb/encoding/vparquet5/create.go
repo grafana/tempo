@@ -158,6 +158,7 @@ type streamingBlock struct {
 
 	withNoCompactFlag bool
 	rawFingerprints   *compactionFingerprinter
+	fingerprintStats  common.TraceFingerprintStats
 	// similarityBytes is added to the size estimate of each trace.
 	similarityBytes int
 
@@ -231,7 +232,7 @@ func (b *streamingBlock) estimateRawSize(row parquet.Row) int {
 
 func (b *streamingBlock) AddRaw(id []byte, row parquet.Row, start, end uint32) error {
 	if b.rawFingerprints != nil {
-		if err := b.rawFingerprints.update(row); err != nil {
+		if err := b.rawFingerprints.update(row, &b.fingerprintStats); err != nil {
 			return err
 		}
 	}

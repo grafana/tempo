@@ -356,6 +356,12 @@ func (rw *readerWriter) CompactWithConfig(ctx context.Context, blockMetas []*bac
 	compactionLevel := CompactionLevelForBlocks(blockMetas)
 	compactionLevelLabel := strconv.Itoa(int(compactionLevel))
 
+	var (
+		fpVersion  string
+		fpStats    common.TraceFingerprintStats
+		hasFPStats bool
+	)
+
 	opts := common.CompactionOptions{
 		BlockConfig:      *rw.cfg.Block,
 		OutputBlocks:     outputBlocks,
@@ -384,6 +390,11 @@ func (rw *readerWriter) CompactWithConfig(ctx context.Context, blockMetas []*bac
 		DedupedSpans: func(replFactor, dedupedSpans int) {
 			metricDedupedSpans.WithLabelValues(strconv.Itoa(replFactor)).Add(float64(dedupedSpans))
 		},
+		FingerprintStats: func(version string, stats common.TraceFingerprintStats) {
+			fpVersion = version
+			fpStats.Add(stats)
+			hasFPStats = true
+		},
 	}
 
 	compactor := enc.NewCompactor(opts)
@@ -391,7 +402,19 @@ func (rw *readerWriter) CompactWithConfig(ctx context.Context, blockMetas []*bac
 	// Compact selected blocks into a larger one
 	newCompactedBlocks, err := compactor.Compact(ctx, rw.logger, rw.r, rw.w, blockMetas)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
+	}
+
+	if hasFPStats {
+		span.SetAttributes(
+			attribute.String("fingerprint.version", fpVersion),
+			attribute.Int64("fingerprint.computed", fpStats.Computed),
+			attribute.Int64("fingerprint.preserved", fpStats.Preserved),
+			attribute.Int64("fingerprint.empty", fpStats.Empty),
+			attribute.Int64("fingerprint.unavailable", fpStats.Unavailable),
+			attribute.Int64("fingerprint.duration_ns", fpStats.Duration.Nanoseconds()),
+		)
 	}
 
 	// mark old blocks compacted, so they don't show up in polling
@@ -422,6 +445,17 @@ func (rw *readerWriter) CompactWithConfig(ctx context.Context, blockMetas []*bac
 	}
 	for _, id := range outputIDs {
 		logArgs = append(logArgs, "blockID", id)
+	}
+	if hasFPStats {
+		logArgs = append(
+			logArgs,
+			"fingerprint_version", fpVersion,
+			"fingerprint_computed", fpStats.Computed,
+			"fingerprint_preserved", fpStats.Preserved,
+			"fingerprint_empty", fpStats.Empty,
+			"fingerprint_unavailable", fpStats.Unavailable,
+			"fingerprint_duration", fpStats.Duration,
+		)
 	}
 	level.Info(rw.logger).Log(logArgs...)
 

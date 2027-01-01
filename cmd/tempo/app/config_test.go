@@ -12,9 +12,12 @@ import (
 
 	"github.com/grafana/tempo/v3/modules/distributor"
 	"github.com/grafana/tempo/v3/modules/storage"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v2"
 )
 
 func TestConfig_CheckConfig(t *testing.T) {
@@ -245,12 +248,80 @@ func TestConfig_CheckConfig(t *testing.T) {
 			}(),
 			expect: []ConfigWarning{warnTracesAndUserConfigurableOverridesStorageConflict},
 		},
+		{
+			name: "invalid trace_fingerprint_version",
+			config: func() *Config {
+				cfg := NewDefaultConfig()
+				cfg.StorageConfig.Trace.Block.TraceFingerprintVersion = "v2"
+				return cfg
+			}(),
+			expect: []ConfigWarning{
+				{
+					Message: `unsupported trace_fingerprint_version "v2", supported: v1, none`,
+					Explain: "Tempo will not start with an invalid storage.trace.block.trace_fingerprint_version configuration; valid values are v1 or none",
+				},
+			},
+		},
 	}
 
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
 			warnings := tc.config.CheckConfig()
 			assert.Equal(t, tc.expect, warnings)
+		})
+	}
+}
+
+func TestConfig_TraceFingerprintVersionYAML(t *testing.T) {
+	tests := []struct {
+		name        string
+		yamlInput   string
+		wantVersion string
+		wantWarn    bool
+	}{
+		{
+			name:        "omitted uses default none",
+			yamlInput:   "storage:\n  trace:\n    block: {}\n",
+			wantVersion: common.TraceFingerprintVersionNone,
+		},
+		{
+			name:        "explicit empty accepted",
+			yamlInput:   "storage:\n  trace:\n    block:\n      trace_fingerprint_version: \"\"\n",
+			wantVersion: "",
+		},
+		{
+			name:        "explicit none",
+			yamlInput:   "storage:\n  trace:\n    block:\n      trace_fingerprint_version: none\n",
+			wantVersion: common.TraceFingerprintVersionNone,
+		},
+		{
+			name:        "v1",
+			yamlInput:   "storage:\n  trace:\n    block:\n      trace_fingerprint_version: v1\n",
+			wantVersion: tracefingerprint.Version,
+		},
+		{
+			name:        "invalid value warns and fails validation",
+			yamlInput:   "storage:\n  trace:\n    block:\n      trace_fingerprint_version: v2\n",
+			wantVersion: "v2",
+			wantWarn:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			require.NoError(t, yaml.UnmarshalStrict([]byte(tt.yamlInput), cfg))
+			require.Equal(t, tt.wantVersion, cfg.StorageConfig.Trace.Block.TraceFingerprintVersion)
+
+			warnings := cfg.CheckConfig()
+			err := common.ValidateConfig(cfg.StorageConfig.Trace.Block)
+			if tt.wantWarn {
+				require.NotEmpty(t, warnings)
+				require.Error(t, err)
+				return
+			}
+			require.Empty(t, warnings)
+			require.NoError(t, err)
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/go-kit/log"
 
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 )
@@ -72,6 +73,35 @@ type Compactor interface {
 	Compact(ctx context.Context, l log.Logger, r backend.Reader, w backend.Writer, inputs []*backend.BlockMeta) ([]*backend.BlockMeta, error)
 }
 
+// TraceFingerprintStats holds per-block or rolled-up trace fingerprint counts and work duration.
+type TraceFingerprintStats struct {
+	Computed    int64
+	Preserved   int64
+	Empty       int64
+	Unavailable int64
+	Duration    time.Duration
+}
+
+func (s *TraceFingerprintStats) Record(status tracefingerprint.Status, elapsed time.Duration) {
+	s.Duration += elapsed
+	switch status {
+	case tracefingerprint.StatusComputed:
+		s.Computed++
+	case tracefingerprint.StatusEmpty:
+		s.Empty++
+	case tracefingerprint.StatusUnavailable:
+		s.Unavailable++
+	}
+}
+
+func (s *TraceFingerprintStats) Add(other TraceFingerprintStats) {
+	s.Computed += other.Computed
+	s.Preserved += other.Preserved
+	s.Empty += other.Empty
+	s.Unavailable += other.Unavailable
+	s.Duration += other.Duration
+}
+
 type CompactionOptions struct {
 	MaxBytesPerTrace int
 	OutputBlocks     uint8
@@ -89,6 +119,7 @@ type CompactionOptions struct {
 	DisconnectedTrace func()
 	RootlessTrace     func()
 	DedupedSpans      func(replFactor, dedupedSpans int)
+	FingerprintStats  func(version string, stats TraceFingerprintStats)
 }
 
 type Iterator interface {
