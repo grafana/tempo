@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: live-store
+note: Reset `tempo_ingest_group_partition_lag_seconds` to zero when a partition has no records left to consume, so an idle partition no longer reports the age of its last record as lag.
+issues: []
+subtext: The lag in seconds is only updated when a record is read. The periodic record-lag export now also zeroes it when the record lag is zero. This applies to every consumer of the ingest lag metrics, including block-builder and metrics-generator.
+user: grafana-assistant
