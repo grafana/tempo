@@ -422,36 +422,30 @@ func (s *span) DescendantOf(lhs, rhs []traceql.Span, falseForAll, invert, union 
 	return buffer
 }
 
-// descendantOfUnion is a special loop designed to handle union descendantOf. technically nestedSetManyManyLoop can logically do this
-// but it contains a pathological case where it devolves to O(n^2) in the worst case (a trace with a single series of nested spans).
-// this loop more directly handles union descendantof.
-//   - iterate the rhs checking to see if it is a descendant of lhs
-//   - break out of the rhs loop when the next span will be in a different branch
-//   - at this point rSpan has the narrowest span (the leaf span) of the branch
-//   - iterate the lhs as long as its in the same branch as rSpan checking for ancestors
-//   - go back to rhs iteration and repeat until slices are exhausted
+// descendantOfUnion finds the union of all matching ancestors in lhs and descendants in rhs
+// (swapped when invert is true) in O(n log n + m log m) time without O(n^2) chain degradation.
+//   - After sorting by nestedSetLeft ascending, a valid span d in rhs has a matching ancestor
+//     in lhs iff the maximum nestedSetRight among valid lhs spans with left < d.left exceeds d.right.
+//   - Symmetrically, a valid span a in lhs has a matching descendant in rhs iff the minimum
+//     nestedSetRight among valid rhs spans with left > a.left is strictly less than a.right.
 func descendantOfUnion(lhs, rhs []traceql.Span, invert bool, buffer []traceql.Span) []traceql.Span {
-	// union is harder b/c we have to find all matches on both the left and rhs
-	slices.SortFunc(lhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
-	if unsafe.SliceData(lhs) != unsafe.SliceData(rhs) { // if these are pointing to the same slice, no reason to sort again
-		slices.SortFunc(rhs, func(a, b traceql.Span) int { return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft) })
-	}
-
-	isAfter := func(a, b *span) bool {
-		return b.nestedSetLeft > a.nestedSetRight
-	}
-	isMatch := func(a, d *span) bool {
-		if d.nestedSetLeft == 0 ||
-			a.nestedSetLeft == 0 ||
-			d.nestedSetRight == 0 ||
-			a.nestedSetRight == 0 {
-			return false
-		}
-		return d.nestedSetLeft > a.nestedSetLeft && d.nestedSetRight < a.nestedSetRight
-	}
-
 	if invert {
 		lhs, rhs = rhs, lhs
+	}
+	if len(lhs) == 0 || len(rhs) == 0 {
+		return buffer
+	}
+
+	sortByLeft := func(a, b traceql.Span) int {
+		return cmp.Compare(a.(*span).nestedSetLeft, b.(*span).nestedSetLeft)
+	}
+	slices.SortFunc(lhs, sortByLeft)
+	if &lhs[0] != &rhs[0] || len(lhs) != len(rhs) {
+		slices.SortFunc(rhs, sortByLeft)
+	}
+
+	isValid := func(s *span) bool {
+		return s.nestedSetLeft != 0 && s.nestedSetRight != 0
 	}
 
 	uniqueSpans := make(map[*span]struct{}) // todo: consider a reusable map, like our buffer slice
@@ -462,47 +456,49 @@ func descendantOfUnion(lhs, rhs []traceql.Span, invert bool, buffer []traceql.Sp
 		}
 	}
 
+	hasAncestor := false
+	var maxAncestorRight int32
 	lidx := 0
-	ridx := 0
-	for lidx < len(lhs) && ridx < len(rhs) {
-		lSpan := lhs[lidx].(*span)
-		rSpan := rhs[ridx].(*span)
-
-		// rhs
-		for ; ridx < len(rhs); ridx++ {
-			rSpan = rhs[ridx].(*span)
-
-			if isMatch(lSpan, rSpan) {
-				addToBuffer(rSpan)
-			}
-
-			// test the next span to see if it is still in the tree of lhs. if not bail!
-			if ridx+1 < len(rhs) && isAfter(rSpan, rhs[ridx+1].(*span)) {
-				ridx++
-				break
-			}
+	for _, r := range rhs {
+		rSpan := r.(*span)
+		if !isValid(rSpan) {
+			continue
 		}
-
-		// lhs
-		// rSpan contains the narrowest span that is in tree for lhs. advance and add lhs until we're out of tree
-		for ; lidx < len(lhs); lidx++ {
-			lSpan = lhs[lidx].(*span)
-
-			// advance LHS until out of tree of RHS
-			if isAfter(rSpan, lSpan) {
-				break
+		for lidx < len(lhs) && lhs[lidx].(*span).nestedSetLeft < rSpan.nestedSetLeft {
+			lSpan := lhs[lidx].(*span)
+			if isValid(lSpan) && (!hasAncestor || lSpan.nestedSetRight > maxAncestorRight) {
+				maxAncestorRight = lSpan.nestedSetRight
+				hasAncestor = true
 			}
-
-			if isMatch(lSpan, rSpan) {
-				addToBuffer(lSpan)
-
-				// if rSpan is in tree of lSpan keep on keeping on
-				if ridx < len(rhs) && isMatch(lSpan, rhs[ridx].(*span)) {
-					break
-				}
-			}
+			lidx++
+		}
+		if hasAncestor && maxAncestorRight > rSpan.nestedSetRight {
+			addToBuffer(rSpan)
 		}
 	}
+
+	lhsStart := len(buffer)
+	hasDescendant := false
+	var minDescendantRight int32
+	ridx := len(rhs) - 1
+	for i := len(lhs) - 1; i >= 0; i-- {
+		lSpan := lhs[i].(*span)
+		if !isValid(lSpan) {
+			continue
+		}
+		for ridx >= 0 && rhs[ridx].(*span).nestedSetLeft > lSpan.nestedSetLeft {
+			rSpan := rhs[ridx].(*span)
+			if isValid(rSpan) && (!hasDescendant || rSpan.nestedSetRight < minDescendantRight) {
+				minDescendantRight = rSpan.nestedSetRight
+				hasDescendant = true
+			}
+			ridx--
+		}
+		if hasDescendant && minDescendantRight < lSpan.nestedSetRight {
+			addToBuffer(lSpan)
+		}
+	}
+	slices.Reverse(buffer[lhsStart:])
 
 	return buffer
 }
