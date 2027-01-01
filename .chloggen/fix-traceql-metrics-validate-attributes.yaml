@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: traceql
+note: Reject unsupported `parent` attributes in TraceQL metrics aggregations and `by(...)` grouping clauses during query validation.
+issues: []
+subtext:
+user: baijl9924
