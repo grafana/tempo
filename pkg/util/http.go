@@ -236,13 +236,13 @@ func decompressFromBuffer(buffer *bytes.Buffer, maxSize int, compression Compres
 	return nil, nil
 }
 
-// tryBufferFromReader attempts to cast the reader to a `*bytes.Buffer` this is possible when using httpgrpc.
-// If it fails it will return nil and false.
+// tryBufferFromReader reports whether the reader exposes a non-nil buffer.
 func tryBufferFromReader(reader io.Reader) (*bytes.Buffer, bool) {
 	if bufReader, ok := reader.(interface {
 		BytesBuffer() *bytes.Buffer
 	}); ok && bufReader != nil {
-		return bufReader.BytesBuffer(), true
+		buf := bufReader.BytesBuffer()
+		return buf, buf != nil
 	}
 	return nil, false
 }
