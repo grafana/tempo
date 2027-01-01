@@ -416,6 +416,16 @@ For the authoritative schema, refer to `tempodb/encoding/vparquet4/schema.go` an
 - Dedicated attribute columns are doubled from 10 to 20 string spares per scope and add 5 integer spares per scope. Event scope is also supported. Array attributes and optional blob configuration are available for selected columns.
 - Additional fields exist for optimization, including span `ChildCount`, rounded start time buckets, and trace-level `ServiceStats` as a list with explicit service names.
 
+## Structural queries on incomplete traces
+
+Tempo assigns separate nested set bounds to each connected part of a trace in a block.
+For example, if span C is missing from A → B → C → D → E, TraceQL can still find A → B and D → E.
+It can't infer a relationship between A and E across the gap.
+
+Use `{nestedSetParent < 0}` to find root spans and `{nestedSetParent = 0}` to find spans whose parent Tempo couldn't resolve.
+In newly written blocks, a span with a missing parent can have a nonzero `nestedSetLeft`.
+Compare bounds only within the same trace in the same block.
+
 ## Trace-level attributes
 
 For speed and ease-of-use, we are projecting several values to columns at the trace-level:

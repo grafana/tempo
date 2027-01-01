@@ -41,6 +41,79 @@ type runnerFn func(*testing.T, *tempopb.Trace, *tempopb.TraceSearchMetadata, []*
 
 const attributeWithTerminalChars = `{ } ( ) = ~ ! < > & | ^`
 
+func TestSearchIncompleteTrace(t *testing.T) {
+	for _, enc := range encoding.AllEncodingsForWrites() {
+		t.Run(enc.Version(), func(t *testing.T) {
+			id := test.ValidTraceID(nil)
+			// C is missing between A and its two branches D -> E -> F and G.
+			tr := test.WrapSpansAsTrace(
+				test.MakeSpanPruningSpan(id, []byte("aaaaaaaa"), nil, "A", 1, 10),
+				test.MakeSpanPruningSpan(id, []byte("dddddddd"), []byte("cccccccc"), "D", 2, 8),
+				test.MakeSpanPruningSpan(id, []byte("eeeeeeee"), []byte("dddddddd"), "E", 3, 7),
+				test.MakeSpanPruningSpan(id, []byte("ffffffff"), []byte("eeeeeeee"), "F", 4, 6),
+				test.MakeSpanPruningSpan(id, []byte("gggggggg"), []byte("cccccccc"), "G", 2, 8),
+			)
+			checkSearchSpanNames(t, enc.Version(), testData{id: id, t: tr, end: 1}, []spanNameQuery{
+				{`{nestedSetParent < 0}`, []string{"A"}},
+				{`{nestedSetParent = 0}`, []string{"D", "G"}},
+				{`{name = "D"} > {}`, []string{"E"}},
+				{`{name = "D"} >> {}`, []string{"E", "F"}},
+				{`{name = "A"} >> {}`, nil},
+				{`{name = "D"} ~ {name = "G"}`, nil},
+			})
+		})
+	}
+}
+
+func TestSearchChildCountWithCycle(t *testing.T) {
+	id := test.ValidTraceID(nil)
+	// D and G form a cycle. E still has a child even though the traversal never reaches it.
+	tr := test.WrapSpansAsTrace(
+		test.MakeSpanPruningSpan(id, []byte("aaaaaaaa"), nil, "A", 1, 10),
+		test.MakeSpanPruningSpan(id, []byte("dddddddd"), []byte("gggggggg"), "D", 2, 8),
+		test.MakeSpanPruningSpan(id, []byte("eeeeeeee"), []byte("dddddddd"), "E", 3, 7),
+		test.MakeSpanPruningSpan(id, []byte("ffffffff"), []byte("eeeeeeee"), "F", 4, 6),
+		test.MakeSpanPruningSpan(id, []byte("gggggggg"), []byte("dddddddd"), "G", 2, 8),
+	)
+	checkSearchSpanNames(t, vparquet5.VersionString, testData{id: id, t: tr, end: 1}, []spanNameQuery{
+		{`{name = "E" && span:childCount = 0}`, nil},
+		{`{span:childCount = 0}`, []string{"A", "F"}},
+		{`{span:childCount = 1}`, []string{"E", "G"}},
+		{`{span:childCount = 2}`, []string{"D"}},
+	})
+}
+
+type spanNameQuery struct {
+	query string
+	want  []string
+}
+
+func checkSearchSpanNames(t *testing.T, version string, data testData, queries []spanNameQuery) {
+	t.Helper()
+	r, w, _, err := New(testingConfig(t.TempDir(), version, nil), nil, log.NewNopLogger())
+	require.NoError(t, err)
+	t.Cleanup(r.Shutdown)
+
+	block := cutTestBlockWithTraces(t, w, []testData{data})
+	fetcher := traceql.NewSpansetFetcherWrapper(func(ctx context.Context, req traceql.FetchSpansRequest) (traceql.FetchSpansResponse, error) {
+		return block.Fetch(ctx, req, common.DefaultSearchOptions())
+	})
+	for _, tc := range queries {
+		req := &tempopb.SearchRequest{Query: tc.query + " | select(name)", SpansPerSpanSet: 20}
+		res, err := traceql.NewEngine().ExecuteSearch(t.Context(), req, fetcher)
+		require.NoError(t, err, tc.query)
+		var names []string
+		for _, tr := range res.Traces {
+			for _, ss := range tr.SpanSets {
+				for _, s := range ss.Spans {
+					names = append(names, s.Name)
+				}
+			}
+		}
+		assert.ElementsMatch(t, tc.want, names, tc.query)
+	}
+}
+
 func TestSearchCompleteBlock(t *testing.T) {
 	t.Parallel()
 	for _, v := range encoding.AllEncodingsForWrites() {
