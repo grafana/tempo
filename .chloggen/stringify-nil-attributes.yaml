@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: tempo
+note: Prevent a panic when formatting trace attributes with missing or nested nil values.
+issues: []
+user: loglapa
