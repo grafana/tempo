@@ -10,6 +10,7 @@ import (
 	"github.com/grafana/tempo/v3/pkg/traceql"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/internal/rootname"
 	"github.com/parquet-go/parquet-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -428,10 +429,21 @@ func searchKeyValues(definitionLevel int, keyPath, stringPath, intPath, floatPat
 // searchSpecialTagValues searches a parquet file for all values for the provided column. It first attempts
 // to only pull all values from the column's dictionary. If this fails it falls back to scanning the entire path.
 func searchSpecialTagValues(ctx context.Context, column string, pf *parquet.File, cb common.TagValuesCallbackV2, opts common.SearchOptions) error {
+	makeIter := makeIterFunc(ctx, rowGroupsFromFile(pf, opts), pf)
 	pred := newReportValuesPredicate(cb)
-	rgs := rowGroupsFromFile(pf, opts)
-
-	iter := makeIterFunc(ctx, rgs, pf)(column, pred, "")
+	// A dictionary entry alone cannot distinguish an empty name from a
+	// missing root. Defer just this value until we can verify a matching row.
+	var checkEmpty bool
+	if column == columnPathRootSpanName || column == columnPathRootServiceName {
+		pred.cb = func(v traceql.Static) bool {
+			if v.EncodeToString(false) == "" {
+				checkEmpty = true
+				return false
+			}
+			return cb(v)
+		}
+	}
+	iter := makeIter(column, pred, "")
 	defer iter.Close()
 
 	// reportValuesPredicate reports values to cb as a side effect and only produces a match
@@ -440,6 +452,18 @@ func searchSpecialTagValues(ctx context.Context, column string, pf *parquet.File
 	// remaining row groups are dropped rather than scanned.
 	if _, err := iter.Next(); err != nil {
 		return fmt.Errorf("iter.Next failed: %w", err)
+	}
+
+	if checkEmpty && !pred.stop {
+		empty := rootname.NewIterator(makeIter, column, rootNameColumns, pq.NewStringEqualPredicate(""), "")
+		defer empty.Close()
+		match, err := empty.Next()
+		if err != nil {
+			return err
+		}
+		if match != nil {
+			cb(traceql.NewStaticString(""))
+		}
 	}
 
 	return nil

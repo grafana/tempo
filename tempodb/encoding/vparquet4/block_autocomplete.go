@@ -1179,21 +1179,13 @@ func createDistinctTraceIterator(
 			}
 			traceIters = append(traceIters, makeIter(columnPathDurationNanos, pred, selectAs(cond.Attribute, columnPathDurationNanos)))
 
-		case traceql.IntrinsicTraceRootSpan:
-			var pred parquetquery.Predicate
-			pred, err = createStringPredicate(cond.Op, cond.Operands)
+		case traceql.IntrinsicTraceRootSpan, traceql.IntrinsicTraceRootService:
+			path := intrinsicColumnLookups[cond.Attribute.Intrinsic].columnPath
+			iter, err := createRootNameIterator(makeIter, cond, path, selectAs(cond.Attribute, path))
 			if err != nil {
 				return nil, err
 			}
-			traceIters = append(traceIters, makeIter(columnPathRootSpanName, pred, selectAs(cond.Attribute, columnPathRootSpanName)))
-
-		case traceql.IntrinsicTraceRootService:
-			var pred parquetquery.Predicate
-			pred, err = createStringPredicate(cond.Op, cond.Operands)
-			if err != nil {
-				return nil, err
-			}
-			traceIters = append(traceIters, makeIter(columnPathRootServiceName, pred, selectAs(cond.Attribute, columnPathRootServiceName)))
+			traceIters = append(traceIters, iter)
 		}
 	}
 

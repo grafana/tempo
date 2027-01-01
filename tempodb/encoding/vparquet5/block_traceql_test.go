@@ -30,6 +30,7 @@ import (
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/backend/local"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
+	"github.com/grafana/tempo/v3/tempodb/encoding/internal/encodingtest"
 )
 
 func TestCreateIntPredicateFromFloat(t *testing.T) {
@@ -1249,6 +1250,143 @@ func searchesThatDontMatch(t *testing.T) []struct {
 				},
 			},
 		},
+	}
+}
+
+func TestTraceQLEmptyRootNames(t *testing.T) {
+	const second = uint64(time.Second)
+	encode := func(id byte, service string, spans ...*v1.Span) *Trace {
+		for _, s := range spans {
+			s.StartTimeUnixNano = second + 1
+			s.EndTimeUnixNano = second + 2
+			s.Attributes = []*v1_common.KeyValue{test.MakeAttribute("foo", "bar")}
+		}
+		tr, _ := traceToParquet(&backend.BlockMeta{}, test.ValidTraceID([]byte{id}), &tempopb.Trace{ResourceSpans: []*v1.ResourceSpans{{
+			Resource:   &v1_resource.Resource{Attributes: []*v1_common.KeyValue{test.MakeAttribute(LabelServiceName, service)}},
+			ScopeSpans: []*v1.ScopeSpans{{Spans: spans}},
+		}}}, nil)
+		return tr
+	}
+	root := &v1.Span{SpanId: []byte{1, 0, 0, 0, 0, 0, 0, 0}}
+	child := &v1.Span{SpanId: []byte{2, 0, 0, 0, 0, 0, 0, 0}, ParentSpanId: root.SpanId, Name: "child"}
+	orphan := &v1.Span{SpanId: []byte{3, 0, 0, 0, 0, 0, 0, 0}, ParentSpanId: root.SpanId, Name: "orphan"}
+	named := &v1.Span{SpanId: []byte{4, 0, 0, 0, 0, 0, 0, 0}, Name: "cleared"}
+	dup := &v1.Span{SpanId: []byte{5, 0, 0, 0, 0, 0, 0, 0}, ParentSpanId: named.SpanId, Name: "dup"}
+
+	// Three spans with the same ID cause the nested-set assignment to be undone.
+	missing := encode(1, "orphan-svc", orphan)
+	empty := encode(2, "", child, root)
+	unnumbered := encode(3, "cleared-svc", named, dup, dup, dup)
+	require.Zero(t, unnumbered.ResourceSpans[0].ScopeSpans[0].Spans[0].ParentID)
+	require.Equal(t, "cleared", unnumbered.RootSpanName)
+	b := makeBackendBlockWithTraces(t, []*Trace{missing, empty, unnumbered})
+	orphanOnly := makeBackendBlockWithTraces(t, []*Trace{missing})
+	encodingtest.CheckTraceQLRootNames(t, b, orphanOnly, missing.TraceID, empty.TraceID, unnumbered.TraceID)
+	t.Run("same-trace child_of without a root", func(t *testing.T) {
+		id := test.ValidTraceID([]byte{1})
+		linked := encode(1, "orphan-svc", &v1.Span{
+			TraceId: id, SpanId: orphan.SpanId, Name: "orphan",
+			Links: []*v1.Span_Link{{
+				TraceId: id, SpanId: root.SpanId,
+				Attributes: []*v1_common.KeyValue{test.MakeAttribute("opentracing.ref_type", "child_of")},
+			}},
+		})
+		require.Empty(t, linked.RootSpanName)
+		require.Empty(t, linked.RootServiceName)
+		mixed := makeBackendBlockWithTraces(t, []*Trace{linked, empty, unnumbered})
+		only := makeBackendBlockWithTraces(t, []*Trace{linked})
+		encodingtest.CheckTraceQLRootNames(t, mixed, only, linked.TraceID, empty.TraceID, unnumbered.TraceID)
+
+		// A child_of in another trace and an unrelated attribute on a
+		// same-trace link must not hide the real, empty-named root.
+		other := test.ValidTraceID([]byte{2})
+		arrayRef := &v1_common.KeyValue{
+			Key: "opentracing.ref_type",
+			Value: &v1_common.AnyValue{Value: &v1_common.AnyValue_ArrayValue{
+				ArrayValue: &v1_common.ArrayValue{Values: []*v1_common.AnyValue{
+					{Value: &v1_common.AnyValue_StringValue{StringValue: "child_of"}},
+				}},
+			}},
+		}
+		withLinks := encode(2, "", child, &v1.Span{
+			TraceId: other, SpanId: root.SpanId,
+			Links: []*v1.Span_Link{
+				{TraceId: id, SpanId: orphan.SpanId, Attributes: []*v1_common.KeyValue{
+					test.MakeAttribute("opentracing.ref_type", "child_of"),
+				}},
+				{TraceId: other, SpanId: child.SpanId, Attributes: []*v1_common.KeyValue{
+					test.MakeAttribute("opentracing.ref_type", "follows_from"),
+					test.MakeAttribute("unrelated", "child_of"),
+				}},
+				{TraceId: other, SpanId: orphan.SpanId, Attributes: []*v1_common.KeyValue{arrayRef}},
+			},
+		})
+		control := makeBackendBlockWithTraces(t, []*Trace{linked, withLinks, unnumbered})
+		encodingtest.CheckTraceQLRootNames(t, control, only, linked.TraceID, withLinks.TraceID, unnumbered.TraceID)
+	})
+
+	opts := common.DefaultSearchOptions()
+	t.Run("empty root without nested-set numbering", func(t *testing.T) {
+		tr := encode(4, "", root, child, child, child)
+		require.Zero(t, tr.ResourceSpans[0].ScopeSpans[0].Spans[0].ParentID)
+		block := makeBackendBlockWithTraces(t, []*Trace{tr})
+		req := traceql.MustExtractFetchSpansRequestWithMetadata(`{ rootName = "" && rootServiceName = "" }`)
+		res, err := block.Fetch(t.Context(), req, opts)
+		require.NoError(t, err)
+		defer res.Results.Close()
+		ss, err := res.Results.Next(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, ss)
+		require.Len(t, ss.Spans, 4)
+	})
+
+	const mixed = `{ rootName = "" || rootName = "cleared" }`
+	emptySpans := []*v1.Span{root, child}
+	bothRoots := []*v1.Span{root, child, named, dup, dup, dup}
+	for _, tc := range []struct {
+		query     string
+		skip      string
+		selectAll bool
+		want      []*v1.Span
+	}{
+		{`{ rootServiceName = "" }`, "", false, emptySpans},
+		{`{ rootName =~ "^$" }`, "", false, emptySpans},
+		{mixed, "", false, bothRoots},
+		{mixed, traceql.TransformationOrToIn, false, bothRoots},
+		{`{ name = "orphan" }`, "", true, []*v1.Span{orphan}},
+	} {
+		t.Run("span only/"+tc.query+tc.skip, func(t *testing.T) {
+			_, _, filter, req, err := traceql.Compile(tc.query, traceql.WithSkipOptimization(tc.skip))
+			require.NoError(t, err)
+			req.SecondPass = func(ss *traceql.Spanset) ([]*traceql.Spanset, error) {
+				return filter([]*traceql.Spanset{ss})
+			}
+			req.SecondPassConditions = traceql.SearchMetaConditions()
+			req.SecondPassSelectAll = tc.selectAll
+			resp, err := b.FetchSpans(t.Context(), *req, opts)
+			require.NoError(t, err)
+			defer resp.Results.Close()
+			var ids []string
+			for {
+				sp, err := resp.Results.Next(t.Context())
+				require.NoError(t, err)
+				if sp == nil {
+					break
+				}
+				ids = append(ids, util.SpanIDToHexString(sp.ID()))
+				if bytes.Equal(sp.ID(), orphan.SpanId) {
+					_, ok := sp.AttributeFor(traceql.IntrinsicTraceRootSpanAttribute)
+					require.False(t, ok)
+					_, ok = sp.AttributeFor(traceql.IntrinsicTraceRootServiceAttribute)
+					require.False(t, ok)
+				}
+			}
+			var want []string
+			for _, s := range tc.want {
+				want = append(want, util.SpanIDToHexString(s.SpanId))
+			}
+			require.ElementsMatch(t, want, ids)
+		})
 	}
 }
 

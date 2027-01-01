@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: traceql
+note: 'Distinguish missing roots from empty `rootName` and `rootServiceName` values in TraceQL searches, metrics and autocomplete.'
+issues: []
+user: adityareddy-dev
