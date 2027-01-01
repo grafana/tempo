@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: traceql
+note: "Return the correct spans for comparisons with the value on the left, such as `{ 2s < duration }`."
+issues: []
+subtext:
+user: IshaanNene

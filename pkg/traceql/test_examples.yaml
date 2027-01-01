@@ -1,5 +1,11 @@
 # valid queries parse successfully and return nil when calling .validate()
 valid:
+  # static on lhs of ordering comparisons
+  - '{ 2s < duration }'
+  - '{ 2s <= duration }'
+  - '{ 5 > span.num }'
+  - '{ 5 >= span.num }'
+  - '{ !(2s < duration) }'
   # spanset filters
   - '{ true }'
   - '{ !true }'
@@ -583,13 +589,6 @@ unsupported:
   - '{ (span.a + 1) = nil }'
   - '{ (span.a + 1) != nil }'
   - '{ !((span.a + 1) != nil) }'
-  # static on lhs of ordering comparisons - will be valid when supported
-  - '{ 2s < duration }'
-  - '{ 2s <= duration }'
-  - '{ 5 > span.num }'
-  - '{ 5 >= span.num }'
-  - '{ !(2s < duration) }'
-  - '{ !("test" != .c || ((true && .b) || 3 < .a)) }'
   # static boolean in OR expressions, negated AND expressions, and AND comparisons - will be valid when supported
   # blocked because static true/false can match spans missing every referenced attribute, so fetch would need
   # to push down a match-all predicate (such as StartTime) and currently does not
@@ -602,6 +601,7 @@ unsupported:
   - '{ !(false && span.foo = "bar") }'
   - '{ !((span.foo = "bar" && false) || span.baz = "x") }'
   - '{ !(!(!(span.foo = "bar" && false))) }'
+  - '{ !("test" != .c || ((true && .b) || 3 < .a)) }'
   - '{ !((span.foo = "bar" && false) = true) }'
   - '{ (span.foo = "bar" && false) = false }'
   - '{ false = (span.foo = "bar" && false) }'

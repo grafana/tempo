@@ -19,7 +19,6 @@ subtext: |
   The following queries now fail validation with an `unsupported` error instead of silently returning wrong spans:
   - Unscoped `= nil` checks (e.g. `{ .foo = nil }`); use an explicit scope such as `{ span.foo = nil }` or `{ resource.foo = nil }` instead.
   - Event and link `= nil` checks and `!` negations (e.g. `{ event.foo = nil }`, `{ !(event.foo = "a") }`). Direct `!=` and `!~` on event/link attributes remain supported.
-  - Static values on the left-hand side of ordering comparisons (e.g. `{ 2s < duration }`); rewrite with the attribute on the left (`{ duration > 2s }`).
   - Static booleans in `||` expressions (e.g. `{ .a || true }`), `= nil` / `!= nil` on non-attribute expressions, and spanset filters after `select()`.
 
 # The GitHub handle (without the leading @) of the change's author. Rendered as "(@handle)".

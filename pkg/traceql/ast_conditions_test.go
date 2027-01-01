@@ -431,6 +431,41 @@ func TestBinaryOperation_extractConditions(t *testing.T) {
 	}
 }
 
+func TestBinaryOperation_extractConditionsOperandOrder(t *testing.T) {
+	tests := []struct {
+		attrFirst   string
+		staticFirst string
+		wantOp      Operator
+	}{
+		{"{ duration > 2s }", "{ 2s < duration }", OpGreater},
+		{"{ duration >= 2s }", "{ 2s <= duration }", OpGreaterEqual},
+		{"{ duration < 2s }", "{ 2s > duration }", OpLess},
+		{"{ duration <= 2s }", "{ 2s >= duration }", OpLessEqual},
+		{"{ duration = 2s }", "{ 2s = duration }", OpEqual},
+		{"{ duration != 2s }", "{ 2s != duration }", OpNotEqual},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.staticFirst, func(t *testing.T) {
+			want := []Condition{newCondition(IntrinsicDurationAttribute, tt.wantOp, NewStaticDuration(2*time.Second))}
+
+			for _, query := range []string{tt.attrFirst, tt.staticFirst} {
+				expr, err := Parse(query)
+				require.NoError(t, err)
+				require.NoError(t, expr.validate())
+
+				pipeline, ok := expr.SinglePipeline()
+				require.True(t, ok)
+
+				req := &FetchSpansRequest{AllConditions: true}
+				pipeline.extractConditions(req)
+				require.Equal(t, want, req.Conditions, query)
+				require.True(t, req.AllConditions, query)
+			}
+		})
+	}
+}
+
 func TestUnaryOperation_extractConditions(t *testing.T) {
 	tests := []struct {
 		query         string
