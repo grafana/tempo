@@ -166,8 +166,9 @@ func ParseProtoReader(ctx context.Context, reader io.Reader, expectedSize, maxSi
 
 func decompressRequest(reader io.Reader, expectedSize, maxSize int, compression CompressionType, sp trace.Span) (body []byte, err error) {
 	defer func() {
-		if err != nil && len(body) > maxSize {
+		if err == nil && len(body) > maxSize {
 			err = fmt.Errorf(messageSizeLargerErrFmt, len(body), maxSize)
+			body = nil
 		}
 	}()
 	if expectedSize > maxSize {
