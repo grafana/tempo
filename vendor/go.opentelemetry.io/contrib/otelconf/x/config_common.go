@@ -5,7 +5,6 @@ package x
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 
@@ -162,6 +161,18 @@ func unmarshalSamplerTypes(raw map[string]any, plain *Sampler) {
 	if _, ok := raw["always_off"]; ok {
 		plain.AlwaysOff = AlwaysOffSampler{}
 	}
+
+	delete(raw, "always_on")
+	delete(raw, "always_off")
+	delete(raw, "composite/development")
+	delete(raw, "jaeger_remote/development")
+	delete(raw, "parent_based")
+	delete(raw, "probability/development")
+	delete(raw, "trace_id_ratio_based")
+
+	if len(raw) > 0 {
+		plain.AdditionalProperties = raw
+	}
 }
 
 // unmarshalMetricProducer handles opencensus metric producer unmarshaling.
@@ -289,7 +300,9 @@ func createHeadersConfig(headers []NameStringValuePair, headersList *string) (ma
 		// Parsing follows https://github.com/open-telemetry/opentelemetry-configuration/blob/568e5080816d40d75792eb754fc96bde09654159/schema/type_descriptions.yaml#L584.
 		headerslist, err := baggage.Parse(*headersList)
 		if err != nil {
-			return nil, errors.Join(newErrInvalid("invalid headers_list"), err)
+			// Do not wrap err: it quotes the offending list member, and
+			// header values are often credentials.
+			return nil, newErrInvalid("invalid headers_list")
 		}
 		for _, kv := range headerslist.Members() {
 			result[kv.Key()] = kv.Value()

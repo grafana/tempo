@@ -190,6 +190,34 @@ func WithTracerProviderOptions(opts ...sdktrace.TracerProviderOption) Configurat
 	})
 }
 
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (j *Resource) UnmarshalYAML(unmarshal func(any) error) error {
+	var raw struct {
+		Attributes any `yaml:"attributes"`
+	}
+
+	if err := unmarshal(&raw); err != nil {
+		return err
+	}
+
+	if attributes, ok := raw.Attributes.([]any); ok {
+		for i, attr := range attributes {
+			if attr == nil {
+				return fmt.Errorf(
+					"resource.attributes[%d]: null attribute is invalid", i,
+				)
+			}
+		}
+	}
+
+	type Plain Resource
+	plain := Plain(*j)
+
+	err := unmarshal(&plain)
+	*j = Resource(plain)
+	return err
+}
+
 // ParseYAML parses a YAML configuration file into an OpenTelemetryConfiguration.
 func ParseYAML(file []byte) (*OpenTelemetryConfiguration, error) {
 	file, err := provider.ReplaceEnvVars(file)
@@ -213,7 +241,9 @@ func createHeadersConfig(headers []NameStringValuePair, headersList *string) (ma
 		// Parsing follows https://github.com/open-telemetry/opentelemetry-configuration/blob/568e5080816d40d75792eb754fc96bde09654159/schema/type_descriptions.yaml#L584.
 		headerslist, err := baggage.Parse(*headersList)
 		if err != nil {
-			return nil, fmt.Errorf("invalid headers list: %w", err)
+			// Do not wrap err: it quotes the offending list member, and
+			// header values are often credentials.
+			return nil, errors.New("invalid headers list")
 		}
 		for _, kv := range headerslist.Members() {
 			result[kv.Key()] = kv.Value()
