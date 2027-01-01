@@ -67,15 +67,20 @@ func (rw *readerWriter) ClearBlock(blockID uuid.UUID, tenantID string) error {
 	path := backend.RootPath(blockID, tenantID, rw.cfg.Prefix) + "/"
 	level.Debug(rw.logger).Log("msg", "deleting block", "block path", path)
 
-	// ListObjects(bucket, prefix, marker, delimiter string, maxKeys int)
-	res, err := rw.core.ListObjects(rw.cfg.Bucket, path, "", "/", 0)
+	// Collect all pages before deleting anything.
+	// A failed listing must not leave a partially cleared block.
+	var objects []minio.ObjectInfo
+	err := rw.listObjects(path, func(page []minio.ObjectInfo, _ []minio.CommonPrefix) {
+		objects = append(objects, page...)
+	})
 	if err != nil {
 		return fmt.Errorf("error listing objects in bucket %s: %w", rw.cfg.Bucket, err)
 	}
 
-	level.Debug(rw.logger).Log("msg", "listing objects", "found", len(res.Contents))
-	for _, obj := range res.Contents {
-		err = rw.core.RemoveObject(context.TODO(), rw.cfg.Bucket, obj.Key, minio.RemoveObjectOptions{})
+	level.Debug(rw.logger).Log("msg", "listing objects", "found", len(objects))
+
+	for _, obj := range objects {
+		err := rw.core.RemoveObject(context.TODO(), rw.cfg.Bucket, obj.Key, minio.RemoveObjectOptions{})
 		if err != nil {
 			return fmt.Errorf("error deleting obj from s3: %s: %w", obj.Key, err)
 		}

@@ -45,6 +45,7 @@ type readerWriter struct {
 	hedgedCore        *minio.Core
 	sse               encrypt.ServerSide
 	conditionalWrites conditionalWrites
+	useListV2         atomic.Bool
 }
 
 type conditionalWrites struct {
@@ -189,9 +190,17 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		return nil, fmt.Errorf("unexpected error creating hedgedCore: %w", err)
 	}
 
+	useListV2 := false
 	// try listing objects
 	if confirm {
 		_, err = core.ListObjects(cfg.Bucket, cfg.Prefix, "", "/", 1)
+		if isListV1Unsupported(err) {
+			_, err = core.ListObjectsV2(cfg.Bucket, cfg.Prefix, "", "", "/", 1)
+			if err != nil {
+				return nil, fmt.Errorf("unexpected error from ListObjectsV2 on %s: %w", cfg.Bucket, err)
+			}
+			useListV2 = true
+		}
 		if err != nil {
 			return nil, fmt.Errorf("unexpected error from ListObjects on %s: %w", cfg.Bucket, err)
 		}
@@ -214,6 +223,7 @@ func internalNew(cfg *Config, confirm bool, wrap TransportWrapper) (*readerWrite
 		},
 	}
 
+	rw.useListV2.Store(useListV2)
 	return rw, nil
 }
 
@@ -423,32 +433,96 @@ func (rw *readerWriter) Delete(ctx context.Context, name string, keypath backend
 func (rw *readerWriter) List(_ context.Context, keypath backend.KeyPath) ([]string, error) {
 	keypath = backend.KeyPathWithPrefix(keypath, rw.cfg.Prefix)
 	prefix := path.Join(keypath...)
-	var objects []string
-
 	if len(prefix) > 0 {
 		prefix += "/"
 	}
 
-	nextMarker := ""
-	isTruncated := true
-	for isTruncated {
-		// ListObjects(bucket, prefix, nextMarker, delimiter string, maxKeys int)
-		res, err := rw.core.ListObjects(rw.cfg.Bucket, prefix, nextMarker, "/", 0)
-		if err != nil {
-			return nil, fmt.Errorf("error listing blocks in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
-		}
-		isTruncated = res.IsTruncated
-		nextMarker = res.NextMarker
-
-		level.Debug(rw.logger).Log("msg", "listing blocks", "keypath", path.Join(keypath...)+"/",
-			"found", len(res.CommonPrefixes), "IsTruncated", res.IsTruncated, "NextMarker", res.NextMarker)
-
-		for _, cp := range res.CommonPrefixes {
+	var objects []string
+	err := rw.listObjects(prefix, func(_ []minio.ObjectInfo, prefixes []minio.CommonPrefix) {
+		for _, cp := range prefixes {
 			objects = append(objects, strings.Split(strings.TrimPrefix(cp.Prefix, prefix), "/")[0])
 		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("error listing blocks in s3 bucket, bucket: %s: %w", rw.cfg.Bucket, err)
+	}
+	return objects, nil
+}
+
+// isListV1Unsupported distinguishes unsupported listing operations from
+// permission, authentication, transport and other listing failures.
+func isListV1Unsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch minio.ToErrorResponse(err).Code {
+	case "UnsupportedOperation", "NotImplemented":
+		return true
+	default:
+		return false
+	}
+}
+
+// listObjects visits delimiter-based listing pages using the supported API.
+// Fallback is allowed only before consuming the first V1 page.
+func (rw *readerWriter) listObjects(prefix string, onPage func([]minio.ObjectInfo, []minio.CommonPrefix)) error {
+	if rw.useListV2.Load() {
+		return rw.listObjectsV2(prefix, onPage)
 	}
 
-	return objects, nil
+	marker := ""
+	seen := make(map[string]struct{})
+	for {
+		res, err := rw.core.ListObjects(rw.cfg.Bucket, prefix, marker, "/", 0)
+		if marker == "" && isListV1Unsupported(err) {
+			if err := rw.listObjectsV2(prefix, onPage); err != nil {
+				return err
+			}
+			rw.useListV2.Store(true)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		onPage(res.Contents, res.CommonPrefixes)
+
+		if !res.IsTruncated {
+			return nil
+		}
+
+		next := res.NextMarker
+		if _, exists := seen[next]; next == "" || exists {
+			return fmt.Errorf("truncated ListObjects response without a new marker")
+		}
+		seen[next] = struct{}{}
+		marker = next
+	}
+}
+
+func (rw *readerWriter) listObjectsV2(prefix string, onPage func([]minio.ObjectInfo, []minio.CommonPrefix)) error {
+	token := ""
+	seen := make(map[string]struct{})
+
+	for {
+		res, err := rw.core.ListObjectsV2(rw.cfg.Bucket, prefix, "", token, "/", 0)
+		if err != nil {
+			return fmt.Errorf("ListObjectsV2: %w", err)
+		}
+
+		onPage(res.Contents, res.CommonPrefixes)
+
+		if !res.IsTruncated {
+			return nil
+		}
+
+		next := res.NextContinuationToken
+		if _, exists := seen[next]; next == "" || exists {
+			return fmt.Errorf("truncated ListObjectsV2 response without a new continuation token")
+		}
+		seen[next] = struct{}{}
+		token = next
+	}
 }
 
 func (rw *readerWriter) ListBlocks(
