@@ -49,6 +49,11 @@ func (r *compactReader) BytesRead() int {
 	return r.binary.BytesRead()
 }
 
+// Discard skips up to n bytes and includes them in BytesRead.
+func (r *compactReader) Discard(n int) (int, error) {
+	return r.binary.Discard(n)
+}
+
 func (r *compactReader) ReadBool() (bool, error) {
 	return r.binary.ReadBool()
 }
@@ -68,12 +73,14 @@ func (r *compactReader) ReadInt32() (int32, error) {
 }
 
 func (r *compactReader) ReadInt64() (int64, error) {
-	return r.readVarint("int64", math.MinInt64, math.MaxInt64)
+	u, err := r.readVarintBits()
+	// Undo the compact protocol's zigzag encoding.
+	return int64(u>>1) ^ -int64(u&1), err
 }
 
 func (r *compactReader) ReadFloat64() (float64, error) {
 	b, err := r.binary.read(8)
-	if len(b) < 8 {
+	if err != nil {
 		return 0, err
 	}
 	return math.Float64frombits(binary.LittleEndian.Uint64(b)), nil
@@ -84,12 +91,7 @@ func (r *compactReader) ReadBytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := make([]byte, n)
-	_, err = io.ReadFull(r.Reader(), b)
-	if err == nil {
-		r.binary.n += n
-	}
-	return b, err
+	return r.binary.readLengthBytes(n)
 }
 
 func (r *compactReader) ReadString() (string, error) {
@@ -193,23 +195,79 @@ func (r *compactReader) ReadByte() (byte, error) {
 	return r.binary.ReadByte()
 }
 
-func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
+func (r *compactReader) readVarintBits() (uint64, error) {
+	// Read the first byte directly so single-byte values avoid an indirect call
+	// on concrete readers.
 	var br io.ByteReader
-
-	switch x := r.Reader().(type) {
-	case *bytes.Buffer:
-		br = x
+	var b byte
+	var err error
+	switch src := r.Reader().(type) {
 	case *bytes.Reader:
-		br = x
+		br = src
+		b, err = src.ReadByte()
+	case *bytes.Buffer:
+		br = src
+		b, err = src.ReadByte()
 	case *bufio.Reader:
-		br = x
+		br = src
+		b, err = src.ReadByte()
 	case io.ByteReader:
-		br = x
+		br = src
+		b, err = src.ReadByte()
 	default:
-		br = &r.binary
+		plain := (*plainByteReader)(&r.binary)
+		br = plain
+		b, err = plain.ReadByte()
 	}
+	if err != nil {
+		return 0, err
+	}
+	if b < 0x80 {
+		r.binary.n++
+		return uint64(b), nil
+	}
+	u := uint64(b & 0x7f)
+	for shift := uint(7); ; shift += 7 {
+		b, err = br.ReadByte()
+		if err != nil {
+			r.binary.n += int(shift / 7)
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return u, err
+		}
+		if shift == 63 && b > 1 {
+			r.binary.n += int(shift/7) + 1
+			return overflowVarint(u, b)
+		}
+		if b < 0x80 {
+			r.binary.n += int(shift/7) + 1
+			return u | uint64(b)<<shift, nil
+		}
+		u |= uint64(b&0x7f) << shift
+	}
+}
 
-	u, err := binary.ReadUvarint(br)
+// plainByteReader reads one byte without counting it; the varint loop
+// accounts for all bytes together.
+type plainByteReader binaryReader
+
+func (r *plainByteReader) ReadByte() (byte, error) {
+	_, err := io.ReadFull(r.r, r.b[:1])
+	return r.b[0], err
+}
+
+// Rebuild the ten consumed bytes only on overflow, so encoding/binary
+// returns the same partial value and error as a direct read.
+func overflowVarint(u uint64, last byte) (uint64, error) {
+	var data [binary.MaxVarintLen64]byte
+	binary.PutUvarint(data[:], u|1<<63)
+	data[len(data)-1] = last
+	return binary.ReadUvarint(bytes.NewReader(data[:]))
+}
+
+func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
+	u, err := r.readVarintBits()
 	if err == nil {
 		if u > max {
 			err = fmt.Errorf("%s varint out of range: %d > %d", typ, u, max)
@@ -219,22 +277,7 @@ func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
 }
 
 func (r *compactReader) readVarint(typ string, min, max int64) (int64, error) {
-	var br io.ByteReader
-
-	switch x := r.Reader().(type) {
-	case *bytes.Buffer:
-		br = x
-	case *bytes.Reader:
-		br = x
-	case *bufio.Reader:
-		br = x
-	case io.ByteReader:
-		br = x
-	default:
-		br = &r.binary
-	}
-
-	v, err := binary.ReadVarint(br)
+	v, err := r.ReadInt64()
 	if err == nil {
 		if v < min || v > max {
 			err = fmt.Errorf("%s varint out of range: %d not in [%d;%d]", typ, v, min, max)
@@ -323,13 +366,12 @@ func (w *compactWriter) WriteField(f Field) error {
 	if f.Type == STOP {
 		return w.binary.writeByte(0)
 	}
-	if f.ID <= 15 {
+	if f.Delta && f.ID > 0 && f.ID <= 15 {
 		return w.binary.writeByte(byte(f.ID<<4) | byte(f.Type))
 	}
-	if err := w.binary.writeByte(byte(f.Type)); err != nil {
-		return err
-	}
-	return w.WriteInt16(f.ID)
+	w.varint[0] = byte(f.Type)
+	n := binary.PutVarint(w.varint[1:], int64(f.ID))
+	return w.binary.write(w.varint[:n+1])
 }
 
 func (w *compactWriter) WriteList(l List) error {
@@ -436,11 +478,11 @@ func (r *compactBytesReader) ReadBytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.offset+n > len(r.data) {
-		return nil, io.ErrUnexpectedEOF
+	b, next, err := takeBytes(r.data, r.offset, n)
+	if err != nil {
+		return nil, err
 	}
-	b := r.data[r.offset : r.offset+n]
-	r.offset += n
+	r.offset = next
 	return b, nil
 }
 
@@ -449,17 +491,24 @@ func (r *compactBytesReader) ReadString() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if r.offset+n > len(r.data) {
-		return "", io.ErrUnexpectedEOF
+	b, next, err := takeBytes(r.data, r.offset, n)
+	if err != nil {
+		return "", err
 	}
-	s := unsafecast.String(r.data[r.offset : r.offset+n])
-	r.offset += n
-	return s, nil
+	r.offset = next
+	return unsafecast.String(b), nil
 }
 
 func (r *compactBytesReader) ReadLength() (int, error) {
 	n, err := r.readUvarint("length", math.MaxInt32)
-	return int(n), err
+	if err != nil {
+		return 0, err
+	}
+	length := int(n)
+	if length > bytesRemain(r.offset, len(r.data)) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return length, nil
 }
 
 func (r *compactBytesReader) ReadMessage() (Message, error) {

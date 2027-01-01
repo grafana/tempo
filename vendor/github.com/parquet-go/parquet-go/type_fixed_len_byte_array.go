@@ -42,7 +42,7 @@ func (t fixedLenByteArrayType) ConvertedType() *deprecated.ConvertedType { retur
 func (t fixedLenByteArrayType) PhysicalType() *format.Type { return &physicalTypes[FixedLenByteArray] }
 
 func (t fixedLenByteArrayType) NewColumnIndexer(sizeLimit int) ColumnIndexer {
-	return newFixedLenByteArrayColumnIndexer(t.length, sizeLimit)
+	return newFixedLenByteArrayColumnIndexer(t.length)
 }
 
 func (t fixedLenByteArrayType) NewColumnBuffer(columnIndex, numValues int) ColumnBuffer {
@@ -96,7 +96,7 @@ func (t fixedLenByteArrayType) AssignValue(dst reflect.Value, src Value) error {
 			dst.SetString(uuid.UUID(v).String())
 			return nil
 		}
-	case reflect.Ptr:
+	case reflect.Pointer:
 		// Repeated optional values, such as []*uuid.UUID, are assigned onto
 		// the pointer element itself. byteArrayType.AssignValue does the same
 		// for []*string. A null value is a nil pointer; a present value,

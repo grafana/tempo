@@ -9,12 +9,13 @@ import (
 
 type nullColumnBuffer struct{ nullPage }
 
-func newNullColumnBuffer(typ Type, columnIndex uint16, numValues int32) *nullColumnBuffer {
+func newNullColumnBuffer(typ Type, columnIndex uint16, _ int32) *nullColumnBuffer {
+	// numValues is a capacity estimate for Type.NewColumnBuffer. A null column
+	// stores no values, so the buffer starts empty and grows by counting writes.
 	return &nullColumnBuffer{
 		nullPage: nullPage{
 			typ:    typ,
 			column: int(columnIndex),
-			count:  int(numValues),
 		},
 	}
 }
@@ -30,9 +31,13 @@ func (col *nullColumnBuffer) Clone() ColumnBuffer {
 	return cloned
 }
 
-func (col *nullColumnBuffer) ColumnIndex() (ColumnIndex, error) { return nil, nil }
+func (col *nullColumnBuffer) ColumnIndex() (ColumnIndex, error) {
+	return nil, ErrMissingColumnIndex
+}
 
-func (col *nullColumnBuffer) OffsetIndex() (OffsetIndex, error) { return nil, nil }
+func (col *nullColumnBuffer) OffsetIndex() (OffsetIndex, error) {
+	return nil, ErrMissingOffsetIndex
+}
 
 func (col *nullColumnBuffer) BloomFilter() BloomFilter { return nil }
 
@@ -103,6 +108,27 @@ func (col *nullColumnBuffer) ReadValuesAt(values []Value, offset int64) (n int, 
 	default:
 		for n < len(values) && i < int(col.nullPage.count) {
 			values[n] = Value{columnIndex: ^uint16(col.nullPage.column)}
+			n++
+			i++
+		}
+		if n < len(values) {
+			err = io.EOF
+		}
+		return n, err
+	}
+}
+
+func (col *nullColumnBuffer) readValuesAtLevel(values []Value, offset int64, definitionLevel byte) (n int, err error) {
+	i := int(offset)
+	switch {
+	case i < 0:
+		return 0, errRowIndexOutOfBounds(offset, int64(col.nullPage.count))
+	case i >= int(col.nullPage.count):
+		return 0, io.EOF
+	default:
+		columnIndex := ^uint16(col.nullPage.column)
+		for n < len(values) && i < int(col.nullPage.count) {
+			storeValue(&values[n], nil, 0, 0, definitionLevel, columnIndex)
 			n++
 			i++
 		}

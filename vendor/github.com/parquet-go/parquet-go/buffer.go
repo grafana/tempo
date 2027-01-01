@@ -105,6 +105,8 @@ func (buf *GenericBuffer[T]) ColumnBuffers() []ColumnBuffer {
 	return buf.base.ColumnBuffers()
 }
 
+// SortingColumns returns the sorting columns that the buffer's rows are ordered
+// by. See Buffer.SortingColumns.
 func (buf *GenericBuffer[T]) SortingColumns() []SortingColumn {
 	return buf.base.SortingColumns()
 }
@@ -129,7 +131,15 @@ func (buf *GenericBuffer[T]) Write(rows []T) (int, error) {
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	return buf.write(buf, rows)
+	n, err := buf.write(buf, rows)
+	if err != nil {
+		buf.base.order.invalidate()
+		return n, err
+	}
+	if n > 0 && buf.base.order.checked {
+		buf.base.order.invalidate()
+	}
+	return n, nil
 }
 
 func (buf *GenericBuffer[T]) WriteRows(rows []Row) (int, error) {
@@ -195,6 +205,7 @@ type Buffer struct {
 	chunks  []ColumnChunk
 	columns []ColumnBuffer
 	sorted  []ColumnBuffer
+	order   rowOrder
 }
 
 // NewBuffer constructs a new buffer, using the given list of buffer options
@@ -258,8 +269,14 @@ func (buf *Buffer) configure(schema *Schema) {
 		}
 
 		sortingIndex := searchSortingColumn(sortingColumns, leaf.path)
-		if sortingIndex < len(sortingColumns) && sortingColumns[sortingIndex].NullsFirst() {
-			nullOrdering = nullsGoFirst
+		if sortingIndex < len(sortingColumns) {
+			sortingColumn := sortingColumns[sortingIndex]
+			// reversedColumnBuffer inverts Less for optional and repeated
+			// leaves, which also flips null ordering. Compensate first so
+			// Descending keeps the configured NullsFirst placement.
+			if sortingColumn.NullsFirst() != sortingColumn.Descending() {
+				nullOrdering = nullsGoFirst
+			}
 		}
 
 		column := columnType.NewColumnBuffer(columnIndex, bufferCap)
@@ -323,21 +340,40 @@ func (buf *Buffer) ColumnBuffers() []ColumnBuffer { return buf.columns }
 // constructing the buffer, or lazily discovered when the first row is written.
 func (buf *Buffer) Schema() *Schema { return buf.schema }
 
-// SortingColumns returns the list of columns by which the buffer will be
-// sorted.
+// SortingColumns returns the sorting columns that the rows in the buffer are
+// ordered by.
 //
-// The sorting order is configured by passing a SortingColumns option when
-// constructing the buffer.
-func (buf *Buffer) SortingColumns() []SortingColumn { return buf.config.Sorting.SortingColumns }
+// The order is configured with SortingColumns when the buffer is created. The
+// configured columns are reported when the buffer is empty, holds a single
+// row, or its rows are in that order, including when they were written that
+// way and when sort.Sort or sort.Stable ordered them. The check runs on the
+// first call after a mutation and is remembered until the buffer changes.
+// Rows that are not in the configured order produce no sorting columns, so
+// writers and merges do not describe them as sorted. Values written through
+// ColumnBuffers are not tracked.
+func (buf *Buffer) SortingColumns() []SortingColumn {
+	cols := buf.config.Sorting.SortingColumns
+	if len(cols) == 0 {
+		return nil
+	}
+	if buf.length() <= 1 {
+		return cols
+	}
+	if !buf.order.observe(buf) {
+		return nil
+	}
+	return cols
+}
 
 // Len returns the number of rows written to the buffer.
-func (buf *Buffer) Len() int {
+func (buf *Buffer) Len() int { return buf.length() }
+
+func (buf *Buffer) length() int {
 	if len(buf.columns) == 0 {
 		return 0
-	} else {
-		// All columns have the same number of rows.
-		return buf.columns[0].Len()
 	}
+	// All columns have the same number of rows.
+	return buf.columns[0].Len()
 }
 
 // Less returns true if row[i] < row[j] in the buffer.
@@ -355,6 +391,9 @@ func (buf *Buffer) Less(i, j int) bool {
 
 // Swap exchanges the rows at indexes i and j.
 func (buf *Buffer) Swap(i, j int) {
+	if i != j && buf.order.checked {
+		buf.order.invalidate()
+	}
 	for _, col := range buf.columns {
 		col.Swap(i, j)
 	}
@@ -365,6 +404,7 @@ func (buf *Buffer) Reset() {
 	for _, col := range buf.columns {
 		col.Reset()
 	}
+	buf.order.invalidate()
 }
 
 // Write writes a row held in a Go value to the buffer.
@@ -407,10 +447,14 @@ func (buf *Buffer) WriteRows(rows []Row) (int, error) {
 			// state since the row was partially written. Applications are not
 			// expected to continue using the buffer after getting an error,
 			// maybe we can enforce it?
+			buf.order.invalidate()
 			return 0, err
 		}
 	}
 
+	if len(rows) > 0 && buf.order.checked {
+		buf.order.invalidate()
+	}
 	return len(rows), nil
 }
 
@@ -425,13 +469,25 @@ func (buf *Buffer) WriteRowGroup(rowGroup RowGroup) (int64, error) {
 	case !EqualNodes(buf.schema, rowGroupSchema):
 		return 0, ErrRowGroupSchemaMismatch
 	}
-	if !sortingColumnsHavePrefix(rowGroup.SortingColumns(), buf.SortingColumns()) {
+	// The buffer keeps its configured columns even when SortingColumns withholds
+	// them because the rows are not in order yet. The source still has to be
+	// sorted by at least those columns.
+	configured := buf.config.Sorting.SortingColumns
+	if !sortingColumnsHavePrefix(rowGroup.SortingColumns(), configured) {
 		return 0, ErrRowGroupSortingColumnsMismatch
 	}
 	n := buf.NumRows()
 	r := rowGroup.Rows()
 	defer r.Close()
 	_, err := CopyRows(bufferWriter{buf}, r)
+	// A copy that writes nothing, including a failed one, does not change
+	// the rows or their order.
+	if buf.NumRows() == n {
+		return 0, err
+	}
+	// Do not trust the source's sorting columns. The next SortingColumns
+	// call checks the rows that were actually copied.
+	buf.order.invalidate()
 	return buf.NumRows() - n, err
 }
 
@@ -473,12 +529,38 @@ var (
 	_ ValueWriter = (*bufferWriter)(nil)
 )
 
+// rowOrder caches whether a buffer's rows follow its configured sorting
+// columns. Empty and single-row buffers are ordered without this flag.
+//
+// checked is false after a mutation, and observe fills it with one
+// sort.IsSorted pass. Later reads reuse that answer until the next mutation.
+type rowOrder struct {
+	checked bool
+	sorted  bool
+}
+
+func (o *rowOrder) invalidate() {
+	if o.checked || o.sorted {
+		o.checked = false
+		o.sorted = false
+	}
+}
+
+func (o *rowOrder) observe(data sort.Interface) bool {
+	if !o.checked {
+		o.sorted = sort.IsSorted(data)
+		o.checked = true
+	}
+	return o.sorted
+}
+
 type buffer[T memory.Datum] struct {
-	data  memory.SliceBuffer[T]
-	refc  atomic.Int32
-	pool  *bufferPool[T]
-	stack []byte
-	id    uint64
+	data     memory.SliceBuffer[T]
+	refc     atomic.Int32
+	detached atomic.Bool
+	pool     *bufferPool[T]
+	stack    []byte
+	id       uint64
 }
 
 func newBuffer[T memory.Datum](data []T) *buffer[T] {
@@ -502,6 +584,9 @@ func (b *buffer[T]) unref() {
 	case refc < 0:
 		panic("BUG: buffer reference count underflow")
 	case refc == 0:
+		if b.detached.Load() {
+			return
+		}
 		b.data.Reset()
 		if b.pool != nil {
 			b.pool.put(b)
@@ -521,7 +606,7 @@ type bufferPool[T memory.Datum] struct {
 
 var bufferIDCounter atomic.Uint64
 
-func (p *bufferPool[T]) get(size int) *buffer[T] {
+func (p *bufferPool[T]) get(size int) (*buffer[T], error) {
 	b := p.pool.Get(
 		func() *buffer[T] {
 			b := &buffer[T]{pool: p}
@@ -539,14 +624,22 @@ func (p *bufferPool[T]) get(size int) *buffer[T] {
 		b.stack = b.stack[:runtime.Stack(b.stack[:cap(b.stack)], false)]
 	}
 
-	b.data.Resize(size)
+	if err := b.data.TryResize(size); err != nil {
+		// The buffer was never handed out. Return it so a rejected size does
+		// not leak the wrapper, and do not slice with a wrapped length.
+		p.put(b)
+		return nil, err
+	}
 	b.refc.Store(1)
-	return b
+	return b, nil
 }
 
 func (p *bufferPool[T]) put(b *buffer[T]) {
 	if b.pool != p {
 		panic("BUG: buffer returned to a different pool than the one it was allocated from")
+	}
+	if b.detached.Load() {
+		panic("BUG: detached buffer returned to pool")
 	}
 	if b.refc.Load() != 0 {
 		panic("BUG: buffer returned to pool with a non-zero reference count")
@@ -564,6 +657,8 @@ type bufferedPage struct {
 	Page
 	offsets          *buffer[uint32]
 	values           *buffer[byte]
+	dictOffsets      *buffer[uint32]
+	dictValues       *buffer[byte]
 	repetitionLevels *buffer[byte]
 	definitionLevels *buffer[byte]
 }
@@ -583,20 +678,62 @@ func newBufferedPage(page Page, offsets *buffer[uint32], values *buffer[byte], d
 	return p
 }
 
+func (p *bufferedPage) retainDictionary(offsets *buffer[uint32], values *buffer[byte]) {
+	p.dictOffsets = offsets
+	p.dictValues = values
+	bufferRef(offsets)
+	bufferRef(values)
+}
+
+func (p *bufferedPage) detachDictionaryValues() {
+	if p.dictValues != nil {
+		switch p.Page.Type().Kind() {
+		case ByteArray, FixedLenByteArray:
+			bufferDetach(p.dictValues)
+		}
+	}
+}
+
+func (p *bufferedPage) Type() Type {
+	bufferDetach(p.dictValues)
+	bufferDetach(p.dictOffsets)
+	return p.Page.Type()
+}
+
+func (p *bufferedPage) Dictionary() Dictionary {
+	bufferDetach(p.dictValues)
+	bufferDetach(p.dictOffsets)
+	return p.Page.Dictionary()
+}
+
+func (p *bufferedPage) Bounds() (min, max Value, ok bool) {
+	p.detachDictionaryValues()
+	return p.Page.Bounds()
+}
+
+func (p *bufferedPage) Values() ValueReader {
+	p.detachDictionaryValues()
+	return p.Page.Values()
+}
+
 func (p *bufferedPage) Slice(i, j int64) Page {
-	return newBufferedPage(
+	s := newBufferedPage(
 		p.Page.Slice(i, j),
 		p.offsets,
 		p.values,
 		p.definitionLevels,
 		p.repetitionLevels,
 	)
+	s.retainDictionary(p.dictOffsets, p.dictValues)
+	return s
 }
 
 func (p *bufferedPage) Retain() {
 	Retain(p.Page)
 	bufferRef(p.offsets)
 	bufferRef(p.values)
+	bufferRef(p.dictOffsets)
+	bufferRef(p.dictValues)
 	bufferRef(p.definitionLevels)
 	bufferRef(p.repetitionLevels)
 }
@@ -605,25 +742,30 @@ func (p *bufferedPage) Release() {
 	Release(p.Page)
 	bufferUnref(p.offsets)
 	bufferUnref(p.values)
+	bufferUnref(p.dictOffsets)
+	bufferUnref(p.dictValues)
 	bufferUnref(p.definitionLevels)
 	bufferUnref(p.repetitionLevels)
 }
 
-// ReleaseAndDetachValues releases all underlying buffers except the one backing byte-array contents. This
+// ReleaseAndDetachValues releases all underlying buffers except those backing byte-array contents. This
 // allows row and values read from the buffer to continue to be valid, instead relying
 // on the garbage collector after it is no longer needed.
 func (p *bufferedPage) ReleaseAndDetachValues() {
-	// We don't return the values buffer to the pool and allow
-	// standard GC to track it.  Remove debug finalizer.
-	if debug.TRACEBUF > 0 {
-		runtime.SetFinalizer(p.values, nil)
+	if p.Page.Dictionary() != nil {
+		// On dictionary-encoded pages, p.values holds only int32 indexes while
+		// returned byte-array values point into p.dictValues.
+		bufferDetach(p.dictValues)
+	} else {
+		bufferDetach(p.values)
 	}
+	p.Release()
+}
 
-	// Return everything else back to pools.
-	Release(p.Page)
-	bufferUnref(p.offsets)
-	bufferUnref(p.definitionLevels)
-	bufferUnref(p.repetitionLevels)
+func bufferDetach[T memory.Datum](buf *buffer[T]) {
+	if buf != nil && !buf.detached.Load() {
+		buf.detached.Store(true)
+	}
 }
 
 func bufferRef[T memory.Datum](buf *buffer[T]) {
@@ -695,6 +837,36 @@ func Release(page Page) {
 func releaseAndDetachValues(page Page) {
 	if p, _ := page.(detachable); p != nil {
 		p.ReleaseAndDetachValues()
+	}
+}
+
+// pageValues returns a ValueReader for page without detaching pooled
+// dictionary buffers. Callers must ensure no returned Value outlives the
+// page's Release.
+func pageValues(page Page) ValueReader {
+	switch p := page.(type) {
+	case *bufferedPage:
+		return p.Page.Values()
+	case *convertedPage:
+		return &convertedValueReader{
+			reader:            pageValues(p.page),
+			targetColumnIndex: p.targetColumnIndex,
+		}
+	default:
+		return page.Values()
+	}
+}
+
+func pageDictionary(page Page) Dictionary {
+	for {
+		switch p := page.(type) {
+		case *bufferedPage:
+			return p.Page.Dictionary()
+		case *convertedPage:
+			page = p.page
+		default:
+			return page.Dictionary()
+		}
 	}
 }
 
