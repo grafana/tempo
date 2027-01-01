@@ -8,6 +8,7 @@ import (
 	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/parquet-go/parquet-go/internal/deltalength"
 	"golang.org/x/sys/cpu"
 )
 
@@ -55,7 +56,7 @@ func (e *ByteArrayEncoding) EncodeByteArray(dst []byte, src []byte, offsets []ui
 	dst = encodeInt32(dst, length.values)
 	dst = resize(dst, len(dst)+totalSize)
 
-	if len(offsets) > 0 {
+	if len(offsets) > 1 {
 		b := dst[len(dst)-totalSize:]
 		i := int(offsets[0])
 		j := 0
@@ -63,14 +64,30 @@ func (e *ByteArrayEncoding) EncodeByteArray(dst []byte, src []byte, offsets []ui
 		prefixValues := prefix.values
 		lengthValues := length.values[:len(prefixValues)]
 
-		for k, p := range prefixValues {
-			n := p + lengthValues[k]
-			j += copy(b[j:], src[i+int(p):i+int(n)])
-			i += int(n)
+		// Amortize the assembly call over a batch of short suffixes.
+		if len(prefixValues) >= 32 && cpu.X86.HasAVX2 && totalSize > 128 && lengthValues[0] <= 128 {
+			copyByteArraySuffixes(b, src, prefixValues, lengthValues, i)
+		} else {
+			for k, p := range prefixValues {
+				n := p + lengthValues[k]
+				j += copy(b[j:], src[i+int(p):i+int(n)])
+				i += int(n)
+			}
 		}
 	}
 
 	return dst, nil
+}
+
+func copyByteArraySuffixes(dst, src []byte, prefix, suffix []int32, start int) {
+	i, j, k := encodeByteArraySuffixes(dst, src, prefix, suffix, start)
+	prefix = prefix[k:]
+	suffix = suffix[k:][:len(prefix)]
+	for k, p := range prefix {
+		n := p + suffix[k]
+		j += copy(dst[j:], src[i+int(p):i+int(n)])
+		i += int(n)
+	}
 }
 
 func (e *ByteArrayEncoding) EncodeFixedLenByteArray(dst []byte, src []byte, size int) ([]byte, error) {
@@ -124,6 +141,10 @@ func (e *ByteArrayEncoding) EncodeFixedLenByteArray(dst []byte, src []byte, size
 func (e *ByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offsets []uint32) ([]byte, []uint32, error) {
 	dst, offsets = dst[:0], offsets[:0]
 
+	if _, _, err := deltalength.ValueCount(src); err != nil {
+		return dst, offsets, e.wrap(err)
+	}
+
 	prefix := getInt32Buffer()
 	defer putInt32Buffer(prefix)
 
@@ -134,6 +155,9 @@ func (e *ByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offsets []ui
 	src, err = prefix.decode(src)
 	if err != nil {
 		return dst, offsets, e.wrapf("decoding prefix lengths: %w", err)
+	}
+	if _, _, err := deltalength.ValueCount(src); err != nil {
+		return dst, offsets, e.wrap(err)
 	}
 	src, err = suffix.decode(src)
 	if err != nil {
@@ -174,12 +198,27 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 }
 
 func (e *ByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
-	length := getInt32Buffer()
-	defer putInt32Buffer(length)
-	src, _ = length.decode(src)
-	sum := int(length.sum())
-	length.decode(src)
-	return sum + int(length.sum())
+	if _, _, err := deltalength.ValueCount(src); err != nil {
+		return 0
+	}
+	prefix := getInt32Buffer()
+	defer putInt32Buffer(prefix)
+	rest, err := prefix.decode(src)
+	if err != nil {
+		return 0
+	}
+	if _, _, err := deltalength.ValueCount(rest); err != nil {
+		return 0
+	}
+	suffix := getInt32Buffer()
+	defer putInt32Buffer(suffix)
+	// The bytes left after both length lists are the suffix payload. Decode
+	// bounds suffix lengths against that, not against the whole page.
+	payload, err := suffix.decode(rest)
+	if err != nil {
+		return 0
+	}
+	return reconstructedByteArraySize(prefix.values, suffix.values, len(payload))
 }
 
 func (e *ByteArrayEncoding) wrap(err error) error {
