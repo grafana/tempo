@@ -9,5 +9,6 @@ $defs:
         x-pointer: true
         $ref: ./regexp.config
   match_type:
-    description: MatchType describes the type of pattern matching a FilterSet uses to filter strings.
+    description: MatchType describes the type of pattern matching a FilterSet uses
+      to filter strings.
     type: string

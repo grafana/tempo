@@ -212,6 +212,12 @@ var (
 	// If this error happens, the client closes the broker connection.
 	errCorrelationIDMismatch = errors.New("correlation ID mismatch")
 
+	// Returned when a broker rejects our SASL mechanism and lists another
+	// mechanism we are configured with. The broker closes the connection
+	// after rejecting, so we dial again and handshake with the listed
+	// mechanism.
+	errSASLFallback = errors.New("broker rejected our SASL mechanism and listed another mechanism we are configured with")
+
 	// Returned when using a kmsg.Request with a key larger than kmsg.MaxKey.
 	errUnknownRequestKey = errors.New("request key is unknown")
 
@@ -223,6 +229,16 @@ var (
 	// a record batch too large for the client to ever read.
 	errResponseTooLarge = errors.New("response exceeds BrokerMaxReadBytes")
 
+	// A broker refuses a request larger than its socket.request.max.bytes,
+	// which BrokerMaxWriteBytes is set to match.
+	errRequestTooLarge = errors.New("request exceeds BrokerMaxWriteBytes")
+
+	// kmsg refuses to encode a string, bytes, array, or tagged field that
+	// is too long for its length prefix, and a request over math.MaxInt32
+	// bytes: the length would wrap, and the broker would read the excess
+	// as later fields or later requests.
+	errRequestFieldTooLong = errors.New("request has a field too long to encode")
+
 	// Returned when trying to call group functions when the client is not
 	// assigned a group.
 	errNotGroup = errors.New("invalid group function call when not assigned a group")
@@ -233,6 +249,14 @@ var (
 
 	// Returned when trying to produce a record outside of a transaction.
 	errNotInTransaction = errors.New("cannot produce record transactionally if not in a transaction")
+
+	// Stored as the producer ID's error when the producer ID must be
+	// reloaded before its next use.
+	errReloadProducerID = errors.New("producer id needs reloading")
+
+	// Returned when loading the producer ID while we do not know whether
+	// the last EndTxn happened: a reload could abort the transaction.
+	errEndTxnUnconfirmed = errors.New("the last EndTransaction did not learn whether its commit or abort happened; call EndTransaction again with the same TransactionEndTry, or close the client")
 
 	errNoTopic = errors.New("cannot produce record with no topic and no default topic")
 
@@ -500,6 +524,10 @@ type errApiVersionsReset struct {
 // situation is non-actionable -- the broker session is gone. Users
 // should treat this as fatal-for-this-record and not retry.
 var errShareConsumerLeft = errors.New("share consumer has left the group; ack will not be delivered")
+
+// The broker answered an ack with a retryable error until no retry could go
+// out before the acquisition lock deadline of the ack's records.
+var errShareAckDeadline = errors.New("unable to acknowledge before the record's acquisition lock deadline")
 
 // errBrokerOmittedAckPartition is reported via shareAckCallback when
 // the broker's ShareFetch or ShareAcknowledge response did not echo a

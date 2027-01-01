@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -171,6 +172,12 @@ func (cl *Client) dowaitmeta(ctx context.Context, wait time.Duration, force bool
 	cl.metawait.c.Broadcast()
 }
 
+// triggerUpdateMetadata queues a metadata update, which the metadata loop runs
+// once MetadataMinAge has passed since the last update. If must is false and
+// metadata was updated within MetadataMinAge, we drop the trigger and return
+// false. A caller retrying a failure that the last update may not have fixed,
+// such as a dead leader, passes true: a dropped trigger leaves metadata stale
+// until the next failure triggers again.
 func (cl *Client) triggerUpdateMetadata(must bool, why string) bool {
 	if !must {
 		cl.metawait.mu.Lock()
@@ -191,6 +198,42 @@ func (cl *Client) triggerUpdateMetadataNow(why string) {
 	select {
 	case cl.updateMetadataNowCh <- why:
 	default:
+	}
+}
+
+// Deletes the sink and source of every broker that is no longer in metadata
+// once nothing uses them, so that a cluster replacing brokers with new IDs
+// does not grow sinksAndSources for the life of the client. An entry that
+// still has partitions, cursors, or purged acks to send stays until a later
+// update finds the entry empty. We kill a source before we forget it: a
+// share source's fetch loop can still be running, and the source must not
+// write to a broker that returns under the same ID.
+//
+// Only the metadata goroutine moves partitions onto an entry, and we run on
+// it, so nothing is added to an entry between our check and our delete. The
+// exception is a preferred replica move, which can also recreate its
+// leader's entry, and which keeps sinksAndSourcesMu locked from its lookup
+// through adding its cursor.
+func (cl *Client) pruneSinksAndSources() {
+	known := make(map[int32]struct{})
+	cl.brokersMu.RLock()
+	for _, bs := range [][]*broker{cl.brokers, cl.loadSeeds()} {
+		for _, b := range bs {
+			known[b.meta.NodeID] = struct{}{}
+		}
+	}
+	cl.brokersMu.RUnlock()
+
+	cl.sinksAndSourcesMu.Lock()
+	defer cl.sinksAndSourcesMu.Unlock()
+	for id, sns := range cl.sinksAndSources {
+		if _, ok := known[id]; ok {
+			continue
+		}
+		if sns.sink.empty() && sns.source.empty() {
+			sns.source.kill()
+			delete(cl.sinksAndSources, id)
+		}
 	}
 }
 
@@ -276,11 +319,14 @@ loop:
 
 		retryWhy, err := cl.updateMetadata()
 		lastAt = time.Now()
+		if err == nil {
+			cl.pruneSinksAndSources()
+		}
 		if retryWhy != nil || err != nil {
 			// If err is non-nil, the metadata request failed
 			// itself and already retried 3x; we do not loop more.
 			//
-			// If err is nil, the a topic or partition had a load
+			// If err is nil, a topic or partition had a load
 			// error and is perhaps still being created. We retry a
 			// few more times to give Kafka a chance to figure
 			// things out. By default this will put us at 2s of
@@ -392,16 +438,17 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// If the user has auto topic creation while producing AND is consuming
 	// via regex, we need to send a separate metadata request with unknown
 	// produce topics before our standard metadata request. The standard
-	// metadata request is send with a nil Topics field (requesting all),
+	// metadata request is sent with a nil Topics field (requesting all),
 	// which prevents us from ever creating the topics.
 	var unknownCreateResp map[string]*metadataTopic
 	if all && cl.cfg.allowAutoTopicCreation {
+		// We must not issue the request with unknownTopicsMu locked:
+		// on failure, bumpMetadataFailForTopics locks it.
 		cl.producer.unknownTopicsMu.Lock()
-		if len(cl.producer.unknownTopics) > 0 {
-			unknownTopics := make([]string, 0, len(cl.producer.unknownTopics))
-			for unknown := range cl.producer.unknownTopics {
-				unknownTopics = append(unknownTopics, unknown)
-			}
+		unknownTopics := slices.Collect(maps.Keys(cl.producer.unknownTopics))
+		cl.producer.unknownTopicsMu.Unlock()
+
+		if len(unknownTopics) > 0 {
 			var err error
 			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
 			if err != nil {
@@ -415,7 +462,6 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 				)
 			}
 		}
-		cl.producer.unknownTopicsMu.Unlock()
 	}
 
 	latest, err := cl.fetchTopicMetadata(all, reqTopics, true) // prune: yes; everything we track, so anything else is unwanted
@@ -683,6 +729,11 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 	// odd set of support.
 	useLeaderEpoch := cl.supportsOffsetForLeaderEpoch()
 
+	brokers := make(map[int32]struct{}, len(meta.Brokers))
+	for i := range meta.Brokers {
+		brokers[meta.Brokers[i].NodeID] = struct{}{}
+	}
+
 	for i := range meta.Topics {
 		topicMeta := &meta.Topics[i]
 		if topicMeta.Topic == nil {
@@ -706,8 +757,8 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 		}
 
 		// This 249 limit is in Kafka itself, we copy it here to rely on it while producing.
-		if len(topic) > 249 {
-			mt.loadErr = fmt.Errorf("invalid long topic name of (len %d) greater than max allowed 249", len(topic))
+		if len(topic) > maxTopicLen {
+			mt.loadErr = fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(topic), maxTopicLen)
 			continue
 		}
 
@@ -730,8 +781,13 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 
 		for i := range topicMeta.Partitions {
 			partMeta := &topicMeta.Partitions[i]
+			// Before Kafka 2.4 (Metadata v9), a reassignment can leave
+			// Metadata answering a stale leader epoch (KAFKA-9212). The
+			// leader answers FENCED_LEADER_EPOCH to any request that
+			// sends the stale epoch, so, as Kafka's client does, we do
+			// not use the epoch below v9.
 			leaderEpoch := partMeta.LeaderEpoch
-			if meta.Version < 7 || !useLeaderEpoch {
+			if meta.Version < 9 || !useLeaderEpoch {
 				leaderEpoch = -1
 			}
 			mp := metadataPartition{
@@ -741,6 +797,18 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 				loadErr:     partMeta.ErrorCode,
 				leader:      partMeta.Leader,
 				leaderEpoch: leaderEpoch,
+			}
+			// Kafka only names a partition leader that is in Brokers:
+			// a leader that is not an alive broker is reported as
+			// LEADER_NOT_AVAILABLE with leader -1. #1526 reports
+			// Redpanda naming a leader it did not list for minutes
+			// after a network partition healed. We have no address
+			// for such a leader, so we report the partition as Kafka
+			// would.
+			if mp.loadErr == 0 {
+				if _, ok := brokers[mp.leader]; !ok {
+					mp.loadErr = kerr.LeaderNotAvailable.Code
+				}
 			}
 			if mp.loadErr != 0 {
 				mp.leader = unknownSeedID(0) // ensure every records & cursor can use a sink or source
@@ -755,7 +823,9 @@ func (cl *Client) fetchTopicMetadata(all bool, reqTopics []string, prune bool) (
 				cl.sinksAndSources[mp.leader] = sns
 			}
 			for _, replica := range partMeta.Replicas {
-				if replica < 0 {
+				// A replica missing from Brokers has no address, and
+				// skipping it keeps made-up IDs out of the map.
+				if _, ok := brokers[replica]; !ok || replica < 0 {
 					continue
 				}
 				if _, exists = cl.sinksAndSources[replica]; !exists {
@@ -983,6 +1053,10 @@ func (cl *Client) mergeTopicPartitions(
 			// epoch and signal a retry; once a real epoch (>= old)
 			// reappears, normal validation runs and detects any
 			// truncation.
+			//
+			// A response below Metadata v9 has epoch -1 as well.
+			// During a rolling upgrade across Kafka 2.4, we keep
+			// what an upgraded broker told us.
 			if newTP.leaderEpoch < 0 {
 				cl.cfg.logger.Log(LogLevelDebug, "metadata has a leader epoch of -1 (no leader); keeping our last known leader and epoch until a leader is elected",
 					"topic", topic,

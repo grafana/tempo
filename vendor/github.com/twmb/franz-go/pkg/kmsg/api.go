@@ -28,6 +28,7 @@ package kmsg
 
 import (
 	"context"
+	"math"
 	"sort"
 
 	"github.com/twmb/franz-go/pkg/kmsg/internal/kbin"
@@ -63,7 +64,11 @@ type Request interface {
 	// "flexible" as per the KIP-482.
 	IsFlexible() bool
 	// AppendTo appends this message in wire protocol form to a slice and
-	// returns the slice.
+	// returns the slice. AppendTo returns nil if a string is longer than
+	// math.MaxInt16 bytes, or if bytes, an array, or a tagged field are
+	// longer than math.MaxInt32; an unknown tag set with Tags.Set is not
+	// checked. Note that a message with no fields appended to a nil
+	// slice is also nil; pass a non-nil slice to tell the two apart.
 	//
 	// AppendTo may be invoked more than once for the same request: for
 	// example, a client that retries the write on a fresh connection
@@ -87,7 +92,7 @@ type Request interface {
 // AdminRequest represents a request that must be issued to Kafka controllers.
 type AdminRequest interface {
 	// IsAdminRequest is a method attached to requests that must be
-	// issed to Kafka controllers.
+	// issued to Kafka controllers.
 	IsAdminRequest()
 	Request
 }
@@ -135,7 +140,8 @@ type Response interface {
 	// "flexible" as per the KIP-482.
 	IsFlexible() bool
 	// AppendTo appends this message in wire protocol form to a slice and
-	// returns the slice.
+	// returns the slice. AppendTo returns nil for a field that is too
+	// long for its length prefix, as a Request's AppendTo does.
 	AppendTo([]byte) []byte
 	// ReadFrom parses all of the input slice into the response type.
 	//
@@ -183,8 +189,8 @@ type TimeoutRequest interface {
 }
 
 // SetTimeoutRequest sets the timeout in a request that can have a timeout
-// applied. Any kmsg interface that implements ThrottleRequest also implements
-// SetThrottleRequest.
+// applied. Any request that implements TimeoutRequest also implements
+// SetTimeoutRequest.
 type SetTimeoutRequest interface {
 	// SetTimeout sets the request's timeout millis value.
 	SetTimeout(timeoutMillis int32)
@@ -198,7 +204,7 @@ type RequestFormatter struct {
 	clientID *string
 }
 
-// RequestFormatterOpt applys options to a RequestFormatter.
+// RequestFormatterOpt applies options to a RequestFormatter.
 type RequestFormatterOpt interface {
 	apply(*RequestFormatter)
 }
@@ -225,26 +231,31 @@ func NewRequestFormatter(opts ...RequestFormatterOpt) *RequestFormatter {
 // AppendRequest appends a full message request to dst, returning the updated
 // slice. This message is the full body that needs to be written to issue a
 // Kafka request.
+//
+// AppendRequest returns nil if the request's AppendTo does, if the client ID
+// is longer than math.MaxInt16 bytes, or if the request is longer than
+// math.MaxInt32 bytes.
 func (f *RequestFormatter) AppendRequest(
 	dst []byte,
 	r Request,
 	correlationID int32,
 ) []byte {
+	start := len(dst)
 	dst = append(dst, 0, 0, 0, 0) // reserve length
 	k := r.Key()
 	v := r.GetVersion()
 	dst = kbin.AppendInt16(dst, k)
 	dst = kbin.AppendInt16(dst, v)
 	dst = kbin.AppendInt32(dst, correlationID)
-	if k == 7 && v == 0 {
-		return dst
-	}
 
 	// Even with flexible versions, we do not use a compact client id.
 	// Clients issue ApiVersions immediately before knowing the broker
 	// version, and old brokers will not be able to understand a compact
-	// client id.
-	dst = kbin.AppendNullableString(dst, f.clientID)
+	// client id. ControlledShutdown v0 has no client id.
+	var over bool
+	if k != 7 || v != 0 {
+		dst = appendNullableString(dst, f.clientID, false, &over)
+	}
 
 	// The flexible tags end the request header, and then begins the
 	// request body.
@@ -257,8 +268,11 @@ func (f *RequestFormatter) AppendRequest(
 
 	// Now the request body.
 	dst = r.AppendTo(dst)
+	if dst == nil || over || len(dst)-start-4 > math.MaxInt32 {
+		return nil
+	}
 
-	kbin.AppendInt32(dst[:0], int32(len(dst[4:])))
+	kbin.AppendInt32(dst[start:start], int32(len(dst[start+4:])))
 	return dst
 }
 
@@ -269,7 +283,8 @@ func StringPtr(in string) *string {
 
 // ReadFrom provides decoding various versions of sticky member metadata. A key
 // point of this type is that it does not contain a version number inside it,
-// but it is versioned: if decoding v1 fails, this falls back to v0.
+// but it is versioned: v1 ends with a generation, which we read if any bytes
+// follow the assignments.
 func (s *StickyMemberMetadata) ReadFrom(src []byte) error {
 	return s.readFrom(src, false)
 }
@@ -285,6 +300,12 @@ func (s *StickyMemberMetadata) readFrom(src []byte, unsafe bool) error {
 	numAssignments := b.ArrayLen()
 	if numAssignments < 0 {
 		numAssignments = 0
+	}
+	// We allocate every element before reading any. An assignment is at
+	// least a topic length and a partition count, and a partition is four
+	// bytes.
+	if int64(numAssignments)*6 > int64(len(b.Src)) {
+		return kbin.ErrNotEnoughData
 	}
 	need := numAssignments - int32(cap(s.CurrentAssignment))
 	if need > 0 {
@@ -302,6 +323,9 @@ func (s *StickyMemberMetadata) readFrom(src []byte, unsafe bool) error {
 		numPartitions := b.ArrayLen()
 		if numPartitions < 0 {
 			numPartitions = 0
+		}
+		if int64(numPartitions)*4 > int64(len(b.Src)) {
+			return kbin.ErrNotEnoughData
 		}
 		a := &s.CurrentAssignment[i]
 		a.Topic = topic
@@ -326,10 +350,11 @@ func (s *StickyMemberMetadata) readFrom(src []byte, unsafe bool) error {
 // AppendTo provides appending various versions of sticky member metadata to dst.
 // If generation is not -1 (default for v0), this appends as version 1.
 func (s *StickyMemberMetadata) AppendTo(dst []byte) []byte {
-	dst = kbin.AppendArrayLen(dst, len(s.CurrentAssignment))
+	var over bool // see codec.go
+	dst = appendArrayLen(dst, len(s.CurrentAssignment), false, &over)
 	for _, assignment := range s.CurrentAssignment {
-		dst = kbin.AppendString(dst, assignment.Topic)
-		dst = kbin.AppendArrayLen(dst, len(assignment.Partitions))
+		dst = appendString(dst, assignment.Topic, false, &over)
+		dst = appendArrayLen(dst, len(assignment.Partitions), false, &over)
 		for _, partition := range assignment.Partitions {
 			dst = kbin.AppendInt32(dst, partition)
 		}
@@ -337,10 +362,13 @@ func (s *StickyMemberMetadata) AppendTo(dst []byte) []byte {
 	if s.Generation != -1 {
 		dst = kbin.AppendInt32(dst, s.Generation)
 	}
+	if over {
+		return nil
+	}
 	return dst
 }
 
-// TagReader has is a type that has the ability to skip tags.
+// TagReader is a type that has the ability to skip tags.
 //
 // This is effectively a trimmed version of the kbin.Reader, with the purpose
 // being that kmsg cannot depend on an external package.
@@ -357,28 +385,50 @@ type TagReader interface {
 }
 
 // SkipTags skips tags in a TagReader.
+//
+// If b has an Ok method, as kbin.Reader does, we stop once it returns false.
+// Otherwise, a tag count larger than the input loops until the count is
+// exhausted.
 func SkipTags(b TagReader) {
-	for num := b.Uvarint(); num > 0; num-- {
+	for num := b.Uvarint(); num > 0 && tagReaderOk(b); num-- {
 		_, size := b.Uvarint(), b.Uvarint()
 		b.Span(int(size))
 	}
 }
 
 // ReadTags reads tags in a TagReader and returns the tags.
+//
+// If b has an Ok method, as kbin.Reader does, we stop once it returns false.
+// Otherwise, a tag count larger than the input loops until the count is
+// exhausted.
 func ReadTags(b TagReader) Tags {
 	var t Tags
-	for num := b.Uvarint(); num > 0; num-- {
+	for num := b.Uvarint(); num > 0 && tagReaderOk(b); num-- {
 		key, size := b.Uvarint(), b.Uvarint()
 		t.Set(key, b.Span(int(size)))
 	}
 	return t
 }
 
-// internalReadTags reads tags in a reader and returns the tags from a
-// duplicated inner kbin.Reader.
-func internalReadTags(b *kbin.Reader) Tags {
+func tagReaderOk(b TagReader) bool {
+	r, ok := b.(interface{ Ok() bool })
+	return !ok || r.Ok()
+}
+
+// internalReadTags reads tags in a reader into dst from a duplicated inner
+// kbin.Reader.
+func internalReadTags(b *kbin.Reader, dst *Tags) {
+	if len(b.Src) > 0 && b.Src[0] == 0 {
+		b.Src = b.Src[1:]
+		*dst = Tags{}
+		return
+	}
+	*dst = internalReadTagsSlow(b)
+}
+
+func internalReadTagsSlow(b *kbin.Reader) Tags {
 	var t Tags
-	for num := b.Uvarint(); num > 0; num-- {
+	for num := b.Uvarint(); num > 0 && b.Ok(); num-- {
 		key, size := b.Uvarint(), b.Uvarint()
 		t.Set(key, b.Span(int(size)))
 	}
@@ -414,7 +464,9 @@ func (t *Tags) Each(fn func(uint32, []byte)) {
 // Set sets a tag's key and val.
 //
 // Note that serializing tags does NOT check if the set key overlaps with an
-// existing used key. It is invalid to set a key used by Kafka itself.
+// existing used key. It is invalid to set a key used by Kafka itself. A val
+// longer than math.MaxInt32 bytes is invalid as well: Kafka cannot read it,
+// and AppendTo returns nil for a message that has one.
 func (t *Tags) Set(key uint32, val []byte) {
 	if t.keyvals == nil {
 		t.keyvals = make(map[uint32][]byte)
@@ -423,8 +475,50 @@ func (t *Tags) Set(key uint32, val []byte) {
 }
 
 // AppendEach appends each keyval in tags to dst and returns the updated dst.
+// As with a message's AppendTo, we return nil if a val is longer than
+// math.MaxInt32 bytes.
 func (t *Tags) AppendEach(dst []byte) []byte {
+	var over bool
+	if dst = t.appendEach(dst, &over); over {
+		return nil
+	}
+	return dst
+}
+
+// appendWithCount appends the number of tags and then each tag, for a struct
+// that has no tags of its own. We do not split appendWithCount as we split
+// appendEach: inlining the append into every generated AppendTo grows the
+// AppendTo functions by about 30%.
+func (t *Tags) appendWithCount(dst []byte, over *bool) []byte {
+	if len(t.keyvals) == 0 {
+		return append(dst, 0)
+	}
+	dst = kbin.AppendUvarint(dst, uint32(len(t.keyvals)))
+	return t.appendEachSlow(dst, over)
+}
+
+// A struct that has tags of its own writes the number of tags and then calls
+// appendEach. Nearly every struct has no unknown tags, and for those,
+// appendEach inlines to one compare.
+func (t *Tags) appendEach(dst []byte, over *bool) []byte {
+	if len(t.keyvals) == 0 {
+		return dst
+	}
+	return t.appendEachSlow(dst, over)
+}
+
+// We set `over` (see codec.go) for a val longer than math.MaxInt32 bytes and
+// for more tags than math.MaxInt32.
+func (t *Tags) appendEachSlow(dst []byte, over *bool) []byte {
+	if len(t.keyvals) > math.MaxInt32 {
+		*over = true
+		return dst
+	}
 	t.Each(func(key uint32, val []byte) {
+		if len(val) > math.MaxInt32 {
+			*over = true
+			return
+		}
 		dst = kbin.AppendUvarint(dst, key)
 		dst = kbin.AppendUvarint(dst, uint32(len(val)))
 		dst = append(dst, val...)

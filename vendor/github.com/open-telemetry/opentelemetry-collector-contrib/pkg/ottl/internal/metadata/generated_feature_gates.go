@@ -14,6 +14,14 @@ var OttlFunctionsEnableLambdaFeatureGate = featuregate.GlobalRegistry().MustRegi
 	featuregate.WithRegisterFromVersion("v0.155.0"),
 )
 
+var PkgOttlEnableDynamicMapKeysFeatureGate = featuregate.GlobalRegistry().MustRegister(
+	"pkg.ottl.enableDynamicMapKeys",
+	featuregate.StageAlpha,
+	featuregate.WithRegisterDescription("Allow map literal keys to be paths or converters that resolve to a string at runtime. When disabled, map literal keys must be string literals."),
+	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/52210"),
+	featuregate.WithRegisterFromVersion("v0.164.0"),
+)
+
 var PkgOttlFunctionsEnableDynamicSliceArgumentsFeatureGate = featuregate.GlobalRegistry().MustRegister(
 	"pkg.ottl.functions.enableDynamicSliceArguments",
 	featuregate.StageBeta,
@@ -28,4 +36,12 @@ var PkgOttlFunctionsEnableExperimentalFeatureGate = featuregate.GlobalRegistry()
 	featuregate.WithRegisterDescription("Allow OTTL statements and conditions to use experimental functions. When disabled, experimental functions are rejected."),
 	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/50927"),
 	featuregate.WithRegisterFromVersion("v0.163.0"),
+)
+
+var PkgOttlOtelcolEnableResourcePathsFeatureGate = featuregate.GlobalRegistry().MustRegister(
+	"pkg.ottl.otelcol.enableResourcePaths",
+	featuregate.StageAlpha,
+	featuregate.WithRegisterDescription("Allow OTTL statements and conditions to read the collector's telemetry resource via the `otelcol.telemetry.resource` paths. When disabled, these paths are rejected."),
+	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/53904"),
+	featuregate.WithRegisterFromVersion("v0.167.0"),
 )

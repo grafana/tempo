@@ -1,6 +1,7 @@
 $defs:
   arguments:
-    description: Arguments holds the arguments for an OTTL function, with arguments specified as fields on a struct. Argument ordering is defined
+    description: Arguments holds the arguments for an OTTL function, with arguments
+      specified as fields on a struct. Argument ordering is defined
     x-customType: any
   enum:
     description: Enum is how OTTL represents an enum's numeric value.

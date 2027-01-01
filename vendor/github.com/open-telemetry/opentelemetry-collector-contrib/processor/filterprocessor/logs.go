@@ -16,8 +16,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/expr"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterconfig"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterlog"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterottl"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottllog"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlresource"
@@ -76,21 +74,6 @@ func newFilterLogsProcessor(set processor.Settings, cfg *Config) (*filterLogProc
 		}
 		return flp, nil
 	}
-
-	cfgMatch := filterconfig.MatchConfig{}
-	if cfg.Logs.Include != nil && !cfg.Logs.Include.isEmpty() {
-		cfgMatch.Include = cfg.Logs.Include.matchProperties()
-	}
-
-	if cfg.Logs.Exclude != nil && !cfg.Logs.Exclude.isEmpty() {
-		cfgMatch.Exclude = cfg.Logs.Exclude.matchProperties()
-	}
-
-	skipExpr, err := filterlog.NewSkipExpr(&cfgMatch)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build skip matcher: %w", err)
-	}
-	flp.skipLogRecordExpr = skipExpr
 
 	return flp, nil
 }

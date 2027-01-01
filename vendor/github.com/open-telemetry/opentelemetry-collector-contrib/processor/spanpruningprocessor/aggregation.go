@@ -39,11 +39,11 @@ func findLongestDurationNode(nodes []*spanNode) *spanNode {
 	if len(nodes) == 0 {
 		return nil
 	}
-	longest := nodes[0]
+	longest := nodes[0] // #nosec G602 -- len==0 is both returned above
 	// pcommon.Timestamp is uint64 nanoseconds; direct subtraction avoids
 	// creating intermediate time.Time objects (2 per span otherwise).
 	longestDuration := int64(longest.span.EndTimestamp()) - int64(longest.span.StartTimestamp())
-	for _, node := range nodes[1:] {
+	for _, node := range nodes[1:] { // #nosec G602 -- len==0 is both returned above
 		duration := int64(node.span.EndTimestamp()) - int64(node.span.StartTimestamp())
 		if duration > longestDuration {
 			longest = node
