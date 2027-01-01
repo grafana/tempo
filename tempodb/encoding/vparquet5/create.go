@@ -6,13 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/grafana/tempo/v3/pkg/dataquality"
 	tempo_io "github.com/grafana/tempo/v3/pkg/io"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding/common"
 	"github.com/parquet-go/parquet-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type backendWriter struct {
@@ -40,17 +44,31 @@ func (b *backendWriter) Close() error {
 // dictionary limit, past which the column falls back to PLAIN encoding.
 var maxRowGroupSizeBytes int64 = 800 * 1024 * 1024
 
+func setFingerprintSpanAttributes(span trace.Span, version string, stats common.TraceFingerprintStats) {
+	span.SetAttributes(
+		attribute.String("fingerprint.version", version),
+		attribute.Int64("fingerprint.computed", stats.Computed),
+		attribute.Int64("fingerprint.preserved", stats.Preserved),
+		attribute.Int64("fingerprint.empty", stats.Empty),
+		attribute.Int64("fingerprint.unavailable", stats.Unavailable),
+		attribute.Int64("fingerprint.duration_ns", stats.Duration.Nanoseconds()),
+	)
+}
+
 func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.BlockMeta, i common.Iterator, r backend.Reader, to backend.Writer) (*backend.BlockMeta, error) {
-	if cfg.ComputeTraceFingerprints {
-		if meta.Options[TraceSignatureVersionOption] != TraceSignatureVersionV1 {
-			return nil, fmt.Errorf("computing trace fingerprints needs the block option %s=%s", TraceSignatureVersionOption, TraceSignatureVersionV1)
-		}
-		if _, ok := i.(*commonIterator); ok {
-			return nil, errors.New("trace fingerprints can only be computed from protobuf traces")
-		}
-	}
+	ctx, span := tracer.Start(ctx, "vparquet.createBlock")
+	defer span.End()
 
 	s, newMeta := newStreamingBlock(ctx, cfg, meta, r, to, tempo_io.NewBufferedWriter)
+
+	fpVersion := newMeta.Options[TraceSignatureVersionOption]
+	if fpVersion == TraceSignatureVersionNone {
+		fpVersion = common.TraceFingerprintVersionNone
+	}
+	var fpStats common.TraceFingerprintStats
+	defer func() {
+		setFingerprintSpanAttributes(span, fpVersion, fpStats)
+	}()
 
 	var next func(context.Context) error
 
@@ -75,16 +93,14 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 	} else {
 		// Need to convert from proto->parquet obj
 		var (
-			buffer       = &Trace{}
-			connected    bool
-			resMapping   = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeResource)
-			spanMapping  = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeSpan)
-			eventMapping = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeEvent)
+			buffer              = &Trace{}
+			connected           bool
+			resMapping          = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeResource)
+			spanMapping         = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeSpan)
+			eventMapping        = dedicatedColumnsToColumnMapping(newMeta.DedicatedColumns, backend.DedicatedColumnScopeEvent)
+			computeFingerprints = newMeta.Options[TraceSignatureVersionOption] == TraceSignatureVersionV1
+			fingerprinter       tracefingerprint.Fingerprinter
 		)
-		var fingerprints *traceFingerprinter
-		if cfg.ComputeTraceFingerprints {
-			fingerprints = newTraceFingerprinter(newMeta, resMapping)
-		}
 		next = func(context.Context) error {
 			id, tr, err := i.Next(ctx)
 			if err != nil {
@@ -105,9 +121,14 @@ func CreateBlock(ctx context.Context, cfg *common.BlockConfig, meta *backend.Blo
 				dataquality.WarnRootlessTrace(meta.TenantID, dataquality.PhaseTraceWalToComplete)
 			}
 
-			// buffer is reused across traces, so Similarity is set on every one.
-			if fingerprints != nil {
-				buffer.Similarity = fingerprints.similarity(tr, buffer)
+			// buffer is reused across traces, so Similarity is always set or cleared.
+			if computeFingerprints {
+				start := time.Now()
+				res := fingerprintParquetTrace(&fingerprinter, buffer, resMapping)
+				fpStats.Record(res.Status, time.Since(start))
+				buffer.Similarity = newTraceSimilarity(res)
+			} else {
+				buffer.Similarity = TraceSimilarity{}
 			}
 
 			err = s.Add(buffer, 0, 0) // start and end time are set outside
@@ -202,7 +223,7 @@ func newStreamingBlock(ctx context.Context, cfg *common.BlockConfig, meta *backe
 		to:                to,
 		index:             &index{},
 		withNoCompactFlag: cfg.CreateWithNoCompactFlag,
-		similarityBytes:   estimatedSimilarityBytes(cfg),
+		similarityBytes:   estimatedSimilarityBytes(newMeta),
 	}, newMeta
 }
 

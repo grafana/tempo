@@ -341,9 +341,9 @@ func (h *TempoHarness) GetConfig() (app.Config, error) {
 	return cfg, nil
 }
 
-// restartServiceWithConfigOverlay stops a service, applies a config overlay, and restarts the service.
+// RestartServiceWithConfigOverlay stops a service, applies a config overlay, and restarts the service.
 // The overlay file is merged onto the existing config, with overlay values taking precedence.
-func (h *TempoHarness) restartServiceWithConfigOverlay(t *testing.T, service *e2e.HTTPService, overlayPath string) error {
+func (h *TempoHarness) RestartServiceWithConfigOverlay(t *testing.T, service *e2e.HTTPService, overlayPath string) error {
 	// Stop the service
 	err := service.Stop()
 	if err != nil && strings.Contains(err.Error(), "exit status 137") { // 137 is returned by linux when it is force killed b/c it doesn't stop in time.
@@ -443,7 +443,7 @@ func (h *TempoHarness) WaitTracesWrittenToBackend(t *testing.T, traces int) {
 // Using this function requires re-creating any clients pointing at the frontend!
 func (h *TempoHarness) ForceBackendQuerying(t *testing.T) {
 	frontend := h.Services[ServiceQueryFrontend]
-	require.NoError(t, h.restartServiceWithConfigOverlay(t, frontend, queryBackendConfigFile))
+	require.NoError(t, h.RestartServiceWithConfigOverlay(t, frontend, queryBackendConfigFile))
 }
 
 /*

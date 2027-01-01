@@ -293,7 +293,7 @@ func TestCreateBlockWritesFingerprints(t *testing.T) {
 			meta.TotalObjects = int64(len(traces))
 			meta.DedicatedColumns = tc.columns
 			meta.Options = map[string]string{TraceSignatureVersionOption: TraceSignatureVersionV1}
-			cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, RowGroupSizeBytes: 1 << 30, ComputeTraceFingerprints: true}
+			cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, RowGroupSizeBytes: 1 << 30}
 
 			outMeta, err := CreateBlock(context.Background(), cfg, meta, iter, backend.NewReader(rawR), backend.NewWriter(rawW))
 			require.NoError(t, err)
@@ -325,84 +325,57 @@ func TestCreateBlockWritesFingerprints(t *testing.T) {
 	}
 }
 
-// TestCreateBlockFingerprintRequest checks that only an explicit request
-// computes fingerprints, and that a request CreateBlock cannot honor fails
-// before anything is written.
-func TestCreateBlockFingerprintRequest(t *testing.T) {
-	v1Options := map[string]string{TraceSignatureVersionOption: TraceSignatureVersionV1}
-	protoTraces := func() common.Iterator {
-		iter := newTestIterator()
-		iter.Add(test.MakeTrace(2, nil), 0, 0)
-		return iter
+// TestCreateBlockNoCompactWithoutFingerprints checks that CreateWithNoCompactFlag
+// stays independent of trace fingerprinting.
+func TestCreateBlockNoCompactWithoutFingerprints(t *testing.T) {
+	iter := newTestIterator()
+	iter.Add(test.MakeTrace(2, nil), 0, 0)
+	rawR, rawW, _, err := local.New(&local.Config{Path: t.TempDir()})
+	require.NoError(t, err)
+	meta := backend.NewBlockMeta("fake", uuid.New(), VersionString)
+	meta.TotalObjects = 1
+	cfg := &common.BlockConfig{
+		BloomFP:                 0.01,
+		BloomShardSizeBytes:     100 * 1024,
+		RowGroupSizeBytes:       1 << 30,
+		CreateWithNoCompactFlag: true,
 	}
-	for _, tc := range []struct {
-		name      string
-		options   map[string]string
-		compute   bool
-		noCompact bool
-		iter      common.Iterator
-		wantErr   string
-	}{
-		{name: "v1 label alone stores no fingerprints", options: v1Options, iter: protoTraces()},
-		{name: "explicit nocompact without fingerprints", noCompact: true, iter: protoTraces()},
-		{name: "request without the v1 label", compute: true, iter: protoTraces(), wantErr: "needs the block option minhash=v1"},
-		{name: "request with stored rows", options: v1Options, compute: true, iter: &commonIterator{}, wantErr: "only be computed from protobuf traces"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rawR, rawW, _, err := local.New(&local.Config{Path: t.TempDir()})
-			require.NoError(t, err)
-			meta := backend.NewBlockMeta("fake", uuid.New(), VersionString)
-			meta.TotalObjects = 1
-			meta.Options = tc.options
-			cfg := &common.BlockConfig{
-				BloomFP:                  0.01,
-				BloomShardSizeBytes:      100 * 1024,
-				RowGroupSizeBytes:        1 << 30,
-				ComputeTraceFingerprints: tc.compute,
-				CreateWithNoCompactFlag:  tc.noCompact,
-			}
 
-			outMeta, err := CreateBlock(context.Background(), cfg, meta, tc.iter, backend.NewReader(rawR), backend.NewWriter(rawW))
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				_, err := backend.NewReader(rawR).BlockMeta(context.Background(), uuid.UUID(meta.BlockID), meta.TenantID)
-				require.ErrorIs(t, err, backend.ErrDoesNotExist)
-				return
-			}
-			require.NoError(t, err)
-			noCompact, err := backend.NewReader(rawR).HasNoCompactFlag(context.Background(), uuid.UUID(outMeta.BlockID), outMeta.TenantID)
-			require.NoError(t, err)
-			require.Equal(t, tc.noCompact, noCompact)
+	outMeta, err := CreateBlock(context.Background(), cfg, meta, iter, backend.NewReader(rawR), backend.NewWriter(rawW))
+	require.NoError(t, err)
+	noCompact, err := backend.NewReader(rawR).HasNoCompactFlag(context.Background(), uuid.UUID(outMeta.BlockID), outMeta.TenantID)
+	require.NoError(t, err)
+	require.True(t, noCompact)
 
-			data, err := backend.NewReader(rawR).Read(context.Background(), DataFileName, uuid.UUID(outMeta.BlockID), outMeta.TenantID, nil)
-			require.NoError(t, err)
-			rows := readTraceTestFile(t, TraceSchemaConfig{DedicatedColumns: outMeta.DedicatedColumns, Options: outMeta.Options}, data, 1)
-			require.Equal(t, TraceSimilarity{}, rows[0].Similarity)
-		})
-	}
+	data, err := backend.NewReader(rawR).Read(context.Background(), DataFileName, uuid.UUID(outMeta.BlockID), outMeta.TenantID, nil)
+	require.NoError(t, err)
+	rows := readTraceTestFile(t, TraceSchemaConfig{DedicatedColumns: outMeta.DedicatedColumns, Options: outMeta.Options}, data, 1)
+	require.Equal(t, TraceSimilarity{}, rows[0].Similarity)
 }
 
 // TestFingerprintRowGroupEstimate checks that the row group size estimate
 // counts computed fingerprints, which do not compress.
 func TestFingerprintRowGroupEstimate(t *testing.T) {
 	tr, _ := traceToParquet(&backend.BlockMeta{}, test.ValidTraceID(nil), test.MakeTrace(2, nil), nil)
-	for _, compute := range []bool{false, true} {
+	for _, signed := range []bool{false, true} {
 		_, rawW, _, err := local.New(&local.Config{Path: t.TempDir()})
 		require.NoError(t, err)
 		meta := backend.NewBlockMeta("fake", uuid.New(), VersionString)
 		// With 0, the bloom filter's hash count is uint(NaN), which is huge on
 		// amd64, so Add would not finish.
 		meta.TotalObjects = 1
-		meta.Options = map[string]string{TraceSignatureVersionOption: TraceSignatureVersionV1}
-		cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024, ComputeTraceFingerprints: compute}
+		if signed {
+			meta.Options = map[string]string{TraceSignatureVersionOption: TraceSignatureVersionV1}
+		}
+		cfg := &common.BlockConfig{BloomFP: 0.01, BloomShardSizeBytes: 100 * 1024}
 		s, _ := newStreamingBlock(context.Background(), cfg, meta, nil, backend.NewWriter(rawW), tempo_io.NewBufferedWriter)
 		require.NoError(t, s.Add(tr, 0, 0))
 
 		want := estimateMarshalledSizeFromTrace(tr)
-		if compute {
+		if signed {
 			want += tracefingerprint.Size + 4
 		}
-		require.Equal(t, want, s.EstimatedBufferedBytes(), "compute=%v", compute)
+		require.Equal(t, want, s.EstimatedBufferedBytes(), "signed=%v", signed)
 	}
 }
 

@@ -12,9 +12,11 @@ import (
 	"github.com/grafana/tempo/v3/pkg/dataquality"
 	"github.com/grafana/tempo/v3/pkg/livetraces"
 	"github.com/grafana/tempo/v3/pkg/tempopb"
+	"github.com/grafana/tempo/v3/pkg/tracefingerprint"
 	"github.com/grafana/tempo/v3/tempodb"
 	"github.com/grafana/tempo/v3/tempodb/backend"
 	"github.com/grafana/tempo/v3/tempodb/encoding"
+	"github.com/grafana/tempo/v3/tempodb/encoding/vparquet5"
 	"github.com/grafana/tempo/v3/tempodb/wal"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -162,6 +164,11 @@ func (s *tenantStore) Flush(ctx context.Context, r tempodb.Reader, w tempodb.Wri
 	meta.DedicatedColumns = s.getDedicatedColumns()
 	meta.ReplicationFactor = 1
 	meta.TotalObjects = int64(s.liveTraces.Len())
+	if s.enc.Version() == vparquet5.VersionString && s.cfg.TraceFingerprintVersion == tracefingerprint.Version {
+		meta.Options = map[string]string{
+			vparquet5.TraceSignatureVersionOption: vparquet5.TraceSignatureVersionV1,
+		}
+	}
 
 	var (
 		st     = time.Now()

@@ -965,8 +965,10 @@ func newStore(ctx context.Context, t testing.TB) storage.Store {
 }
 
 func newStoreWithLogger(ctx context.Context, t testing.TB, log log.Logger) storage.Store {
-	tmpDir := t.TempDir()
+	return newStoreAtPath(ctx, t, t.TempDir(), log)
+}
 
+func newStoreAtPath(ctx context.Context, t testing.TB, tmpDir string, log log.Logger) storage.Store {
 	s, err := storage.NewStore(storage.Config{
 		Trace: tempodb.Config{
 			Backend: backend.Local,

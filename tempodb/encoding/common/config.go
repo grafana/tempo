@@ -37,9 +37,6 @@ type BlockConfig struct {
 
 	// used internally. If true, the block will be created by default with the nocompact flag set.
 	CreateWithNoCompactFlag bool `yaml:"-"`
-
-	// Requires protobuf input and the minhash=v1 block option.
-	ComputeTraceFingerprints bool `yaml:"-"`
 }
 
 // ValidateTraceFingerprintVersion checks whether version is an allowed
