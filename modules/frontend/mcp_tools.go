@@ -423,14 +423,36 @@ func parseRFC3339Epoch(value, name string) (*int64, error) {
 	return &epoch, nil
 }
 
+// attributeSearchTimeRange returns the requested attribute lookup range, defaulting to the past hour.
+func attributeSearchTimeRange(request mcp.CallToolRequest) (uint32, uint32, error) {
+	start, end, err := parseTimeRange(request, "start", "end")
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if start == nil {
+		endEpoch := time.Now().Unix()
+		return uint32(endEpoch - int64(time.Hour/time.Second)), uint32(endEpoch), nil
+	}
+
+	return uint32(*start), uint32(*end), nil
+}
+
 // handleGetAttributeNames handles the get-attribute-names tool
 func (s *MCPServer) handleGetAttributeNames(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	metricMCPToolCalls.WithLabelValues(toolGetAttributeNames).Inc()
 
-	level.Info(s.logger).Log("msg", "getting attribute names")
+	start, end, err := attributeSearchTimeRange(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	level.Info(s.logger).Log("msg", "getting attribute names", "start", start, "end", end)
 
 	searchTagsReq := &tempopb.SearchTagsRequest{
 		Scope: request.GetString("scope", ""),
+		Start: start,
+		End:   end,
 	}
 
 	req, err := api.BuildSearchTagsRequest(nil, searchTagsReq)
@@ -467,11 +489,18 @@ func (s *MCPServer) handleGetAttributeValues(ctx context.Context, request mcp.Ca
 		}
 	}
 
-	level.Info(s.logger).Log("msg", "getting attribute values", "name", name, "filter query", query)
+	start, end, err := attributeSearchTimeRange(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	level.Info(s.logger).Log("msg", "getting attribute values", "name", name, "filter query", query, "start", start, "end", end)
 
 	searchTagValuesReq := &tempopb.SearchTagValuesRequest{
 		TagName: name,
 		Query:   query,
+		Start:   start,
+		End:     end,
 	}
 
 	req, err := api.BuildSearchTagValuesRequest(nil, searchTagValuesReq)

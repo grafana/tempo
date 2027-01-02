@@ -387,6 +387,16 @@ func (s *MCPServer) setupTools() {
 			"scope",
 			mcp.Description("Optional scope to filter attributes by (span, resource, event, link, instrumentation). If not provided, returns all attributes."),
 		),
+		mcp.WithString(
+			"start",
+			mcp.Description("Optional start of the attribute lookup range in RFC3339 format. Must be provided with end. If omitted, the lookup defaults to the past 1 hour."),
+			mcp.MinLength(1),
+		),
+		mcp.WithString(
+			"end",
+			mcp.Description("Optional end of the attribute lookup range in RFC3339 format. Must be provided with start. If omitted, the lookup defaults to the past 1 hour."),
+			mcp.MinLength(1),
+		),
 		mcp.WithDestructiveHintAnnotation(false),
 	)
 	s.mcpServer.AddTool(attributeNamesTool, s.handleGetAttributeNames)
@@ -402,6 +412,16 @@ func (s *MCPServer) setupTools() {
 		mcp.WithString(
 			"filter-query",
 			mcp.Description("Filter query to apply to the attribute values. It can only have one spanset and only &&'ed conditions like { <cond> && <cond> && ... }.This is useful for filtering the values to a specific set of values. i.e. you can find all endpoints for a given service by asking for span.http.endpoint and filtering resource.service.name."),
+		),
+		mcp.WithString(
+			"start",
+			mcp.Description("Optional start of the attribute lookup range in RFC3339 format. Must be provided with end. If omitted, the lookup defaults to the past 1 hour."),
+			mcp.MinLength(1),
+		),
+		mcp.WithString(
+			"end",
+			mcp.Description("Optional end of the attribute lookup range in RFC3339 format. Must be provided with start. If omitted, the lookup defaults to the past 1 hour."),
+			mcp.MinLength(1),
 		),
 		mcp.WithDestructiveHintAnnotation(false),
 	)
