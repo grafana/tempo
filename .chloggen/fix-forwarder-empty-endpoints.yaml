@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: distributor
+note: Reject OTLP gRPC forwarder configurations with no non-empty endpoint instead of silently dropping traces.
+issues: [8751]
+subtext: |
+  An OTLP gRPC forwarder configured without endpoints previously passed validation and dropped forwarded traces. It now fails validation at startup.

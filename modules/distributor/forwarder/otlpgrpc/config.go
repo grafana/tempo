@@ -2,6 +2,7 @@ package otlpgrpc
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/grafana/dskit/flagext"
 )
@@ -12,7 +13,17 @@ type Config struct {
 }
 
 func (cfg *Config) Validate() error {
-	// TODO: Validate if endpoints are in form host:port?
+	hasEndpoint := false
+	for _, endpoint := range cfg.Endpoints {
+		if strings.TrimSpace(endpoint) != "" {
+			hasEndpoint = true
+			break
+		}
+	}
+	if !hasEndpoint {
+		return errors.New("at least one endpoint must be specified")
+	}
+
 	return cfg.TLS.Validate()
 }
 

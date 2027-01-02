@@ -121,7 +121,7 @@ func newFailingContextDialer() contextDialer {
 func TestNewForwarder_ReturnsNoErrorAndNonNilForwarderWithValidConfig(t *testing.T) {
 	// Given
 	cfg := Config{
-		Endpoints: nil,
+		Endpoints: []string{"test:1234"},
 		TLS:       TLSConfig{Insecure: true},
 	}
 	logger := log.NewNopLogger()
@@ -137,7 +137,7 @@ func TestNewForwarder_ReturnsNoErrorAndNonNilForwarderWithValidConfig(t *testing
 func TestNewForwarder_ReturnsErrorAndNilForwarderWithInvalidConfig(t *testing.T) {
 	// Given
 	cfg := Config{
-		Endpoints: nil,
+		Endpoints: []string{"test:1234"},
 		TLS:       TLSConfig{Insecure: false},
 	}
 	logger := log.NewNopLogger()

@@ -20,7 +20,7 @@ func TestConfig_Validate(t *testing.T) {
 		{
 			name: "ReturnsNoErrorForValidInsecureConfig",
 			fields: fields{
-				Endpoints: nil,
+				Endpoints: flagext.StringSlice{"localhost:4317"},
 				TLS: TLSConfig{
 					Insecure: true,
 				},
@@ -30,7 +30,7 @@ func TestConfig_Validate(t *testing.T) {
 		{
 			name: "ReturnsNoErrorForValidSecureConfig",
 			fields: fields{
-				Endpoints: nil,
+				Endpoints: flagext.StringSlice{"localhost:4317"},
 				TLS: TLSConfig{
 					Insecure: false,
 					CertFile: "/test/path",
@@ -39,15 +39,55 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "ReturnsErrorWithInsecureFalseAndNoCertFile",
+			name: "ReturnsErrorForInsecureFalseAndEmptyCertFile",
 			fields: fields{
-				Endpoints: nil,
+				Endpoints: flagext.StringSlice{"localhost:4317"},
 				TLS: TLSConfig{
 					Insecure: false,
 					CertFile: "",
 				},
 			},
 			wantErr: true,
+		},
+		{
+			name: "ReturnsErrorForNoEndpoints",
+			fields: fields{
+				Endpoints: nil,
+				TLS: TLSConfig{
+					Insecure: true,
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "ReturnsErrorForEmptyEndpoints",
+			fields: fields{
+				Endpoints: flagext.StringSlice{},
+				TLS: TLSConfig{
+					Insecure: true,
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "ReturnsErrorForBlankEndpoint",
+			fields: fields{
+				Endpoints: flagext.StringSlice{"  "},
+				TLS: TLSConfig{
+					Insecure: true,
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "ReturnsNoErrorForResolverURIEndpoint",
+			fields: fields{
+				Endpoints: flagext.StringSlice{"dns:///tempo:4317"},
+				TLS: TLSConfig{
+					Insecure: true,
+				},
+			},
+			wantErr: false,
 		},
 	}
 	for _, tt := range tests {
@@ -56,7 +96,6 @@ func TestConfig_Validate(t *testing.T) {
 				Endpoints: tt.fields.Endpoints,
 				TLS:       tt.fields.TLS,
 			}
-
 			err := cfg.Validate()
 			if tt.wantErr {
 				require.Error(t, err)
