@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: query-frontend
+note: Keep MCP search queries valid when only an end time is provided.
+issues: []
+subtext:
+user: izislesar

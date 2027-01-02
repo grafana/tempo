@@ -94,23 +94,31 @@ func (s *MCPServer) handleSearch(ctx context.Context, request mcp.CallToolReques
 
 	level.Info(s.logger).Log("msg", "searching traces", "query", query, "start", start, "end", end)
 
+	var endTS time.Time
+	if end == "" {
+		endTS = time.Now()
+	} else {
+		var err error
+		endTS, err = time.Parse(time.RFC3339, end)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("invalid end time: %v", err)), nil
+		}
+	}
 	if start == "" {
-		startEpoch = time.Now().Add(-1 * time.Hour).Unix()
+		now := time.Now()
+		if endTS.After(now) {
+			endTS = now
+		}
+	}
+	endEpoch = endTS.Unix()
+	if start == "" {
+		startEpoch = endTS.Add(-1 * time.Hour).Unix()
 	} else {
 		startTS, err := time.Parse(time.RFC3339, start)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid start time: %v", err)), nil
 		}
 		startEpoch = startTS.Unix()
-	}
-	if end == "" {
-		endEpoch = time.Now().Unix()
-	} else {
-		endTS, err := time.Parse(time.RFC3339, end)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("invalid end time: %v", err)), nil
-		}
-		endEpoch = endTS.Unix()
 	}
 
 	parsed, err := traceql.ParseNoOptimizations(query)
@@ -161,23 +169,31 @@ func (s *MCPServer) handleInstantQuery(ctx context.Context, request mcp.CallTool
 
 	level.Info(s.logger).Log("msg", "executing instant metrics query", "query", query, "start", start, "end", end)
 
+	var endTS time.Time
+	if end == "" {
+		endTS = time.Now()
+	} else {
+		var err error
+		endTS, err = time.Parse(time.RFC3339, end)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("invalid end time: %v", err)), nil
+		}
+	}
 	if start == "" {
-		startEpochNanos = time.Now().Add(-1 * time.Hour).UnixNano()
+		now := time.Now()
+		if endTS.After(now) {
+			endTS = now
+		}
+	}
+	endEpochNanos = endTS.UnixNano()
+	if start == "" {
+		startEpochNanos = endTS.Add(-1 * time.Hour).UnixNano()
 	} else {
 		startTS, err := time.Parse(time.RFC3339, start)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid start time: %v", err)), nil
 		}
 		startEpochNanos = startTS.UnixNano()
-	}
-	if end == "" {
-		endEpochNanos = time.Now().UnixNano()
-	} else {
-		endTS, err := time.Parse(time.RFC3339, end)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("invalid end time: %v", err)), nil
-		}
-		endEpochNanos = endTS.UnixNano()
 	}
 
 	parsed, err := traceql.ParseNoOptimizations(query)
@@ -224,23 +240,31 @@ func (s *MCPServer) handleRangeQuery(ctx context.Context, request mcp.CallToolRe
 
 	level.Info(s.logger).Log("msg", "executing range metrics query", "query", query, "start", start, "end", end)
 
+	var endTS time.Time
+	if end == "" {
+		endTS = time.Now()
+	} else {
+		var err error
+		endTS, err = time.Parse(time.RFC3339, end)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("invalid end time: %v", err)), nil
+		}
+	}
 	if start == "" {
-		startEpochNanos = time.Now().Add(-1 * time.Hour).UnixNano()
+		now := time.Now()
+		if endTS.After(now) {
+			endTS = now
+		}
+	}
+	endEpochNanos = endTS.UnixNano()
+	if start == "" {
+		startEpochNanos = endTS.Add(-1 * time.Hour).UnixNano()
 	} else {
 		startTS, err := time.Parse(time.RFC3339, start)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid start time: %v", err)), nil
 		}
 		startEpochNanos = startTS.UnixNano()
-	}
-	if end == "" {
-		endEpochNanos = time.Now().UnixNano()
-	} else {
-		endTS, err := time.Parse(time.RFC3339, end)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("invalid end time: %v", err)), nil
-		}
-		endEpochNanos = endTS.UnixNano()
 	}
 
 	parsed, err := traceql.ParseNoOptimizations(query)
