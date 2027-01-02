@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: query-frontend
+note: "Include persisted traces when looking up MCP attribute names and values by applying a time range."
+issues: []
+subtext:
+user: usmanmughal96
