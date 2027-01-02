@@ -382,18 +382,20 @@ func (s *MCPServer) setupTools() {
 
 	attributeNamesTool := newReadOnlyTool(
 		toolGetAttributeNames,
-		mcp.WithDescription("Get a list of available attribute names that can be used in TraceQL queries. This is useful for finding the names of attributes that can be used in a query."),
+		mcp.WithDescription("Get a list of available attribute names that can be used in TraceQL queries. This is useful for finding the names of attributes that can be used in a query. If start and end are omitted, searches the past hour."),
 		mcp.WithString(
 			"scope",
 			mcp.Description("Optional scope to filter attributes by (span, resource, event, link, instrumentation). If not provided, returns all attributes."),
 		),
+		mcp.WithString("start", mcp.Description("Optional start time in RFC3339 format. Must be provided with end.")),
+		mcp.WithString("end", mcp.Description("Optional end time in RFC3339 format. Must be provided with start.")),
 		mcp.WithDestructiveHintAnnotation(false),
 	)
 	s.mcpServer.AddTool(attributeNamesTool, s.handleGetAttributeNames)
 
 	attributeValuesTool := newReadOnlyTool(
 		toolGetAttributeValues,
-		mcp.WithDescription("Get a list of values for a fully scoped attribute name. This is useful for finding the values of a specific attribute. i.e. you can find all the services in the data by asking for resource.service.name"),
+		mcp.WithDescription("Get a list of values for a fully scoped attribute name. This is useful for finding the values of a specific attribute. i.e. you can find all the services in the data by asking for resource.service.name. If start and end are omitted, searches the past hour."),
 		mcp.WithString(
 			"name",
 			mcp.Required(),
@@ -403,6 +405,8 @@ func (s *MCPServer) setupTools() {
 			"filter-query",
 			mcp.Description("Filter query to apply to the attribute values. It can only have one spanset and only &&'ed conditions like { <cond> && <cond> && ... }.This is useful for filtering the values to a specific set of values. i.e. you can find all endpoints for a given service by asking for span.http.endpoint and filtering resource.service.name."),
 		),
+		mcp.WithString("start", mcp.Description("Optional start time in RFC3339 format. Must be provided with end.")),
+		mcp.WithString("end", mcp.Description("Optional end time in RFC3339 format. Must be provided with start.")),
 		mcp.WithDestructiveHintAnnotation(false),
 	)
 

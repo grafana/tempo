@@ -423,14 +423,41 @@ func parseRFC3339Epoch(value, name string) (*int64, error) {
 	return &epoch, nil
 }
 
+func attributeTimeRange(request mcp.CallToolRequest) (uint32, uint32, error) {
+	start, end, err := parseTimeRange(request, "start", "end")
+	if err != nil {
+		return 0, 0, err
+	}
+	if start == nil {
+		endTime := time.Now()
+		startTime := endTime.Add(-time.Hour)
+		startEpoch, endEpoch := startTime.Unix(), endTime.Unix()
+		start, end = &startEpoch, &endEpoch
+	}
+	maxUint32 := int64(^uint32(0))
+	if *start < 0 || *end < 0 || *start > maxUint32 || *end > maxUint32 {
+		return 0, 0, fmt.Errorf("start and end must be Unix timestamps between 0 and %d", maxUint32)
+	}
+	if *start >= *end {
+		return 0, 0, fmt.Errorf("start must be before end")
+	}
+	return uint32(*start), uint32(*end), nil
+}
+
 // handleGetAttributeNames handles the get-attribute-names tool
 func (s *MCPServer) handleGetAttributeNames(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	metricMCPToolCalls.WithLabelValues(toolGetAttributeNames).Inc()
+	start, end, err := attributeTimeRange(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	level.Info(s.logger).Log("msg", "getting attribute names")
 
 	searchTagsReq := &tempopb.SearchTagsRequest{
 		Scope: request.GetString("scope", ""),
+		Start: start,
+		End:   end,
 	}
 
 	req, err := api.BuildSearchTagsRequest(nil, searchTagsReq)
@@ -450,6 +477,10 @@ func (s *MCPServer) handleGetAttributeNames(ctx context.Context, request mcp.Cal
 // handleGetAttributeValues handles the get-attribute-values tool
 func (s *MCPServer) handleGetAttributeValues(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	metricMCPToolCalls.WithLabelValues(toolGetAttributeValues).Inc()
+	start, end, err := attributeTimeRange(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	name, err := request.RequireString("name")
 	if err != nil {
@@ -472,6 +503,8 @@ func (s *MCPServer) handleGetAttributeValues(ctx context.Context, request mcp.Ca
 	searchTagValuesReq := &tempopb.SearchTagValuesRequest{
 		TagName: name,
 		Query:   query,
+		Start:   start,
+		End:     end,
 	}
 
 	req, err := api.BuildSearchTagValuesRequest(nil, searchTagValuesReq)

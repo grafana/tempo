@@ -1,0 +1,6 @@
+change_type: bug_fix
+component: query-frontend
+note: Keep MCP attribute searches available for data outside the live store by using a time range.
+issues: []
+subtext:
+user: izislesar
