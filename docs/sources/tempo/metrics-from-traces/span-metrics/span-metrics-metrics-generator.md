@@ -212,6 +212,20 @@ With this configuration, if a span has the following attribute values:
 
 The resulting metric label is `service_instance="abc/def/ghi"`.
 
+If none of the `source_labels` are set on a span,
+Tempo uses the attribute named by `name` when the span or its resource has it.
+This helps when instrumentation moves from an old attribute name to a new one.
+For example, this mapping puts the values of both `http.status_code` and `http.response.status_code`
+into the `http_response_status_code` label:
+
+```yaml
+dimension_mappings:
+  - name: http.response.status_code
+    source_labels: ["http.status_code"]
+```
+
+A span that has both attributes uses the value of `http.status_code`.
+
 An optional metric called `traces_target_info` using all resource level attributes as dimensions can be enabled in the [`enable_target_info` configuration option](/docs/tempo/<TEMPO_VERSION>/configuration/#metrics-generator).
 
 ### Excluding dimensions from target_info
