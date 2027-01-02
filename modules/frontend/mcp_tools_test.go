@@ -5,7 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/gorilla/mux"
@@ -580,7 +582,37 @@ func TestHandleGetAttributeNames(t *testing.T) {
 					"version":  "2",
 				},
 			},
+		},		{
+			name: "with scope and time range",
+			request: callToolRequest(map[string]any{
+				"scope": "resource",
+				"start": "2022-01-01T00:00:00Z",
+				"end":   "2022-01-02T00:00:00Z",
+			}),
+			expected: expectedResult{
+				path: "/api/v2/search/tags",
+				params: map[string]string{
+					"scope": "resource",
+					"start": "1640995200",
+					"end":   "1641081600",
+				},
+				meta: map[string]any{
+					"type":     "attribute-names",
+					"encoding": "json",
+					"version":  "2",
+				},
+			},
 		},
+		{
+			name: "start without end",
+			request: callToolRequest(map[string]any{
+				"start": "2022-01-01T00:00:00Z",
+			}),
+			expected: expectedResult{
+				err: `arguments "start" and "end" must be provided together`,
+			},
+		},
+
 	}
 
 	for _, tt := range tests {
@@ -647,12 +679,100 @@ func TestHandleGetAttributeValues(t *testing.T) {
 			expected: expectedResult{
 				err: "filter-query invalid. It must have a single spanset filter with &&/|| conditions like { <cond> && <cond> } or { <cond> || <cond> }",
 			},
+		},		{
+			name: "name + filter query + time range",
+			request: callToolRequest(map[string]any{
+				"name":         "resource.service.name",
+				"filter-query": "{ span.status = \"error\" }",
+				"start":        "2022-01-01T00:00:00Z",
+				"end":          "2022-01-02T00:00:00Z",
+			}),
+			expected: expectedResult{
+				path: "/api/v2/search/tag/resource.service.name/values",
+				params: map[string]string{
+					"q":     "{ span.status = \"error\" }",
+					"start": "1640995200",
+					"end":   "1641081600",
+				},
+				meta: map[string]any{
+					"type":     "attribute-values",
+					"encoding": "json",
+					"version":  "2",
+				},
+			},
 		},
+		{
+			name: "end without start",
+			request: callToolRequest(map[string]any{
+				"name": "service.name",
+				"end":  "2022-01-02T00:00:00Z",
+			}),
+			expected: expectedResult{
+				err: `arguments "start" and "end" must be provided together`,
+			},
+		},
+
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			callAndTestResults(t, tt.request, server.handleGetAttributeValues, tt.expected)
+		})
+	}
+}
+
+func TestHandleAttributeToolsDefaultTimeRange(t *testing.T) {
+	tests := []struct {
+		name    string
+		request mcp.CallToolRequest
+		handler func(*MCPServer, context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
+	}{
+		{
+			name:    "attribute names",
+			request: callToolRequest(map[string]any{"scope": "resource"}),
+			handler: (*MCPServer).handleGetAttributeNames,
+		},
+		{
+			name:    "attribute values",
+			request: callToolRequest(map[string]any{"name": "resource.service.name"}),
+			handler: (*MCPServer).handleGetAttributeValues,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var capturedRequest *http.Request
+			mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				capturedRequest = r
+				w.WriteHeader(http.StatusOK)
+			})
+
+			server := &MCPServer{
+				frontend: &QueryFrontend{
+					SearchTagsV2Handler:       mockHandler,
+					SearchTagsValuesV2Handler: mockHandler,
+				},
+				logger:                      log.NewNopLogger(),
+				pathPrefix:                  "",
+				maxQueryExpressionSizeBytes: 100000,
+			}
+
+			before := time.Now().Unix()
+			result, err := tt.handler(server, context.Background(), tt.request)
+			after := time.Now().Unix()
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.False(t, result.IsError)
+			require.NotNil(t, capturedRequest)
+
+			query := capturedRequest.URL.Query()
+			start, err := strconv.ParseInt(query.Get("start"), 10, 64)
+			require.NoError(t, err)
+			end, err := strconv.ParseInt(query.Get("end"), 10, 64)
+			require.NoError(t, err)
+			require.Equal(t, int64(time.Hour/time.Second), end-start)
+			require.GreaterOrEqual(t, end, before)
+			require.LessOrEqual(t, end, after)
 		})
 	}
 }
