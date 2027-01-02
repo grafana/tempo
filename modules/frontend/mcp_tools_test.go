@@ -582,7 +582,8 @@ func TestHandleGetAttributeNames(t *testing.T) {
 					"version":  "2",
 				},
 			},
-		},		{
+		},
+		{
 			name: "with scope and time range",
 			request: callToolRequest(map[string]any{
 				"scope": "resource",
@@ -679,7 +680,8 @@ func TestHandleGetAttributeValues(t *testing.T) {
 			expected: expectedResult{
 				err: "filter-query invalid. It must have a single spanset filter with &&/|| conditions like { <cond> && <cond> } or { <cond> || <cond> }",
 			},
-		},		{
+		},
+		{
 			name: "name + filter query + time range",
 			request: callToolRequest(map[string]any{
 				"name":         "resource.service.name",
