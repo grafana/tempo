@@ -88,6 +88,11 @@ func (w *WAL) RescanBlocks(additionalStartSlack time.Duration, log log.Logger) (
 
 	blocks := make([]common.WALBlock, 0, len(files))
 	for _, f := range files {
+		// New creates this folder for the local backend. It holds no WAL block.
+		if f.Name() == blocksDir {
+			continue
+		}
+
 		// find owner
 		var owner encoding.VersionedEncoding
 		for _, e := range encodings {

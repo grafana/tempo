@@ -354,6 +354,22 @@ func TestInvalidFilesAndFoldersAreHandled(t *testing.T) {
 	require.DirExists(t, filepath.Join(tempDir, "fe0b83eb-a86b-4b6c-9a74-dc272cd5700e+tenant+vOther"))
 }
 
+func TestRescanBlocksSkipsBlocksFolder(t *testing.T) {
+	tempDir := t.TempDir()
+	wal, err := New(&Config{
+		Filepath: tempDir,
+		Version:  encoding.DefaultEncoding().Version(),
+	})
+	require.NoError(t, err, "unexpected error creating temp wal")
+
+	logs := &bytes.Buffer{}
+	blocks, err := wal.RescanBlocks(0, log.NewLogfmtLogger(logs))
+	require.NoError(t, err, "unexpected error getting blocks")
+	require.Empty(t, blocks)
+	require.Empty(t, logs.String())
+	require.DirExists(t, filepath.Join(tempDir, blocksDir))
+}
+
 func runWALTest(t testing.TB, encoding string, runner func([][]byte, []*tempopb.Trace, common.WALBlock)) {
 	runWALTestWithAppendMode(t, encoding, false, runner)
 }
